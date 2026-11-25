@@ -23,8 +23,15 @@ use crate::sources::TxCommand;
 
 /// Callback type for session export requests.
 pub type ExportCallback = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+/// Callback type for session rotation; returns `(old_session, new_session)`.
 pub type RotateCallback = Arc<
-    dyn Fn(Option<String>) -> Result<(serde_json::Value, serde_json::Value), String> + Send + Sync,
+    dyn Fn(
+            Option<String>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(serde_json::Value, serde_json::Value), String>,
+        > + Send
+        + Sync,
 >;
 
 #[derive(Default)]
@@ -123,11 +130,10 @@ pub struct ServerState {
     /// New/reconnecting clients must receive the current session, not the
     /// process-start session.
     pub config_msg: Arc<Mutex<String>>,
-    /// Serializes the initial stream snapshot with writer commits and rotations.
-    pub commit_lock: Arc<Mutex<()>>,
     /// Broadcast channel for live messages, serialized once and shared.
     pub broadcast_tx: broadcast::Sender<LiveMessage>,
-    /// Replay buffer for late-connecting clients (log entries).
+    /// Replay buffer for late-connecting clients (log entries). Its lock also orders
+    /// the initial stream snapshot with record publication and session rotation.
     pub replay: Arc<Mutex<VecDeque<LiveMessage>>>,
     /// Callback to trigger HTML export.
     pub on_export: Option<ExportCallback>,
@@ -302,7 +308,7 @@ fn session_message_id(msg: &serde_json::Value, kind: &str) -> Option<String> {
 }
 
 fn stream_snapshot(state: &ServerState, unless_session: Option<&str>) -> Option<StreamSnapshot> {
-    let _commit = state.commit_lock.lock().unwrap();
+    let replay = state.replay.lock().unwrap();
     let config = state.config_msg.lock().unwrap().clone();
     let session_id = serde_json::from_str(&config)
         .ok()
@@ -311,11 +317,12 @@ fn stream_snapshot(state: &ServerState, unless_session: Option<&str>) -> Option<
     if unless_session == Some(session_id.as_str()) {
         return None;
     }
-    // Replay and the live receiver share one commit boundary, so they never overlap.
+    // Records are published under the replay lock (`publish_replayable`), so the
+    // replay and the live receiver never overlap and never miss a record.
     Some(StreamSnapshot {
         session_id,
         config,
-        replay: drain_replay(&state.replay),
+        replay: replay.iter().cloned().collect(),
         rx: state.broadcast_tx.subscribe(),
     })
 }
@@ -879,7 +886,7 @@ async fn api_rotate_handler(
     };
 
     let title = request.and_then(|axum::Json(request)| request.title);
-    match rotate_fn(title) {
+    match rotate_fn(title).await {
         Ok((old_session, session)) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({
@@ -1030,10 +1037,22 @@ async fn session_file_handler(
     }
 }
 
-/// Collect all messages from a replay buffer, leaving it intact.
-pub fn drain_replay(replay: &Arc<Mutex<VecDeque<LiveMessage>>>) -> Vec<LiveMessage> {
-    let buf = replay.lock().unwrap();
-    buf.iter().cloned().collect()
+/// Append a log record to the replay buffer and broadcast it, as one step
+/// under the replay lock. A client that connects at any moment therefore gets
+/// every record exactly once: in its snapshot or on its live subscription.
+pub fn publish_replayable(
+    replay: &Mutex<VecDeque<LiveMessage>>,
+    broadcast_tx: &broadcast::Sender<LiveMessage>,
+    capacity: usize,
+    message: LiveMessage,
+) {
+    let mut buf = replay.lock().unwrap();
+    if buf.len() >= capacity {
+        buf.pop_front();
+    }
+    buf.push_back(message.clone());
+    // Ignore the error when no receivers are connected.
+    let _ = broadcast_tx.send(message);
 }
 
 #[cfg(test)]
@@ -1116,7 +1135,6 @@ mod tests {
         let manager = test_manager(dir.clone());
         let state = ServerState {
             config_msg: Arc::new(Mutex::new(json!({ "type": "config" }).to_string())),
-            commit_lock: Arc::new(Mutex::new(())),
             broadcast_tx,
             replay: Arc::new(Mutex::new(VecDeque::new())),
             on_export: Some(Arc::new(|| Ok("/tmp/session.html".to_string()))),
@@ -1138,6 +1156,43 @@ mod tests {
         (state, rx)
     }
 
+    #[test]
+    fn connecting_clients_receive_every_record_exactly_once() {
+        const RECORDS: u64 = 5_000;
+        const REPLAY_CAPACITY: usize = 64;
+        let dir = temp_session_dir("replay-subscribe");
+        let (mut state, _rx) = test_state(dir.clone());
+        state.broadcast_tx = broadcast::channel(RECORDS as usize + 1).0;
+
+        let publisher = {
+            let replay = state.replay.clone();
+            let tx = state.broadcast_tx.clone();
+            std::thread::spawn(move || {
+                for seq in 1..=RECORDS {
+                    publish_replayable(&replay, &tx, REPLAY_CAPACITY, LiveEvent::new(seq.into()));
+                }
+            })
+        };
+        // Connect clients while records are being published.
+        let mut clients = Vec::new();
+        while !publisher.is_finished() && clients.len() < 200 {
+            let snapshot = stream_snapshot(&state, None).unwrap();
+            clients.push((snapshot.replay, snapshot.rx));
+        }
+        publisher.join().unwrap();
+
+        for (replay, mut rx) in clients {
+            let mut seen: Vec<u64> = replay.iter().map(|m| m.value().as_u64().unwrap()).collect();
+            while let Ok(msg) = rx.try_recv() {
+                seen.push(msg.value().as_u64().unwrap());
+            }
+            let first = seen.first().copied().unwrap_or(RECORDS + 1);
+            let expected: Vec<u64> = (first..=RECORDS).collect();
+            assert_eq!(seen, expected, "client saw a gap or a duplicate");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn websocket_handoff_orders_writes_and_rotation_during_connect() {
         use tokio_tungstenite::connect_async;
@@ -1151,10 +1206,10 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let publish = |session, sequence| {
+        let publish = |replay: &mut VecDeque<LiveMessage>, session, sequence| {
             let record = json!({"type": "rx", "session_id": session, "sequence": sequence});
             let message = LiveEvent::new(record.clone());
-            state.replay.lock().unwrap().push_back(message.clone());
+            replay.push_back(message.clone());
             state.broadcast_tx.send(message).unwrap();
             record
         };
@@ -1166,7 +1221,7 @@ mod tests {
             })
             .to_string();
             state.replay.lock().unwrap().clear();
-            let before_connect = publish("old", 1);
+            let before_connect = publish(&mut state.replay.lock().unwrap(), "old", 1);
             let receivers = state.broadcast_tx.receiver_count();
             let (mut socket, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
 
@@ -1175,18 +1230,18 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
                 let (during_connect, rotation, new_config, new_records) = {
-                    let _commit = state.commit_lock.lock().unwrap();
-                    let during_connect = publish("old", 2);
+                    let mut replay = state.replay.lock().unwrap();
+                    let during_connect = publish(&mut replay, "old", 2);
                     let new_config = json!({"type": "config", "session": {"id": "new"}});
                     *state.config_msg.lock().unwrap() = new_config.to_string();
-                    state.replay.lock().unwrap().clear();
+                    replay.clear();
                     let rotation = json!({"type": "session_rotated", "session": {"id": "new"}});
                     state
                         .broadcast_tx
                         .send(LiveEvent::new(rotation.clone()))
                         .unwrap();
                     let new_records = (1..=if lag { 20 } else { 1 })
-                        .map(|sequence| publish("new", sequence))
+                        .map(|sequence| publish(&mut replay, "new", sequence))
                         .collect::<Vec<_>>();
                     (during_connect, rotation, new_config, new_records)
                 };
@@ -1211,10 +1266,7 @@ mod tests {
                     assert_eq!(notice["type"], "stream_gap");
                     assert_eq!(notice["session_id"], "new");
                 }
-                let final_record = {
-                    let _commit = state.commit_lock.lock().unwrap();
-                    publish("new", 21)
-                };
+                let final_record = publish(&mut state.replay.lock().unwrap(), "new", 21);
                 assert_eq!(next().await, final_record);
                 socket.close(None).await.unwrap();
                 while state.broadcast_tx.receiver_count() != receivers {
