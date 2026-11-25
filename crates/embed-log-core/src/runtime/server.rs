@@ -17,6 +17,7 @@ use crate::config::AppConfig;
 use crate::models::{Ansi, LogEntry, TimestampMode};
 use crate::naming::slugify;
 use crate::net::control_ws::SourceInfo;
+use crate::net::live::{LiveEvent, LiveMessage};
 use crate::net::ws_server::{
     start_server, ExportCallback, RotateCallback, RuntimeStats, ServerState, SourceRuntimeStats,
 };
@@ -225,7 +226,7 @@ impl LogServer {
         let session_mgr = Arc::new(Mutex::new(session_mgr));
 
         // ── 8. Create broadcast channel ──
-        let (broadcast_tx, _rx) = broadcast::channel::<String>(4096);
+        let (broadcast_tx, _rx) = broadcast::channel::<LiveMessage>(4096);
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_BUFFER_SIZE)));
         // One ordering point for sequence allocation, persistence, replay, and
         // live publication across all concurrent source writers.
@@ -889,9 +890,9 @@ struct RotationContext {
     html_path: Arc<Mutex<PathBuf>>,
     session_mgr: Arc<Mutex<SessionManager>>,
     first_log_at: Arc<Mutex<Option<DateTime<Local>>>>,
-    replay: Arc<Mutex<VecDeque<String>>>,
+    replay: Arc<Mutex<VecDeque<LiveMessage>>>,
     commit_lock: Arc<Mutex<()>>,
-    broadcast_tx: broadcast::Sender<String>,
+    broadcast_tx: broadcast::Sender<LiveMessage>,
     line_counters: HashMap<String, Arc<AtomicU64>>,
     frontend: PathBuf,
     tabs: Vec<serde_json::Value>,
@@ -1017,14 +1018,11 @@ fn rotate_session(
     *ctx.config_msg
         .lock()
         .map_err(|_| "config message lock failed".to_string())? = new_config_msg.to_string();
-    let _ = ctx.broadcast_tx.send(
-        json!({
-            "type": "session_rotated",
-            "old_session": old_session,
-            "session": new_session,
-        })
-        .to_string(),
-    );
+    let _ = ctx.broadcast_tx.send(LiveEvent::new(json!({
+        "type": "session_rotated",
+        "old_session": old_session,
+        "session": new_session,
+    })));
     drop(commit_guard);
 
     // Export the old foreground session's HTML off the hot path. Daemons keep
@@ -1184,8 +1182,8 @@ struct SourceRuntimeMeta {
 }
 
 struct WriterRuntime {
-    broadcast_tx: broadcast::Sender<String>,
-    replay: Arc<Mutex<VecDeque<String>>>,
+    broadcast_tx: broadcast::Sender<LiveMessage>,
+    replay: Arc<Mutex<VecDeque<LiveMessage>>>,
     first_log_at: Arc<Mutex<Option<DateTime<Local>>>>,
     session_manager: Arc<Mutex<SessionManager>>,
     stats: Option<Arc<SourceRuntimeStats>>,
@@ -1319,7 +1317,7 @@ async fn run_writer(
                 "type": "session_info",
                 "session": session,
             });
-            let _ = runtime.broadcast_tx.send(session_info.to_string());
+            let _ = runtime.broadcast_tx.send(LiveEvent::new(session_info));
         }
 
         // Format for log file: [timestamp] message
@@ -1458,8 +1456,6 @@ async fn run_writer(
             object.insert("session_id".to_string(), json!(active_session_id));
         }
 
-        let payload_str = payload.to_string();
-
         crate::net::watch::retain_matching_watches(
             &runtime.watches,
             &source_name,
@@ -1468,17 +1464,18 @@ async fn run_writer(
             &payload,
         );
 
+        let message = LiveEvent::new(payload);
         // Store in replay buffer
         {
             let mut buf = runtime.replay.lock().unwrap();
             if buf.len() >= REPLAY_BUFFER_SIZE {
                 buf.pop_front();
             }
-            buf.push_back(payload_str.clone());
+            buf.push_back(message.clone());
         }
 
         // Broadcast to WS clients (ignore if no receivers)
-        let _ = runtime.broadcast_tx.send(payload_str);
+        let _ = runtime.broadcast_tx.send(message);
     }
 
     let _ = file.flush();
@@ -1911,7 +1908,7 @@ mod tests {
 
         let mut broadcast_sequences = Vec::new();
         while let Ok(message) = broadcast_rx.try_recv() {
-            let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+            let value = message.value().clone();
             if let Some(sequence) = value.get("sequence").and_then(|value| value.as_u64()) {
                 broadcast_sequences.push(sequence);
             }
@@ -1948,7 +1945,7 @@ mod tests {
         mgr.write_manifest().unwrap();
         let session_mgr = Arc::new(Mutex::new(mgr));
 
-        let replay = Arc::new(Mutex::new(VecDeque::from(["stale".to_string()])));
+        let replay = Arc::new(Mutex::new(VecDeque::from([LiveEvent::new(json!("stale"))])));
         let config_msg = Arc::new(Mutex::new("old-config".to_string()));
         let (broadcast_tx, mut rotation_events) = broadcast::channel(4);
         let line_counter = Arc::new(AtomicU64::new(42));
@@ -1993,8 +1990,7 @@ mod tests {
         let (old_session, new_session) = rotate_session(&ctx, Some(title.clone())).unwrap();
         assert_ne!(old_session, new_session, "session info should change");
         assert_eq!(new_session["title"], title);
-        let rotation: serde_json::Value =
-            serde_json::from_str(&rotation_events.try_recv().unwrap()).unwrap();
+        let rotation: serde_json::Value = rotation_events.try_recv().unwrap().value().clone();
         assert_eq!(rotation["type"], "session_rotated");
         assert_eq!(rotation["old_session"], old_session);
         assert_eq!(rotation["session"], new_session);
