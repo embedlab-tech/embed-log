@@ -361,8 +361,12 @@ impl StreamParser for ZephyrDictBinaryParser {
             // Without a dictionary the record width is a guess (timestamp 4 or 8 bytes) and a
             // wrong guess loses bytes from the per-record lines, so keep the bytes too,
             // whatever raw_capture says. The offline decoder replays these, not the records.
-            lines.extend(data.chunks(4096).map(capture_line));
-            self.feed_without_dictionary(data, &mut lines);
+            // Each piece goes out with the lines found in it, as with a dictionary, so the
+            // decoder pairs capture and live lines piece by piece.
+            for chunk in data.chunks(4096) {
+                lines.push(capture_line(chunk));
+                self.feed_without_dictionary(chunk, &mut lines);
+            }
             return lines;
         }
         for chunk in data.chunks(4096) {
@@ -1075,6 +1079,32 @@ mod tests {
         let mut stream = b"boot\r\n".to_vec();
         stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
         stream.extend(b"ready\r\n");
+        let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
+        assert_eq!(expected.len(), 4, "{expected:?}");
+
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        let (decoded, report) =
+            decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        let out: Vec<&str> = texts(&decoded)
+            .into_iter()
+            .filter(|l| !l.contains("database not loaded"))
+            .collect();
+        assert_eq!(out, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_over_the_chunk_size_without_a_dictionary_decodes_the_record_once() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("read-over-chunk");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        // One 4103-byte read (UDP sources deliver these): the record straddles the 4096 mark.
+        let mut stream = vec![b'x'; 4090];
+        stream.extend(b"\r\n");
+        stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
+        stream.extend(b"ready\r\n");
+        assert!(stream.len() > 4096);
         let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
         assert_eq!(expected.len(), 4, "{expected:?}");
 
