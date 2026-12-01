@@ -49,7 +49,12 @@ export function parseAnsi(raw) {
 const ERASE_RE = /\x1b\[[0-9]*[JK]/;
 const CSI_RE = /\x1b\[([0-9;]*)([A-Za-z])/y;
 
+// `parser.raw_capture` lines are base64 for offline replay; keep them out of the panes
+// (still in the .log and in "Download raw logs").
+const CAPTURE_PREFIX = "[dict-capture:v1] ";
+
 export function isErasedConsoleLine(raw) {
+    if (typeof raw === "string" && raw.startsWith(CAPTURE_PREFIX)) return true;
     // Fast path: most colored log lines contain SGR only and no erase.
     if (typeof raw !== "string" || !ERASE_RE.test(raw)) return false;
     let cells = [], column = 0, erased = false, printed = false;
