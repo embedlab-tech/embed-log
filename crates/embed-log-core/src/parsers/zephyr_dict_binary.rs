@@ -1150,6 +1150,41 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_console_line_that_the_source_skips_does_not_decode_the_record_twice() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("blank-line");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut stream = b"  \r\n".to_vec();
+        stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
+        stream.extend(b"ready\r\n");
+        let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        // The sources trim_end() a line and skip it when nothing is left.
+        let log: String = lines
+            .iter()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("[T] {l}\n"))
+            .collect();
+        let (decoded, report) = decode_log_with_database(&log, "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        let out: Vec<&str> = texts(&decoded)
+            .into_iter()
+            .filter(|l| !l.contains("database not loaded"))
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let want: Vec<&str> = expected
+            .iter()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(want.len(), 3, "{want:?}");
+        assert_eq!(out, want);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_operator_command_that_mentions_a_marker_is_kept_in_place() {
         use crate::parsers::raw_decode::decode_log_with_database;
         let dir = temp_dir("command-with-marker");

@@ -117,8 +117,21 @@ fn pop_if_copy(expected: &mut VecDeque<String>, line: &str) -> bool {
 fn without_capture(lines: Vec<String>) -> Vec<String> {
     lines
         .into_iter()
-        .filter(|l| !l.starts_with(CAPTURE_LINE_PREFIX) && !l.contains("database not loaded"))
+        .filter(|l| {
+            !l.starts_with(CAPTURE_LINE_PREFIX)
+                && !l.contains("database not loaded")
+                && !l.trim_end().is_empty()
+        })
         .collect()
+}
+
+/// The lines of `produced` that a source writes to the log: it skips one that is empty after
+/// `trim_end()`, so nothing in the log would ever pair with it.
+fn logged(produced: &[String]) -> impl Iterator<Item = String> + '_ {
+    produced
+        .iter()
+        .filter(|l| !l.trim_end().is_empty())
+        .cloned()
 }
 
 pub fn decode_log(
@@ -172,7 +185,7 @@ pub fn decode_log(
                         }
                     }
                 };
-                replayed.extend(produced.iter().cloned());
+                replayed.extend(logged(&produced));
                 emit(produced, &prefix, &mut out, &mut report, false);
                 continue;
             }
