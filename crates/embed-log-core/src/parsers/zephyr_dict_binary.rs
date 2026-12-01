@@ -72,16 +72,29 @@ fn assumed_frame(bytes: &[u8]) -> AssumedFrame {
             // Both lengths are u16, so a real record can be up to ~128 KiB: never refuse
             // one for its size. An unusually long one has to look like a record header
             // before we simply wait for it; otherwise it is unclear and handled as such.
-            let total = 6 + ASSUMED_PTR_SIZE + ASSUMED_TIMESTAMP_SIZE + package + data;
+            let word = 6 + ASSUMED_PTR_SIZE + ASSUMED_TIMESTAMP_SIZE;
             if package > ASSUMED_USUAL_SECTION || data > ASSUMED_USUAL_SECTION {
-                let header = 6 + ASSUMED_PTR_SIZE + ASSUMED_TIMESTAMP_SIZE;
-                if bytes.len() < header {
+                if bytes.len() < word {
                     return AssumedFrame::NeedMore;
                 }
-                if !looks_binary(&bytes[1..header]) {
-                    return AssumedFrame::Uncertain(total);
+                if !looks_binary(&bytes[1..word]) {
+                    return AssumedFrame::Uncertain(word + package + data);
                 }
             }
+            // The timestamp is 4 or 8 bytes and only the missing dictionary knows which. A
+            // package starts with its end-of-args count (at least 2 words), so a smaller
+            // byte where the package should begin is the zero upper half of a 64-bit one.
+            // shortcut: a 64-bit timestamp whose upper half is not zero looks 32-bit and
+            // loses its last 4 bytes; upgrade by taking the width from the firmware.
+            if bytes.len() <= word {
+                return AssumedFrame::NeedMore;
+            }
+            let timestamp = if bytes[word] < 2 {
+                8
+            } else {
+                ASSUMED_TIMESTAMP_SIZE
+            };
+            let total = word - ASSUMED_TIMESTAMP_SIZE + timestamp + package + data;
             if bytes.len() < total {
                 AssumedFrame::NeedMore
             } else {
@@ -107,6 +120,15 @@ fn capture_line(bytes: &[u8]) -> String {
         "{}{}",
         crate::parsers::CAPTURE_LINE_PREFIX,
         base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn idle_capture_line(idle_for: Duration) -> String {
+    format!(
+        "{}{}:{}",
+        crate::parsers::CAPTURE_LINE_PREFIX,
+        crate::parsers::CAPTURE_IDLE,
+        idle_for.as_millis()
     )
 }
 
@@ -170,7 +192,9 @@ impl ZephyrDictBinaryParser {
                     AssumedFrame::NeedMore => break,
                     AssumedFrame::Record(len) => {
                         flush_binary_console(&mut self.console_text, lines);
-                        lines.push(raw_line(&bytes[..len]));
+                        if !self.capture {
+                            lines.push(raw_line(&bytes[..len]));
+                        }
                         step = len;
                     }
                     AssumedFrame::Uncertain(total) => {
@@ -193,7 +217,9 @@ impl ZephyrDictBinaryParser {
                     // The declared length has arrived: keep those bytes too, whatever they
                     // were shown as.
                     flush_binary_console(&mut self.console_text, lines);
-                    lines.push(raw_line(&unclear.bytes[..unclear.total]));
+                    if !self.capture {
+                        lines.push(raw_line(&unclear.bytes[..unclear.total]));
+                    }
                     shadow = None;
                 }
             }
@@ -336,6 +362,9 @@ impl StreamParser for ZephyrDictBinaryParser {
                     "[zephyr-dict: database not loaded ({err}); dictionary decoding disabled, preserving console text]"
                 ));
             }
+            if self.capture {
+                lines.extend(data.chunks(4096).map(capture_line));
+            }
             self.feed_without_dictionary(data, &mut lines);
             return lines;
         }
@@ -360,20 +389,30 @@ impl StreamParser for ZephyrDictBinaryParser {
         let mut lines = Vec::new();
         if matches!(self.state, LoadState::Failed(_)) {
             // A record that stalls is stored as it is, so the offline decoder sees every byte.
+            // With raw_capture the capture lines already hold every byte.
+            let abandons = idle_for >= INCOMPLETE_RECORD_IDLE_DEADLINE
+                && (self.shadow.is_some() || !self.pending.is_empty());
             if idle_for >= INCOMPLETE_RECORD_IDLE_DEADLINE {
                 // Bytes kept aside for an unclear long record are stored too: a real record
                 // that arrived after stray text would otherwise be lost with the session.
                 if let Some(unclear) = self.shadow.take() {
                     flush_binary_console(&mut self.console_text, &mut lines);
-                    lines.push(raw_line(&unclear.bytes));
+                    if !self.capture {
+                        lines.push(raw_line(&unclear.bytes));
+                    }
                 }
                 if !self.pending.is_empty() {
                     flush_binary_console(&mut self.console_text, &mut lines);
-                    lines.push(raw_line(&self.pending));
+                    if !self.capture {
+                        lines.push(raw_line(&self.pending));
+                    }
                     self.pending.clear();
                 }
             }
             flush_binary_console(&mut self.console_text, &mut lines);
+            if self.capture && (abandons || !lines.is_empty()) {
+                lines.insert(0, idle_capture_line(idle_for));
+            }
             return lines;
         }
         // shortcut: valid data delayed beyond 5 s can be lost; only explicit
@@ -396,15 +435,7 @@ impl StreamParser for ZephyrDictBinaryParser {
         // A short idle that released text matters too: without it a replay would join
         // "left" and "right" that the live decoder printed as two lines.
         if self.capture && !lines.is_empty() {
-            lines.insert(
-                0,
-                format!(
-                    "{}{}:{}",
-                    crate::parsers::CAPTURE_LINE_PREFIX,
-                    crate::parsers::CAPTURE_IDLE,
-                    idle_for.as_millis()
-                ),
-            );
+            lines.insert(0, idle_capture_line(idle_for));
         }
         lines
     }
@@ -879,15 +910,78 @@ mod tests {
         let mut lines = vec!["Boot OK".to_string()];
         lines.extend(live.feed(&record));
         lines.push("[TX::UI] ping".into());
+        // The same text sent as TX must not be mistaken for the live copy of an RX line.
+        lines.extend(live.feed(b"right\n"));
+        lines.insert(lines.len() - 1, "[TX::UI] right".into());
         lines.push("mentions [dict-capture:v1] in text".into());
         let (decoded, report) =
             decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
         let out: Vec<&str> = decoded.lines().collect();
-        assert_eq!(out.len(), 4, "{out:?}");
+        assert_eq!(out.len(), 6, "{out:?}");
         assert!(out[0].ends_with("Boot OK") && out[1].ends_with("app: hello"));
-        assert!(out[2].ends_with("[TX::UI] ping") && out[3].ends_with("in text"));
-        assert_eq!(report.dropped_live_lines, 1);
+        assert!(out[2].ends_with("[TX::UI] ping") && out[5].ends_with("in text"));
+        assert_eq!(
+            out.iter().filter(|l| l.ends_with("[TX::UI] right")).count(),
+            1
+        );
+        assert_eq!(out.iter().filter(|l| l.ends_with("] right")).count(), 2);
+        assert_eq!(report.dropped_live_lines, 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn raw_payloads(lines: &[String], prefix: &str) -> Vec<u8> {
+        use base64::Engine;
+        lines
+            .iter()
+            .filter_map(|l| l.strip_prefix(prefix))
+            .flat_map(|b| base64::engine::general_purpose::STANDARD.decode(b).unwrap())
+            .collect()
+    }
+
+    /// A record whose timestamp is 64-bit: four more zero bytes where the package starts.
+    fn record_64bit_timestamp() -> Vec<u8> {
+        let mut record = encode_normal_message(
+            3,
+            1,
+            7,
+            0x1000,
+            &[],
+            &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 1, 2],
+        );
+        for _ in 0..4 {
+            record.insert(14, 0);
+        }
+        record
+    }
+
+    #[test]
+    fn no_dictionary_keeps_every_byte_of_a_64bit_timestamp_record() {
+        let record = record_64bit_timestamp();
+        let mut parser = ZephyrDictBinaryParser::new("/nonexistent/db.json");
+        let lines = parser.feed(&record);
+        assert_eq!(
+            raw_payloads(&lines, crate::parsers::RAW_LINE_PREFIX),
+            record
+        );
+    }
+
+    #[test]
+    fn no_dictionary_raw_capture_keeps_every_byte_once() {
+        let mut stream = b"boot\r\n".to_vec();
+        stream.extend(record_64bit_timestamp());
+        stream.extend(b"tail\r\n");
+        let mut parser = ZephyrDictBinaryParser::new("/nonexistent/db.json").with_raw_capture(true);
+        let mut lines = Vec::new();
+        for piece in stream.chunks(5) {
+            lines.extend(parser.feed(piece));
+        }
+        assert_eq!(
+            raw_payloads(&lines, crate::parsers::CAPTURE_LINE_PREFIX),
+            stream
+        );
+        assert!(!lines
+            .iter()
+            .any(|l| l.starts_with(crate::parsers::RAW_LINE_PREFIX)));
     }
 
     #[test]

@@ -50,13 +50,16 @@ const ERASE_RE = /\x1b\[[0-9]*[JK]/;
 const CSI_RE = /\x1b\[([0-9;]*)([A-Za-z])/y;
 
 // `parser.raw_capture` lines are base64 for offline replay; keep them out of the panes
-// (still in the .log and in "Download raw logs"). A merged pane renders `<source>: <text>`,
-// so the marker may follow such a label.
-// shortcut: any "<label>: " lead-in counts, so ordinary text of that shape would be hidden too.
-const CAPTURE_RE = /^(?:[^\n]{1,128}?: )?\[dict-capture:v1\] /;
+// (still in the .log and in "Download raw logs"). A merged pane must not put a source label
+// in front of one, so the marker stays at the start of the text (see `mergedPaneText`).
+const CAPTURE_PREFIX = "[dict-capture:v1] ";
+
+export function mergedPaneText(label, text) {
+    return text.startsWith(CAPTURE_PREFIX) ? text : `${label}: ${text}`;
+}
 
 export function isErasedConsoleLine(raw) {
-    if (typeof raw === "string" && CAPTURE_RE.test(raw)) return true;
+    if (typeof raw === "string" && raw.startsWith(CAPTURE_PREFIX)) return true;
     // Fast path: most colored log lines contain SGR only and no erase.
     if (typeof raw !== "string" || !ERASE_RE.test(raw)) return false;
     let cells = [], column = 0, erased = false, printed = false;

@@ -75,12 +75,19 @@ fn emit(
 /// Offset of a capture record in a log line: only at the start of the text, after the
 /// `[timestamp] ` prefix, so ordinary text that merely mentions the marker is not one.
 fn capture_at(line: &str) -> Option<usize> {
-    let at = if line.starts_with(CAPTURE_LINE_PREFIX) {
-        0
-    } else {
-        line.strip_prefix('[')?.find("] ")? + 3
-    };
+    let at = text_start(line);
     line[at..].starts_with(CAPTURE_LINE_PREFIX).then_some(at)
+}
+
+/// Where the text of a log line starts: after its `[timestamp] ` prefix, if it has one.
+fn text_start(line: &str) -> usize {
+    line.strip_prefix('[')
+        .and_then(|rest| rest.find("] "))
+        .map_or(0, |i| i + 3)
+}
+
+fn text_of(line: &str) -> &str {
+    &line[text_start(line)..]
 }
 
 pub fn decode_log(
@@ -129,10 +136,7 @@ pub fn decode_log(
                 }
                 continue;
             }
-            if replayed
-                .front()
-                .is_some_and(|l| !l.is_empty() && line.ends_with(l.as_str()))
-            {
+            if replayed.front().is_some_and(|l| l == text_of(line)) {
                 replayed.pop_front();
                 report.dropped_live_lines += 1;
                 continue;
