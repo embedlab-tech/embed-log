@@ -174,10 +174,11 @@ pub fn decode_log(
                 emit(produced, &prefix, &mut out, &mut report, false);
                 continue;
             }
-            if [&mut replayed, &mut live_no_dictionary]
-                .into_iter()
-                .any(|expected| pop_if_copy(expected, line))
-            {
+            // Both queues advance on a shared line (`boot` is in each): stopping at the first
+            // would leave the other waiting for it and mistake the next raw line for a record.
+            let from_replay = pop_if_copy(&mut replayed, line);
+            let from_no_dictionary = pop_if_copy(&mut live_no_dictionary, line);
+            if from_replay || from_no_dictionary {
                 report.dropped_live_lines += 1;
                 continue;
             }

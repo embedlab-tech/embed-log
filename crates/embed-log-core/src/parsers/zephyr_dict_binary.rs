@@ -1067,6 +1067,30 @@ mod tests {
     }
 
     #[test]
+    fn a_line_shared_by_both_parsers_does_not_decode_the_record_twice() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("shared-line");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        // One read: console text, a record, console text.
+        let mut stream = b"boot\r\n".to_vec();
+        stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
+        stream.extend(b"ready\r\n");
+        let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
+        assert_eq!(expected.len(), 4, "{expected:?}");
+
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        let (decoded, report) =
+            decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        let out: Vec<&str> = texts(&decoded)
+            .into_iter()
+            .filter(|l| !l.contains("database not loaded"))
+            .collect();
+        assert_eq!(out, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_operator_command_that_mentions_a_marker_is_kept_in_place() {
         use crate::parsers::raw_decode::decode_log_with_database;
         let dir = temp_dir("command-with-marker");
