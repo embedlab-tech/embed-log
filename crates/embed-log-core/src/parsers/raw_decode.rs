@@ -98,11 +98,13 @@ fn text_of(line: &str) -> &str {
 }
 
 /// The live copy of an expected line, with or without a timestamp prefix (a log without one
-/// may start with `[app] `, which looks like a prefix).
+/// may start with `[app] `, which looks like a prefix). The sources `trim_end()` a line before
+/// it is logged, so trailing whitespace is not part of the comparison.
 fn pop_if_copy(expected: &mut VecDeque<String>, line: &str) -> bool {
-    let copy = expected
-        .front()
-        .is_some_and(|e| e == line || e == text_of(line));
+    let copy = expected.front().is_some_and(|e| {
+        let e = e.trim_end();
+        e == line.trim_end() || e == text_of(line).trim_end()
+    });
     if copy {
         expected.pop_front();
     }

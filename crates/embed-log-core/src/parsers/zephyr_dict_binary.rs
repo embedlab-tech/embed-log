@@ -1121,6 +1121,35 @@ mod tests {
     }
 
     #[test]
+    fn a_console_line_with_trailing_spaces_does_not_decode_the_record_twice() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("trailing-spaces");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut stream = b"boot  \r\n".to_vec();
+        stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
+        stream.extend(b"ready\r\n");
+        let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
+        assert_eq!(expected.len(), 4, "{expected:?}");
+
+        // The sources trim_end() every line before it is logged.
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        let log: String = lines
+            .iter()
+            .map(|l| format!("[T] {}\n", l.trim_end()))
+            .collect();
+        let (decoded, report) = decode_log_with_database(&log, "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        let out: Vec<&str> = texts(&decoded)
+            .into_iter()
+            .filter(|l| !l.contains("database not loaded"))
+            .map(str::trim_end)
+            .collect();
+        let want: Vec<&str> = expected.iter().map(|l| l.trim_end()).collect();
+        assert_eq!(out, want);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_operator_command_that_mentions_a_marker_is_kept_in_place() {
         use crate::parsers::raw_decode::decode_log_with_database;
         let dir = temp_dir("command-with-marker");
