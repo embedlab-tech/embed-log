@@ -157,6 +157,8 @@ pub struct DictionaryControl {
     session: Arc<Mutex<SessionManager>>,
     artifact_name: String,
     capture_raw: Arc<AtomicBool>,
+    /// `parser.raw_capture`: a parser created at runtime keeps writing capture lines.
+    parser_raw_capture: bool,
 }
 
 pub struct DictionaryRuntime {
@@ -193,6 +195,7 @@ impl DictionaryControl {
             session,
             artifact_name: format!("{:x}", Sha256::digest(source.as_bytes())),
             capture_raw: Arc::new(AtomicBool::new(false)),
+            parser_raw_capture: config.raw_capture,
         };
         if matches!(
             config.parser_type.as_str(),
@@ -530,7 +533,8 @@ impl DictionaryControl {
         expected_generation: u64,
         arm: Option<Regex>,
     ) -> Result<DictionaryStatus, String> {
-        let config = {
+        // One lock for both reads: a reload may drop the entry between two of them.
+        let (config, info) = {
             let staged = self.staged.lock().unwrap();
             let db = staged
                 .get(dictionary_id)
@@ -540,14 +544,15 @@ impl DictionaryControl {
             let path = dir.join(format!("{dictionary_id}.json"));
             // Re-create from owned bytes: file edits cannot silently change the binding.
             atomic_write_file(&path, db.json.as_bytes()).map_err(|e| e.to_string())?;
-            ParserConfig {
+            let config = ParserConfig {
                 parser_type: parser_type.into(),
                 database: Some(path.to_string_lossy().into_owned().into()),
+                raw_capture: self.parser_raw_capture,
                 ..Default::default()
-            }
+            };
+            (config, db.info.clone())
         };
         let parser = try_create_dictionary_parser(&config)?;
-        let info = self.staged.lock().unwrap()[dictionary_id].info.clone();
         self.capture_raw.store(true, Ordering::Release);
         let (ack, receive) = oneshot::channel();
         let deadline = Instant::now() + APPLY_TIMEOUT;
@@ -583,8 +588,11 @@ impl DictionaryRuntime {
             let path = dir.join(format!("{}.json", db.dictionary_id));
             if !path.exists() {
                 let staged = self.control.staged.lock().unwrap();
-                atomic_write_file(&path, staged[&db.dictionary_id].json.as_bytes())
-                    .map_err(|e| e.to_string())?;
+                let json = &staged
+                    .get(&db.dictionary_id)
+                    .ok_or("the active dictionary was replaced; retry")?
+                    .json;
+                atomic_write_file(&path, json.as_bytes()).map_err(|e| e.to_string())?;
             }
             config.database = Some(path.to_string_lossy().into_owned().into());
         }

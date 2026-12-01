@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isErasedConsoleLine, parseAnsi } from '../../frontend/ansi.js';
+import { isErasedConsoleLine, mergedPaneText, parseAnsi } from '../../frontend/ansi.js';
 
 test('fully erased terminal redraws are transient, without prompt-name matching', () => {
     for (const raw of [
@@ -50,4 +50,14 @@ test('classification does not alter raw bytes or existing safe ANSI rendering', 
     assert.equal(isErasedConsoleLine(raw), true);
     assert.equal(raw, 'device> \x1b[8D\x1b[J');
     assert.equal(parseAnsi('<script>\x1b[31merr\x1b[0m'), '&lt;script&gt;<span class="ansi-1">err</span>');
+});
+
+test('raw_capture lines are hidden from panes, ordinary lines are not', () => {
+    assert.equal(isErasedConsoleLine('[dict-capture:v1] AAEC'), true);
+    assert.equal(isErasedConsoleLine('[dict-capture:v1] @idle'), true);
+    assert.equal(isErasedConsoleLine(mergedPaneText('DUT', '[dict-capture:v1] AAEC')), true);
+    assert.equal(isErasedConsoleLine(mergedPaneText('help', 'help: [dict-capture:v1] example')), false);
+    assert.equal(isErasedConsoleLine('help: [dict-capture:v1] example'), false);
+    assert.equal(mergedPaneText('DUT', 'boot'), 'DUT: boot');
+    assert.equal(isErasedConsoleLine('text [dict-capture:v1] AAEC'), false);
 });

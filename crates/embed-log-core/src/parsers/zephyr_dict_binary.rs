@@ -72,16 +72,29 @@ fn assumed_frame(bytes: &[u8]) -> AssumedFrame {
             // Both lengths are u16, so a real record can be up to ~128 KiB: never refuse
             // one for its size. An unusually long one has to look like a record header
             // before we simply wait for it; otherwise it is unclear and handled as such.
-            let total = 6 + ASSUMED_PTR_SIZE + ASSUMED_TIMESTAMP_SIZE + package + data;
+            let word = 6 + ASSUMED_PTR_SIZE + ASSUMED_TIMESTAMP_SIZE;
             if package > ASSUMED_USUAL_SECTION || data > ASSUMED_USUAL_SECTION {
-                let header = 6 + ASSUMED_PTR_SIZE + ASSUMED_TIMESTAMP_SIZE;
-                if bytes.len() < header {
+                if bytes.len() < word {
                     return AssumedFrame::NeedMore;
                 }
-                if !looks_binary(&bytes[1..header]) {
-                    return AssumedFrame::Uncertain(total);
+                if !looks_binary(&bytes[1..word]) {
+                    return AssumedFrame::Uncertain(word + package + data);
                 }
             }
+            // The timestamp is 4 or 8 bytes and only the missing dictionary knows which. A
+            // package starts with its end-of-args count (at least 2 words), so a smaller
+            // byte where the package should begin is the zero upper half of a 64-bit one.
+            // shortcut: a 64-bit timestamp whose upper half is not zero looks 32-bit and
+            // loses its last 4 bytes; upgrade by taking the width from the firmware.
+            if bytes.len() <= word {
+                return AssumedFrame::NeedMore;
+            }
+            let timestamp = if bytes[word] < 2 {
+                8
+            } else {
+                ASSUMED_TIMESTAMP_SIZE
+            };
+            let total = word - ASSUMED_TIMESTAMP_SIZE + timestamp + package + data;
             if bytes.len() < total {
                 AssumedFrame::NeedMore
             } else {
@@ -101,6 +114,24 @@ fn raw_line(bytes: &[u8]) -> String {
     )
 }
 
+fn capture_line(bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "{}{}",
+        crate::parsers::CAPTURE_LINE_PREFIX,
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn idle_capture_line(idle_for: Duration) -> String {
+    format!(
+        "{}{}:{}",
+        crate::parsers::CAPTURE_LINE_PREFIX,
+        crate::parsers::CAPTURE_IDLE,
+        idle_for.as_millis()
+    )
+}
+
 pub struct ZephyrDictBinaryParser {
     state: LoadState,
     pending: Vec<u8>,
@@ -110,6 +141,7 @@ pub struct ZephyrDictBinaryParser {
     console_text: Vec<u8>,
     records: usize,
     shadow: Option<Shadow>,
+    capture: bool,
 }
 
 impl ZephyrDictBinaryParser {
@@ -134,7 +166,14 @@ impl ZephyrDictBinaryParser {
             console_text: Vec::new(),
             records: 0,
             shadow: None,
+            capture: false,
         }
+    }
+
+    /// Write the received bytes to the log as `[dict-capture:v1]` lines (see the constant).
+    pub fn with_raw_capture(mut self, capture: bool) -> Self {
+        self.capture = capture;
+        self
     }
 
     /// No dictionary: keep console text readable and store every dictionary
@@ -319,10 +358,21 @@ impl StreamParser for ZephyrDictBinaryParser {
                     "[zephyr-dict: database not loaded ({err}); dictionary decoding disabled, preserving console text]"
                 ));
             }
-            self.feed_without_dictionary(data, &mut lines);
+            // Without a dictionary the record width is a guess (timestamp 4 or 8 bytes) and a
+            // wrong guess loses bytes from the per-record lines, so keep the bytes too,
+            // whatever raw_capture says. The offline decoder replays these, not the records.
+            // Each piece goes out with the lines found in it, as with a dictionary, so the
+            // decoder pairs capture and live lines piece by piece.
+            for chunk in data.chunks(4096) {
+                lines.push(capture_line(chunk));
+                self.feed_without_dictionary(chunk, &mut lines);
+            }
             return lines;
         }
         for chunk in data.chunks(4096) {
+            if self.capture {
+                lines.push(capture_line(chunk));
+            }
             self.pending.extend_from_slice(chunk);
             self.consume(&mut lines, false);
             // Wire length fields are u16; even a maximum-sized record is less
@@ -340,6 +390,8 @@ impl StreamParser for ZephyrDictBinaryParser {
         let mut lines = Vec::new();
         if matches!(self.state, LoadState::Failed(_)) {
             // A record that stalls is stored as it is, so the offline decoder sees every byte.
+            let abandons = idle_for >= INCOMPLETE_RECORD_IDLE_DEADLINE
+                && (self.shadow.is_some() || !self.pending.is_empty());
             if idle_for >= INCOMPLETE_RECORD_IDLE_DEADLINE {
                 // Bytes kept aside for an unclear long record are stored too: a real record
                 // that arrived after stray text would otherwise be lost with the session.
@@ -354,6 +406,9 @@ impl StreamParser for ZephyrDictBinaryParser {
                 }
             }
             flush_binary_console(&mut self.console_text, &mut lines);
+            if abandons || !lines.is_empty() {
+                lines.insert(0, idle_capture_line(idle_for));
+            }
             return lines;
         }
         // shortcut: valid data delayed beyond 5 s can be lost; only explicit
@@ -372,6 +427,11 @@ impl StreamParser for ZephyrDictBinaryParser {
                 self.skipped
             ));
             self.skipped = 0;
+        }
+        // A short idle that released text matters too: without it a replay would join
+        // "left" and "right" that the live decoder printed as two lines.
+        if self.capture && !lines.is_empty() {
+            lines.insert(0, idle_capture_line(idle_for));
         }
         lines
     }
@@ -457,6 +517,22 @@ mod tests {
         f.write_all(serde_json::to_string(&db).unwrap().as_bytes())
             .unwrap();
         path.display().to_string()
+    }
+
+    /// Lines of a parser without a dictionary, minus the byte-capture lines it always adds.
+    fn feed_plain(parser: &mut ZephyrDictBinaryParser, data: &[u8]) -> Vec<String> {
+        drop_capture(parser.feed(data))
+    }
+
+    fn idle_plain(parser: &mut ZephyrDictBinaryParser, idle: Duration) -> Vec<String> {
+        drop_capture(parser.on_idle(idle))
+    }
+
+    fn drop_capture(lines: Vec<String>) -> Vec<String> {
+        lines
+            .into_iter()
+            .filter(|l| !l.starts_with(crate::parsers::CAPTURE_LINE_PREFIX))
+            .collect()
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -683,13 +759,19 @@ mod tests {
     #[test]
     fn binary_missing_dictionary_reports_once_and_junk_is_bounded() {
         let mut failed = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
-        assert_eq!(failed.feed(&[0, 0, 0]).len(), 1);
-        assert!(failed.feed(&[0, 0]).is_empty());
-        assert_eq!(failed.feed(b"shell ready\r\n"), vec!["shell ready"]);
-        assert!(failed.feed(b"uart:~$ ").is_empty());
-        assert_eq!(failed.on_idle(Duration::from_secs(1)), vec!["uart:~$ "]);
-        assert!(failed.on_idle(Duration::from_secs(2)).is_empty());
-        failed.feed(&vec![b'x'; 1024 * 1024]);
+        assert_eq!(feed_plain(&mut failed, &[0, 0, 0]).len(), 1);
+        assert!(feed_plain(&mut failed, &[0, 0]).is_empty());
+        assert_eq!(
+            feed_plain(&mut failed, b"shell ready\r\n"),
+            vec!["shell ready"]
+        );
+        assert!(feed_plain(&mut failed, b"uart:~$ ").is_empty());
+        assert_eq!(
+            idle_plain(&mut failed, Duration::from_secs(1)),
+            vec!["uart:~$ "]
+        );
+        assert!(idle_plain(&mut failed, Duration::from_secs(2)).is_empty());
+        feed_plain(&mut failed, &vec![b'x'; 1024 * 1024]);
         assert!(failed.console_text.len() < 64 * 1024);
         let dir = temp_dir("binary-bound");
         let db = write_test_db(&dir, &[(0x1000, "ok")]);
@@ -716,7 +798,7 @@ mod tests {
         stream.extend(&record);
         stream.extend(b"tail\r\n");
         let mut failed = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
-        let lines = failed.feed(&stream);
+        let lines = feed_plain(&mut failed, &stream);
         assert!(lines[0].contains("database not loaded"));
         assert_eq!(lines[1], "shell ready");
         assert!(lines[2].starts_with(crate::parsers::RAW_LINE_PREFIX));
@@ -736,17 +818,406 @@ mod tests {
         let mut piecewise = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
         let mut again = Vec::new();
         for byte in &stream {
-            again.extend(piecewise.feed(&[*byte]));
+            again.extend(feed_plain(&mut piecewise, &[*byte]));
         }
         assert_eq!(again, lines);
 
         // A record that stalls is stored as it is after the idle deadline.
         let mut stalled = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
-        stalled.feed(&record[..9]);
-        let flushed = stalled.on_idle(INCOMPLETE_RECORD_IDLE_DEADLINE);
+        feed_plain(&mut stalled, &record[..9]);
+        let flushed = idle_plain(&mut stalled, INCOMPLETE_RECORD_IDLE_DEADLINE);
         assert_eq!(flushed.len(), 1);
         assert_eq!(raw_payload(&flushed[0]), &record[..9]);
-        assert!(stalled.on_idle(INCOMPLETE_RECORD_IDLE_DEADLINE).is_empty());
+        assert!(idle_plain(&mut stalled, INCOMPLETE_RECORD_IDLE_DEADLINE).is_empty());
+    }
+
+    /// What the session `.log` holds: every parser line under one timestamp prefix.
+    fn log_of(lines: &[String]) -> String {
+        lines.iter().map(|l| format!("[T] {l}\n")).collect()
+    }
+
+    #[test]
+    fn raw_capture_replays_exactly_what_the_live_decoder_saw() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("raw-capture");
+        let db = write_test_db(&dir, &[(0x1000, "hello"), (0x2000, "world")]);
+        // Boot noise, a record whose declared length never arrives (the decoder waits for
+        // it), more records, and finally silence: the idle abandon is part of what happened.
+        let mut stream = vec![0u8];
+        stream.extend(b"boot\r\n");
+        let mut stalled = encode_normal_message(3, 1, 9, 0x1000, &[], &[]);
+        stalled[4] = 0x60;
+        stalled[5] = 0xEA;
+        stream.extend(&stalled);
+        for n in 1..=3u32 {
+            stream.extend(encode_normal_message(3, 1, n, 0x2000, &[], &[]));
+            stream.extend(format!("console {n}\r\n").as_bytes());
+        }
+
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = Vec::new();
+        for piece in stream.chunks(7) {
+            lines.extend(live.feed(piece));
+        }
+        lines.extend(live.on_idle(INCOMPLETE_RECORD_IDLE_DEADLINE));
+        let live_text: Vec<&String> = lines
+            .iter()
+            .filter(|l| !l.starts_with(crate::parsers::CAPTURE_LINE_PREFIX))
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == &format!("{}@idle:5000", crate::parsers::CAPTURE_LINE_PREFIX)),
+            "the idle abandon is recorded"
+        );
+        assert!(
+            live_text.iter().any(|l| l.contains("abandoned")),
+            "the stream really stalled: {live_text:?}"
+        );
+
+        let (decoded, report) =
+            decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let replayed: Vec<&str> = decoded
+            .lines()
+            .map(|l| l.strip_prefix("[T] ").unwrap())
+            .collect();
+        assert_eq!(
+            replayed,
+            live_text.iter().map(|l| l.as_str()).collect::<Vec<_>>(),
+            "replaying the capture gives the live output, once"
+        );
+        assert_eq!(report.raw_bytes, stream.len());
+        assert_eq!(report.dropped_live_lines, live_text.len());
+
+        // Off by default: no capture lines at all.
+        let mut plain = ZephyrDictBinaryParser::new(&db);
+        assert!(!plain
+            .feed(&stream)
+            .iter()
+            .any(|l| l.starts_with(crate::parsers::CAPTURE_LINE_PREFIX)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_capture_replay_keeps_short_idle_boundaries() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("raw-capture-short-idle");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = live.feed(&encode_normal_message(3, 1, 1, 0x1000, &[], &[]));
+        lines.extend(live.feed(b"left"));
+        lines.extend(live.on_idle(Duration::from_secs(1)));
+        lines.extend(live.feed(b"right\n"));
+        let (decoded, _) = decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let out: Vec<&str> = decoded.lines().collect();
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(
+            out[1].ends_with("left") && out[2].ends_with("right"),
+            "{out:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_capture_decode_keeps_lines_it_cannot_replay() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("raw-capture-foreign-lines");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let record = encode_normal_message(3, 1, 1, 0x1000, &[], &[]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = vec!["Boot OK".to_string()];
+        lines.extend(live.feed(&record));
+        lines.push("[TX::UI] ping".into());
+        // The same text sent as TX must not be mistaken for the live copy of an RX line.
+        lines.extend(live.feed(b"right\n"));
+        lines.insert(lines.len() - 1, "[TX::UI] right".into());
+        lines.push("mentions [dict-capture:v1] in text".into());
+        let (decoded, report) =
+            decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let out: Vec<&str> = decoded.lines().collect();
+        assert_eq!(out.len(), 6, "{out:?}");
+        assert!(out[0].ends_with("Boot OK") && out[1].ends_with("app: hello"));
+        assert!(out[2].ends_with("[TX::UI] ping") && out[5].ends_with("in text"));
+        assert_eq!(
+            out.iter().filter(|l| l.ends_with("[TX::UI] right")).count(),
+            1
+        );
+        assert_eq!(out.iter().filter(|l| l.ends_with("] right")).count(), 2);
+        assert_eq!(report.dropped_live_lines, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn raw_payloads(lines: &[String], prefix: &str) -> Vec<u8> {
+        use base64::Engine;
+        lines
+            .iter()
+            .filter_map(|l| l.strip_prefix(prefix))
+            .flat_map(|b| base64::engine::general_purpose::STANDARD.decode(b).unwrap())
+            .collect()
+    }
+
+    /// A record whose timestamp is 64-bit: four more zero bytes where the package starts.
+    fn record_64bit_timestamp(upper: u8) -> Vec<u8> {
+        let mut record = encode_normal_message(
+            3,
+            1,
+            7,
+            0x1000,
+            &[],
+            &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 1, 2],
+        );
+        for _ in 0..4 {
+            record.insert(14, upper);
+        }
+        record
+    }
+
+    #[test]
+    fn no_dictionary_keeps_every_byte_of_a_64bit_timestamp_record() {
+        let record = record_64bit_timestamp(0);
+        let mut parser = ZephyrDictBinaryParser::new("/nonexistent/db.json");
+        let lines = parser.feed(&record);
+        assert_eq!(
+            raw_payloads(&lines, crate::parsers::RAW_LINE_PREFIX),
+            record
+        );
+    }
+
+    #[test]
+    fn no_dictionary_keeps_every_byte_even_when_the_timestamp_width_is_misjudged() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("no-dictionary-64bit");
+        let db = db_64bit_timestamp(&dir);
+        // A non-zero upper half hides the 64-bit width from the guess; the capture lines
+        // still hold every byte, so the log decodes with the dictionary afterwards.
+        let record = record_64bit_timestamp(7);
+        let mut stream = b"boot\r\n".to_vec();
+        stream.extend(&record);
+        stream.extend(b"tail\r\n");
+        let mut parser = ZephyrDictBinaryParser::new("/nonexistent/db.json");
+        let mut lines = Vec::new();
+        for piece in stream.chunks(5) {
+            lines.extend(parser.feed(piece));
+        }
+        assert_eq!(
+            raw_payloads(&lines, crate::parsers::CAPTURE_LINE_PREFIX),
+            stream
+        );
+        let (decoded, report) =
+            decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        assert!(decoded.contains("app: hello"), "{decoded}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_capture_line_without_a_timestamp_prefix_is_still_replayed() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("capture-no-prefix");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let lines = live.feed(&encode_normal_message(3, 1, 1, 0x1000, &[], &[]));
+        for log in [lines.join("\n") + "\n", log_of(&lines)] {
+            let (decoded, report) = decode_log_with_database(&log, "zephyr-dict", &db).unwrap();
+            assert_eq!(report.records, 1, "{log}");
+            assert!(decoded.contains("app: hello"), "{decoded}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn db_64bit_timestamp(dir: &std::path::Path) -> String {
+        let db = write_test_db(dir, &[(0x1000, "hello")]);
+        let json = std::fs::read_to_string(&db).unwrap();
+        let patched = json.replace(
+            "\"kconfigs\":{}",
+            "\"kconfigs\":{\"CONFIG_LOG_TIMESTAMP_64BIT\":\"y\"}",
+        );
+        assert_ne!(json, patched);
+        std::fs::write(&db, patched).unwrap();
+        db
+    }
+
+    /// The text of every output line, timestamp prefix removed, in order.
+    fn texts(decoded: &str) -> Vec<&str> {
+        decoded
+            .lines()
+            .map(|l| l.strip_prefix("[T] ").unwrap_or(l))
+            .collect()
+    }
+
+    #[test]
+    fn a_misframed_live_text_line_is_not_kept_next_to_the_replayed_record() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("misframed-live-text");
+        let db = db_64bit_timestamp(&dir);
+        // The record ends in printable bytes and a non-zero upper timestamp half hides its
+        // width, so the live no-dictionary parser showed "ABCDready" as console text.
+        let mut record = encode_normal_message(3, 1, 7, 0x1000, &[], b"ABCD");
+        for _ in 0..4 {
+            record.insert(14, 7);
+        }
+        let mut stream = record;
+        stream.extend(b"ready\r\n");
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        assert!(lines.iter().any(|l| l == "ABCDready"), "{lines:?}");
+        let (decoded, _) = decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let out = texts(&decoded);
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(out[0].contains("database not loaded"));
+        assert!(out[1].ends_with("<inf> app: hello"), "{out:?}");
+        assert!(out[2].ends_with("|ABCD"), "{out:?}");
+        assert_eq!(out[3], "ready");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_shared_by_both_parsers_does_not_decode_the_record_twice() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("shared-line");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        // One read: console text, a record, console text.
+        let mut stream = b"boot\r\n".to_vec();
+        stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
+        stream.extend(b"ready\r\n");
+        let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
+        assert_eq!(expected.len(), 4, "{expected:?}");
+
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        let (decoded, report) =
+            decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        let out: Vec<&str> = texts(&decoded)
+            .into_iter()
+            .filter(|l| !l.contains("database not loaded"))
+            .collect();
+        assert_eq!(out, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_over_the_chunk_size_without_a_dictionary_decodes_the_record_once() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("read-over-chunk");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        // One 4103-byte read (UDP sources deliver these): the record straddles the 4096 mark.
+        let mut stream = vec![b'x'; 4090];
+        stream.extend(b"\r\n");
+        stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
+        stream.extend(b"ready\r\n");
+        assert!(stream.len() > 4096);
+        let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
+        assert_eq!(expected.len(), 4, "{expected:?}");
+
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        let (decoded, report) =
+            decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        let out: Vec<&str> = texts(&decoded)
+            .into_iter()
+            .filter(|l| !l.contains("database not loaded"))
+            .collect();
+        assert_eq!(out, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_console_line_with_trailing_spaces_does_not_decode_the_record_twice() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("trailing-spaces");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut stream = b"boot  \r\n".to_vec();
+        stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
+        stream.extend(b"ready\r\n");
+        let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
+        assert_eq!(expected.len(), 4, "{expected:?}");
+
+        // The sources trim_end() every line before it is logged.
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        let log: String = lines
+            .iter()
+            .map(|l| format!("[T] {}\n", l.trim_end()))
+            .collect();
+        let (decoded, report) = decode_log_with_database(&log, "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        let out: Vec<&str> = texts(&decoded)
+            .into_iter()
+            .filter(|l| !l.contains("database not loaded"))
+            .map(str::trim_end)
+            .collect();
+        let want: Vec<&str> = expected.iter().map(|l| l.trim_end()).collect();
+        assert_eq!(out, want);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_blank_console_line_that_the_source_skips_does_not_decode_the_record_twice() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("blank-line");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut stream = b"  \r\n".to_vec();
+        stream.extend(encode_normal_message(3, 1, 1, 0x1000, &[], &[1, 2, 3, 4]));
+        stream.extend(b"ready\r\n");
+        let expected = ZephyrDictBinaryParser::new(&db).feed(&stream);
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        // The sources trim_end() a line and skip it when nothing is left.
+        let log: String = lines
+            .iter()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("[T] {l}\n"))
+            .collect();
+        let (decoded, report) = decode_log_with_database(&log, "zephyr-dict", &db).unwrap();
+        assert_eq!(report.records, 1, "{decoded}");
+        let out: Vec<&str> = texts(&decoded)
+            .into_iter()
+            .filter(|l| !l.contains("database not loaded"))
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let want: Vec<&str> = expected
+            .iter()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(want.len(), 3, "{want:?}");
+        assert_eq!(out, want);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_operator_command_that_mentions_a_marker_is_kept_in_place() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("command-with-marker");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = live.feed(&encode_normal_message(3, 1, 1, 0x1000, &[], &[]));
+        lines.push("[TX::UI] echo [dict-raw:v1] example".into());
+        lines.extend(live.feed(b"ready\r\n"));
+        let (decoded, _) = decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let out = texts(&decoded);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out[0].ends_with("<inf> app: hello"));
+        assert_eq!(out[1], "[TX::UI] echo [dict-raw:v1] example");
+        assert_eq!(out[2], "ready");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn console_text_that_looks_like_a_timestamp_is_not_listed_twice() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("console-text-like-timestamp");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = live.feed(&encode_normal_message(3, 1, 1, 0x1000, &[], &[]));
+        lines.extend(live.feed(b"[app] hello\r\n"));
+        // A log without timestamp prefixes: "[app] " must not be read as one.
+        let log: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let (decoded, _) = decode_log_with_database(&log, "zephyr-dict", &db).unwrap();
+        let out = texts(&decoded);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[0].ends_with("<inf> app: hello"));
+        assert_eq!(out[1], "[app] hello");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -768,7 +1239,7 @@ mod tests {
         // What the session .log holds when the dictionary was missing.
         let mut failed = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
         let mut log = String::new();
-        for line in failed.feed(&stream) {
+        for line in feed_plain(&mut failed, &stream) {
             log.push_str(&format!("[2026-11-26 17:05:26.787] {line}\n"));
         }
         let (decoded, report) = decode_log_with_database(&log, "zephyr-dict", &db).unwrap();
@@ -832,7 +1303,7 @@ mod tests {
             stream.extend(&record);
             stream.extend(b"tail\r\n");
             let mut failed = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
-            let lines = failed.feed(&stream);
+            let lines = feed_plain(&mut failed, &stream);
             let raw: Vec<&String> = lines
                 .iter()
                 .filter(|l| l.starts_with(crate::parsers::RAW_LINE_PREFIX))
@@ -856,7 +1327,7 @@ mod tests {
                 let data: Vec<u8> = (0..extra).map(|i| (i % 251) as u8).collect();
                 let record = encode_normal_message(3, source, 7, 0x1000, &[], &data);
                 let mut failed = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
-                let lines = failed.feed(&record);
+                let lines = feed_plain(&mut failed, &record);
                 let raw: Vec<&String> = lines
                     .iter()
                     .filter(|l| l.starts_with(crate::parsers::RAW_LINE_PREFIX))
@@ -883,7 +1354,7 @@ mod tests {
             stream.extend(&record);
             stream.extend(b"after\r\n");
             let mut failed = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
-            let lines = failed.feed(&stream);
+            let lines = feed_plain(&mut failed, &stream);
             let raw: Vec<&String> = lines
                 .iter()
                 .filter(|l| l.starts_with(crate::parsers::RAW_LINE_PREFIX))
@@ -904,8 +1375,8 @@ mod tests {
         let mut stream = b"\x00 READY for input\r\n".to_vec();
         stream.extend(&record);
         let mut failed = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
-        let mut lines = failed.feed(&stream);
-        lines.extend(failed.on_idle(INCOMPLETE_RECORD_IDLE_DEADLINE));
+        let mut lines = feed_plain(&mut failed, &stream);
+        lines.extend(idle_plain(&mut failed, INCOMPLETE_RECORD_IDLE_DEADLINE));
         let stored: Vec<u8> = lines
             .iter()
             .filter(|l| l.starts_with(crate::parsers::RAW_LINE_PREFIX))
@@ -921,7 +1392,7 @@ mod tests {
     fn a_stray_nul_before_console_text_still_does_not_swallow_the_text() {
         // The long-record allowance must not make text after a NUL look like a record.
         let mut failed = ZephyrDictBinaryParser::new("/nonexistent/binary-dictionary.json");
-        let lines = failed.feed(b"\0PROMPT> ready for input\r\nnext line\r\n");
+        let lines = feed_plain(&mut failed, b"\0PROMPT> ready for input\r\nnext line\r\n");
         assert!(
             lines.contains(&"PROMPT> ready for input".to_string()),
             "{lines:?}"
