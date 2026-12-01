@@ -379,13 +379,6 @@ impl StreamParser for ZephyrDictBinaryParser {
         // shortcut: valid data delayed beyond 5 s can be lost; only explicit
         // framing/reset signals could make bounded recovery lossless.
         if idle_for >= INCOMPLETE_RECORD_IDLE_DEADLINE && !self.pending.is_empty() {
-            if self.capture {
-                lines.push(format!(
-                    "{}{}",
-                    crate::parsers::CAPTURE_LINE_PREFIX,
-                    crate::parsers::CAPTURE_IDLE
-                ));
-            }
             self.synchronized = false;
             lines.push(
                 "[zephyr-dict: incomplete record abandoned after 5 s idle; synchronization lost; valid delayed data may be lost]".into(),
@@ -399,6 +392,19 @@ impl StreamParser for ZephyrDictBinaryParser {
                 self.skipped
             ));
             self.skipped = 0;
+        }
+        // A short idle that released text matters too: without it a replay would join
+        // "left" and "right" that the live decoder printed as two lines.
+        if self.capture && !lines.is_empty() {
+            lines.insert(
+                0,
+                format!(
+                    "{}{}:{}",
+                    crate::parsers::CAPTURE_LINE_PREFIX,
+                    crate::parsers::CAPTURE_IDLE,
+                    idle_for.as_millis()
+                ),
+            );
         }
         lines
     }
@@ -812,7 +818,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l == &format!("{}@idle", crate::parsers::CAPTURE_LINE_PREFIX)),
+                .any(|l| l == &format!("{}@idle:5000", crate::parsers::CAPTURE_LINE_PREFIX)),
             "the idle abandon is recorded"
         );
         assert!(
@@ -840,6 +846,47 @@ mod tests {
             .feed(&stream)
             .iter()
             .any(|l| l.starts_with(crate::parsers::CAPTURE_LINE_PREFIX)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_capture_replay_keeps_short_idle_boundaries() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("raw-capture-short-idle");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = live.feed(&encode_normal_message(3, 1, 1, 0x1000, &[], &[]));
+        lines.extend(live.feed(b"left"));
+        lines.extend(live.on_idle(Duration::from_secs(1)));
+        lines.extend(live.feed(b"right\n"));
+        let (decoded, _) = decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let out: Vec<&str> = decoded.lines().collect();
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(
+            out[1].ends_with("left") && out[2].ends_with("right"),
+            "{out:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_capture_decode_keeps_lines_it_cannot_replay() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("raw-capture-foreign-lines");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let record = encode_normal_message(3, 1, 1, 0x1000, &[], &[]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = vec!["Boot OK".to_string()];
+        lines.extend(live.feed(&record));
+        lines.push("[TX::UI] ping".into());
+        lines.push("mentions [dict-capture:v1] in text".into());
+        let (decoded, report) =
+            decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let out: Vec<&str> = decoded.lines().collect();
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(out[0].ends_with("Boot OK") && out[1].ends_with("app: hello"));
+        assert!(out[2].ends_with("[TX::UI] ping") && out[3].ends_with("in text"));
+        assert_eq!(report.dropped_live_lines, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

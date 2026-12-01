@@ -55,5 +55,7 @@ test('classification does not alter raw bytes or existing safe ANSI rendering', 
 test('raw_capture lines are hidden from panes, ordinary lines are not', () => {
     assert.equal(isErasedConsoleLine('[dict-capture:v1] AAEC'), true);
     assert.equal(isErasedConsoleLine('[dict-capture:v1] @idle'), true);
+    assert.equal(isErasedConsoleLine('DUT: [dict-capture:v1] AAEC'), true);
+    assert.equal(isErasedConsoleLine('DUT: [dict-capture:v1] @idle:1000'), true);
     assert.equal(isErasedConsoleLine('text [dict-capture:v1] AAEC'), false);
 });

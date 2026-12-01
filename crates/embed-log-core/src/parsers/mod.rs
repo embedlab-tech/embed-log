@@ -19,11 +19,12 @@ pub use zephyr_dict::{validate_dictionary, ZephyrDictParser};
 pub const RAW_LINE_PREFIX: &str = "[dict-raw:v1] ";
 
 /// Prefix of a `.log` line that records bytes the parser received while it decoded them
-/// (`parser.raw_capture: true`). The rest is the Base64 of one read, or `@idle` where the
-/// parser gave up on an incomplete record after an idle period. The decoded lines stay
+/// (`parser.raw_capture: true`). The rest is the Base64 of one read, or `@idle:<ms>` where an
+/// idle period of that many milliseconds made the parser release text or give up on an
+/// incomplete record. The decoded lines stay
 /// in the log too; offline decoding replays the capture lines instead of them.
 pub const CAPTURE_LINE_PREFIX: &str = "[dict-capture:v1] ";
-/// Payload of a capture line that marks an idle abandon.
+/// Payload prefix of a capture line that marks an idle period (`@idle:<ms>`).
 pub const CAPTURE_IDLE: &str = "@idle";
 
 /// Decode one line of device console text.

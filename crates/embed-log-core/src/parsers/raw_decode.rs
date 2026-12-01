@@ -11,6 +11,7 @@ use super::{
 };
 use crate::config::models::ParserConfig;
 use base64::Engine;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 const HEX_MARKER: &str = "##ZLOGV1##";
@@ -71,6 +72,17 @@ fn emit(
     }
 }
 
+/// Offset of a capture record in a log line: only at the start of the text, after the
+/// `[timestamp] ` prefix, so ordinary text that merely mentions the marker is not one.
+fn capture_at(line: &str) -> Option<usize> {
+    let at = if line.starts_with(CAPTURE_LINE_PREFIX) {
+        0
+    } else {
+        line.strip_prefix('[')?.find("] ")? + 3
+    };
+    line[at..].starts_with(CAPTURE_LINE_PREFIX).then_some(at)
+}
+
 pub fn decode_log(
     input: &str,
     parser: &mut dyn StreamParser,
@@ -80,31 +92,35 @@ pub fn decode_log(
     let mut report = DecodeReport::default();
     let mut prefix = String::new();
     // A log written with `parser.raw_capture` holds the decoded lines too. Replaying the
-    // capture reproduces them, so they are left out instead of appearing twice.
-    let captured = !hex && input.lines().any(|l| l.contains(CAPTURE_LINE_PREFIX));
+    // capture reproduces them, so the live copy of each is left out instead of appearing
+    // twice. Only a line equal to the next replayed one is dropped; anything else
+    // (a [TX] entry, a note) is not derived from the captured bytes and stays.
+    let captured = !hex && input.lines().any(|l| capture_at(l).is_some());
+    let mut replayed: VecDeque<String> = VecDeque::new();
 
     for original in input.split_inclusive('\n') {
         let line = original.trim_end_matches(['\n', '\r']);
         if captured {
-            if let Some(at) = line.find(CAPTURE_LINE_PREFIX) {
+            if let Some(at) = capture_at(line) {
                 let payload = line[at + CAPTURE_LINE_PREFIX.len()..].trim();
                 report.capture_lines += 1;
                 prefix = line[..at].to_string();
-                if payload == CAPTURE_IDLE {
-                    emit(
-                        parser.on_idle(Duration::from_secs(6)),
-                        &prefix,
-                        &mut out,
-                        &mut report,
-                        false,
-                    );
+                replayed.clear();
+                if let Some(idle) = payload.strip_prefix(CAPTURE_IDLE) {
+                    // A bare `@idle` is the earlier format: it always meant the long idle.
+                    let ms = idle.strip_prefix(':').and_then(|m| m.parse().ok());
+                    let produced = parser.on_idle(Duration::from_millis(ms.unwrap_or(6000)));
+                    replayed.extend(produced.iter().cloned());
+                    emit(produced, &prefix, &mut out, &mut report, false);
                     continue;
                 }
                 match base64::engine::general_purpose::STANDARD.decode(payload) {
                     Ok(bytes) if !bytes.is_empty() => {
                         report.raw_lines += 1;
                         report.raw_bytes += bytes.len();
-                        emit(parser.feed(&bytes), &prefix, &mut out, &mut report, false);
+                        let produced = parser.feed(&bytes);
+                        replayed.extend(produced.iter().cloned());
+                        emit(produced, &prefix, &mut out, &mut report, false);
                     }
                     _ => {
                         report.invalid_lines += 1;
@@ -113,8 +129,16 @@ pub fn decode_log(
                 }
                 continue;
             }
-            if !line.contains(RAW_LINE_PREFIX) {
+            if replayed
+                .front()
+                .is_some_and(|l| !l.is_empty() && line.ends_with(l.as_str()))
+            {
+                replayed.pop_front();
                 report.dropped_live_lines += 1;
+                continue;
+            }
+            if !line.contains(RAW_LINE_PREFIX) {
+                out.push_str(original);
                 continue;
             }
         }
