@@ -7,7 +7,8 @@
 //! parser in file order, so decoding is the same code path as live decoding.
 //! Every other line is copied unchanged.
 use super::{
-    try_create_dictionary_parser, StreamParser, CAPTURE_IDLE, CAPTURE_LINE_PREFIX, RAW_LINE_PREFIX,
+    try_create_dictionary_parser, StreamParser, ZephyrDictBinaryParser, CAPTURE_IDLE,
+    CAPTURE_LINE_PREFIX, RAW_LINE_PREFIX,
 };
 use crate::config::models::ParserConfig;
 use base64::Engine;
@@ -96,6 +97,28 @@ fn text_of(line: &str) -> &str {
     &line[text_start(line)..]
 }
 
+/// The live copy of an expected line, with or without a timestamp prefix (a log without one
+/// may start with `[app] `, which looks like a prefix).
+fn pop_if_copy(expected: &mut VecDeque<String>, line: &str) -> bool {
+    let copy = expected
+        .front()
+        .is_some_and(|e| e == line || e == text_of(line));
+    if copy {
+        expected.pop_front();
+    }
+    copy
+}
+
+/// What a no-dictionary parser wrote for the log besides the capture itself. Its one notice
+/// names the path it tried, which the re-run cannot know, so it is not expected here and
+/// stays in the output as the record of that state.
+fn without_capture(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|l| !l.starts_with(CAPTURE_LINE_PREFIX) && !l.contains("database not loaded"))
+        .collect()
+}
+
 pub fn decode_log(
     input: &str,
     parser: &mut dyn StreamParser,
@@ -104,12 +127,18 @@ pub fn decode_log(
     let mut out = String::with_capacity(input.len());
     let mut report = DecodeReport::default();
     let mut prefix = String::new();
-    // A log written with `parser.raw_capture` holds the decoded lines too. Replaying the
-    // capture reproduces them, so the live copy of each is left out instead of appearing
-    // twice. Only a line equal to the next replayed one is dropped; anything else
-    // (a [TX] entry, a note) is not derived from the captured bytes and stays.
+    // A log written with `parser.raw_capture` (or without a dictionary) holds the lines the
+    // live parser decoded too. Replaying the capture reproduces them, so the live copy of each
+    // is left out instead of appearing twice. Only a line equal to the next expected one is
+    // dropped; anything else (a [TX] entry, a note) is not derived from the captured bytes.
+    // Two things can have produced the live lines: a parser with the dictionary, which the
+    // replay equals, or one without it, which `no_dictionary` re-runs.
+    // shortcut: a log that changes between the two mid-way compares against a no-dictionary
+    // run that started at the top; its worst case is a stray line, never lost data.
     let captured = !hex && input.lines().any(|l| capture_at(l).is_some());
     let mut replayed: VecDeque<String> = VecDeque::new();
+    let mut live_no_dictionary: VecDeque<String> = VecDeque::new();
+    let mut no_dictionary = ZephyrDictBinaryParser::new("");
 
     for original in input.split_inclusive('\n') {
         let line = original.trim_end_matches(['\n', '\r']);
@@ -119,41 +148,45 @@ pub fn decode_log(
                 report.capture_lines += 1;
                 prefix = line[..at].to_string();
                 replayed.clear();
-                if let Some(idle) = payload.strip_prefix(CAPTURE_IDLE) {
+                live_no_dictionary.clear();
+                let produced = if let Some(idle) = payload.strip_prefix(CAPTURE_IDLE) {
                     // A bare `@idle` is the earlier format: it always meant the long idle.
                     let ms = idle.strip_prefix(':').and_then(|m| m.parse().ok());
-                    let produced = parser.on_idle(Duration::from_millis(ms.unwrap_or(6000)));
-                    replayed.extend(produced.iter().cloned());
-                    emit(produced, &prefix, &mut out, &mut report, false);
-                    continue;
-                }
-                match base64::engine::general_purpose::STANDARD.decode(payload) {
-                    Ok(bytes) if !bytes.is_empty() => {
-                        report.raw_lines += 1;
-                        report.raw_bytes += bytes.len();
-                        let produced = parser.feed(&bytes);
-                        replayed.extend(produced.iter().cloned());
-                        emit(produced, &prefix, &mut out, &mut report, false);
+                    let idle = Duration::from_millis(ms.unwrap_or(6000));
+                    live_no_dictionary.extend(without_capture(no_dictionary.on_idle(idle)));
+                    parser.on_idle(idle)
+                } else {
+                    match base64::engine::general_purpose::STANDARD.decode(payload) {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            report.raw_lines += 1;
+                            report.raw_bytes += bytes.len();
+                            live_no_dictionary.extend(without_capture(no_dictionary.feed(&bytes)));
+                            parser.feed(&bytes)
+                        }
+                        _ => {
+                            report.invalid_lines += 1;
+                            out.push_str(original);
+                            continue;
+                        }
                     }
-                    _ => {
-                        report.invalid_lines += 1;
-                        out.push_str(original);
-                    }
-                }
+                };
+                replayed.extend(produced.iter().cloned());
+                emit(produced, &prefix, &mut out, &mut report, false);
                 continue;
             }
-            if replayed.front().is_some_and(|l| l == text_of(line)) {
-                replayed.pop_front();
+            if [&mut replayed, &mut live_no_dictionary]
+                .into_iter()
+                .any(|expected| pop_if_copy(expected, line))
+            {
                 report.dropped_live_lines += 1;
                 continue;
             }
-            if line.contains(RAW_LINE_PREFIX) {
-                // The capture lines hold these bytes already; feeding both would decode twice.
-                report.dropped_live_lines += 1;
+            if text_of(line).starts_with(RAW_LINE_PREFIX) {
+                // A record from before the capture started: decoded below like any raw line.
             } else {
                 out.push_str(original);
+                continue;
             }
-            continue;
         }
         let found = if hex {
             line.find(HEX_MARKER)

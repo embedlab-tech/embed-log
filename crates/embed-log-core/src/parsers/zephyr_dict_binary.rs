@@ -983,17 +983,7 @@ mod tests {
     fn no_dictionary_keeps_every_byte_even_when_the_timestamp_width_is_misjudged() {
         use crate::parsers::raw_decode::decode_log_with_database;
         let dir = temp_dir("no-dictionary-64bit");
-        let db = write_test_db(&dir, &[(0x1000, "hello")]);
-        let json = std::fs::read_to_string(&db).unwrap();
-        assert!(json.contains("\"kconfigs\":{}"));
-        std::fs::write(
-            &db,
-            json.replace(
-                "\"kconfigs\":{}",
-                "\"kconfigs\":{\"CONFIG_LOG_TIMESTAMP_64BIT\":\"y\"}",
-            ),
-        )
-        .unwrap();
+        let db = db_64bit_timestamp(&dir);
         // A non-zero upper half hides the 64-bit width from the guess; the capture lines
         // still hold every byte, so the log decodes with the dictionary afterwards.
         let record = record_64bit_timestamp(7);
@@ -1028,6 +1018,87 @@ mod tests {
             assert_eq!(report.records, 1, "{log}");
             assert!(decoded.contains("app: hello"), "{decoded}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn db_64bit_timestamp(dir: &std::path::Path) -> String {
+        let db = write_test_db(dir, &[(0x1000, "hello")]);
+        let json = std::fs::read_to_string(&db).unwrap();
+        let patched = json.replace(
+            "\"kconfigs\":{}",
+            "\"kconfigs\":{\"CONFIG_LOG_TIMESTAMP_64BIT\":\"y\"}",
+        );
+        assert_ne!(json, patched);
+        std::fs::write(&db, patched).unwrap();
+        db
+    }
+
+    /// The text of every output line, timestamp prefix removed, in order.
+    fn texts(decoded: &str) -> Vec<&str> {
+        decoded
+            .lines()
+            .map(|l| l.strip_prefix("[T] ").unwrap_or(l))
+            .collect()
+    }
+
+    #[test]
+    fn a_misframed_live_text_line_is_not_kept_next_to_the_replayed_record() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("misframed-live-text");
+        let db = db_64bit_timestamp(&dir);
+        // The record ends in printable bytes and a non-zero upper timestamp half hides its
+        // width, so the live no-dictionary parser showed "ABCDready" as console text.
+        let mut record = encode_normal_message(3, 1, 7, 0x1000, &[], b"ABCD");
+        for _ in 0..4 {
+            record.insert(14, 7);
+        }
+        let mut stream = record;
+        stream.extend(b"ready\r\n");
+        let lines = ZephyrDictBinaryParser::new("/nonexistent/db.json").feed(&stream);
+        assert!(lines.iter().any(|l| l == "ABCDready"), "{lines:?}");
+        let (decoded, _) = decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let out = texts(&decoded);
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(out[0].contains("database not loaded"));
+        assert!(out[1].ends_with("<inf> app: hello"), "{out:?}");
+        assert!(out[2].ends_with("|ABCD"), "{out:?}");
+        assert_eq!(out[3], "ready");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_operator_command_that_mentions_a_marker_is_kept_in_place() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("command-with-marker");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = live.feed(&encode_normal_message(3, 1, 1, 0x1000, &[], &[]));
+        lines.push("[TX::UI] echo [dict-raw:v1] example".into());
+        lines.extend(live.feed(b"ready\r\n"));
+        let (decoded, _) = decode_log_with_database(&log_of(&lines), "zephyr-dict", &db).unwrap();
+        let out = texts(&decoded);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out[0].ends_with("<inf> app: hello"));
+        assert_eq!(out[1], "[TX::UI] echo [dict-raw:v1] example");
+        assert_eq!(out[2], "ready");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn console_text_that_looks_like_a_timestamp_is_not_listed_twice() {
+        use crate::parsers::raw_decode::decode_log_with_database;
+        let dir = temp_dir("console-text-like-timestamp");
+        let db = write_test_db(&dir, &[(0x1000, "hello")]);
+        let mut live = ZephyrDictBinaryParser::new(&db).with_raw_capture(true);
+        let mut lines = live.feed(&encode_normal_message(3, 1, 1, 0x1000, &[], &[]));
+        lines.extend(live.feed(b"[app] hello\r\n"));
+        // A log without timestamp prefixes: "[app] " must not be read as one.
+        let log: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let (decoded, _) = decode_log_with_database(&log, "zephyr-dict", &db).unwrap();
+        let out = texts(&decoded);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[0].ends_with("<inf> app: hello"));
+        assert_eq!(out[1], "[app] hello");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
