@@ -186,13 +186,16 @@ parser: {type: zephyr-dict, database: build/zephyr/log_dictionary.json, raw_capt
 
 the parser also writes every received read to the `.log` as
 `[dict-capture:v1] <base64>`, before the lines it decoded from it, and
-`[dict-capture:v1] @idle` where it gave up on a record after 5 s of silence.
+`[dict-capture:v1] @idle:<ms>` where a period of silence made it release text or give up on
+a record, so a replay keeps the same message boundaries.
 Only `type: zephyr-dict` (binary) supports it, and it is off by default: the
 log grows by about a third of the raw byte count on top of the decoded text.
 
 `embed-log dictionary decode session.log --database log_dictionary.json` replays
-the capture lines through the same decoder. The live-decoded lines are left out
-(the replay produces them again) and the command says how many. Use it with the
+the capture lines through the same decoder. A live-decoded line is left out only when
+it equals the line the replay produces next (so a `[TX]` entry or a note stays), and the
+command says how many were left out. In the UI the capture lines are hidden from the
+panes; they stay in the `.log` and in "Download raw logs". Use it with the
 dictionary that matched the firmware, or with a fixed decoder, to analyse the
 stream offline.
 
@@ -208,7 +211,10 @@ records are **not decoded** in this state, but they are **kept**:
   dictionary the pointer and timestamp sizes are unknown, so records are framed
   for the common little-endian, 32-bit Zephyr target; for another target the
   bytes are still all kept, and the decoder below re-synchronizes on them. A
-  record that stalls for 5 s is stored as it is.
+  record that stalls for 5 s is stored as it is. Because that framing is a guess
+  (a 64-bit timestamp can hide its width), this state also writes every received
+  byte as `[dict-capture:v1]` lines whatever `raw_capture` says, and the decoder
+  replays those and ignores the `[dict-raw:v1]` lines of the same log.
 - `zephyr-dict-hex` records are already ASCII (`##ZLOGV1##<hex>`) and stay in
   the log as they are.
 

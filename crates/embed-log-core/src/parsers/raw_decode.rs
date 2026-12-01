@@ -75,7 +75,13 @@ fn emit(
 /// Offset of a capture record in a log line: only at the start of the text, after the
 /// `[timestamp] ` prefix, so ordinary text that merely mentions the marker is not one.
 fn capture_at(line: &str) -> Option<usize> {
-    let at = text_start(line);
+    // A line that starts with the marker has no timestamp prefix: "[dict-capture:v1]" itself
+    // would otherwise be taken for one.
+    let at = if line.starts_with(CAPTURE_LINE_PREFIX) {
+        0
+    } else {
+        text_start(line)
+    };
     line[at..].starts_with(CAPTURE_LINE_PREFIX).then_some(at)
 }
 
@@ -141,10 +147,13 @@ pub fn decode_log(
                 report.dropped_live_lines += 1;
                 continue;
             }
-            if !line.contains(RAW_LINE_PREFIX) {
+            if line.contains(RAW_LINE_PREFIX) {
+                // The capture lines hold these bytes already; feeding both would decode twice.
+                report.dropped_live_lines += 1;
+            } else {
                 out.push_str(original);
-                continue;
             }
+            continue;
         }
         let found = if hex {
             line.find(HEX_MARKER)
