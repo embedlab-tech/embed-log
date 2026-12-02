@@ -174,8 +174,8 @@ async fn timeout_reconnect_and_line_limit_preserve_bytes_without_joining_marker_
     let (dir, control, mut runtime, mut parser, mut config) = fixture();
     arm(&control, &mut runtime, &mut parser, &mut config, "image-B").await;
     feed(&mut runtime, &mut parser, &mut config, b"RAW-");
-    assert_eq!(runtime.armed.as_ref().unwrap().pending, b"RAW-");
-    runtime.armed.as_mut().unwrap().since = Some(Instant::now() - ANCHOR_LINE_TIMEOUT);
+    assert_eq!(runtime.scan.pending, b"RAW-");
+    runtime.scan.since = Some(Instant::now() - ANCHOR_LINE_TIMEOUT);
     let lines = runtime.on_idle(&mut parser, Duration::from_secs(60));
     assert!(lines.iter().any(|l| l.contains("timed out")));
     feed(&mut runtime, &mut parser, &mut config, b"READY:B\n");
@@ -187,7 +187,7 @@ async fn timeout_reconnect_and_line_limit_preserve_bytes_without_joining_marker_
     let mut oversized = vec![b'x'; MAX_ANCHOR_LINE + 1];
     oversized.extend_from_slice(b"RAW-READY:B\n");
     feed(&mut runtime, &mut parser, &mut config, &oversized);
-    assert!(runtime.armed.as_ref().unwrap().pending.is_empty());
+    assert!(runtime.scan.pending.is_empty());
     assert_eq!(control.status().generation, 0);
     feed(&mut runtime, &mut parser, &mut config, b"RAW-READY:B\n");
     assert_eq!(control.status().generation, 1);

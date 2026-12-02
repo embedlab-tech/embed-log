@@ -17,6 +17,7 @@ use crate::config::models::ParserConfig;
 use crate::parsers::{try_create_dictionary_parser, validate_dictionary, StreamParser};
 use crate::session::manager::atomic_write_file;
 use crate::session::SessionManager;
+use crate::sources::line_scan::{LineScan, Scanned};
 
 pub const MAX_DICTIONARY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
@@ -155,9 +156,6 @@ struct Armed {
     parser: Mutex<Box<dyn StreamParser>>,
     info: DictionaryInfo,
     regex: Regex,
-    pending: Vec<u8>,
-    line_start: bool,
-    since: Option<Instant>,
 }
 
 /// Cloneable control-plane handle; the RX owner alone applies updates.
@@ -178,6 +176,8 @@ pub struct DictionaryRuntime {
     updates: mpsc::Receiver<Update>,
     raw: Option<(PathBuf, File)>,
     armed: Option<Armed>,
+    /// Raw console lines seen so far; only used while a matcher is armed.
+    scan: LineScan,
 }
 
 impl DictionaryControl {
@@ -264,6 +264,7 @@ impl DictionaryControl {
             updates: rx,
             raw: None,
             armed: None,
+            scan: LineScan::default(),
         };
         Ok((control, runtime))
     }
@@ -731,10 +732,8 @@ impl DictionaryRuntime {
                     parser: Mutex::new(update.parser),
                     info: update.info,
                     regex,
-                    pending: Vec::new(),
-                    line_start: true,
-                    since: None,
                 });
+                self.scan = LineScan::default();
                 return Ok(self.control.status());
             }
             if let Err(e) = self.record_raw(&[]) {
@@ -803,86 +802,61 @@ impl DictionaryRuntime {
         bytes: &[u8],
     ) -> Vec<String> {
         let mut lines = self.expire_anchor(parser);
-        let Some(mut armed) = self.armed.take() else {
+        let Some(armed) = self.armed.take() else {
             lines.extend(parser.feed(bytes));
             return lines;
         };
-        let mut passthrough = Vec::new();
-        for (index, &byte) in bytes.iter().enumerate() {
-            if !armed.line_start {
-                passthrough.push(byte);
-                if byte == b'\n' {
-                    armed.line_start = true;
-                }
-                continue;
+        match self
+            .scan
+            .scan(bytes, MAX_ANCHOR_LINE, &mut |line| armed.regex.is_match(line))
+        {
+            Scanned::Passed(passthrough) => {
+                lines.extend(parser.feed(&passthrough));
+                self.armed = Some(armed);
             }
-            armed.since.get_or_insert_with(Instant::now);
-            armed.pending.push(byte);
-            if byte == b'\n' {
-                let text = std::str::from_utf8(&armed.pending)
-                    .ok()
-                    .map(|s| s.trim_end_matches(['\r', '\n']));
-                if let Some(anchor) = text.filter(|s| armed.regex.is_match(s)) {
-                    lines.extend(parser.feed(&passthrough));
-                    let status = self.control.status();
-                    let boundary = if status.raw_error.is_none() {
-                        status
-                            .raw_offset
-                            .checked_sub((bytes.len() - index - 1) as u64)
-                    } else {
-                        None
-                    };
-                    let event = serde_json::json!({"reason": "anchor", "anchor_line": anchor,
-                        "anchor_raw_offset": boundary});
-                    match self.switch(parser, config, armed.parser.into_inner().unwrap(), armed.config, armed.info, event) {
-                        Ok(next) => lines.push(format!(
-                            "[dictionary: generation {}; DB {}; auto-activated by raw UART anchor {:?}]",
-                            next.generation, next.dictionary.as_ref().unwrap().dictionary_id, anchor)),
-                        Err(error) => {
-                            self.control.status.lock().unwrap().armed = None;
-                            lines.push(format!("[dictionary: anchor activation failed; disarmed: {error}]"));
-                            lines.extend(parser.feed(&armed.pending));
-                        }
+            Scanned::Matched {
+                passthrough,
+                line: anchor,
+                raw,
+                rest,
+            } => {
+                lines.extend(parser.feed(&passthrough));
+                let status = self.control.status();
+                let boundary = if status.raw_error.is_none() {
+                    status.raw_offset.checked_sub((bytes.len() - rest) as u64)
+                } else {
+                    None
+                };
+                let event = serde_json::json!({"reason": "anchor", "anchor_line": anchor,
+                    "anchor_raw_offset": boundary});
+                match self.switch(parser, config, armed.parser.into_inner().unwrap(), armed.config, armed.info, event) {
+                    Ok(next) => lines.push(format!(
+                        "[dictionary: generation {}; DB {}; auto-activated by raw UART anchor {:?}]",
+                        next.generation, next.dictionary.as_ref().unwrap().dictionary_id, anchor)),
+                    Err(error) => {
+                        self.control.status.lock().unwrap().armed = None;
+                        lines.push(format!("[dictionary: anchor activation failed; disarmed: {error}]"));
+                        lines.extend(parser.feed(&raw));
                     }
-                    lines.extend(parser.feed(&bytes[index + 1..]));
-                    return lines;
                 }
-                passthrough.append(&mut armed.pending);
-                armed.since = None;
-            } else if (byte < 0x20 && !matches!(byte, b'\r' | b'\t'))
-                || armed.pending.len() > MAX_ANCHOR_LINE
-            {
-                passthrough.append(&mut armed.pending);
-                armed.since = None;
-                armed.line_start = false;
+                lines.extend(parser.feed(&bytes[rest..]));
             }
         }
-        lines.extend(parser.feed(&passthrough));
-        self.armed = Some(armed);
         lines
     }
 
     /// Flush partial console bytes before reconnect/rearming/explicit activation.
     pub fn reset_anchor(&mut self, parser: &mut Box<dyn StreamParser>) -> Vec<String> {
-        let Some(armed) = &mut self.armed else {
+        if self.armed.is_none() {
             return Vec::new();
-        };
-        let lines = parser.feed(&armed.pending);
-        armed.pending.clear();
-        armed.since = None;
-        armed.line_start = true;
-        lines
+        }
+        parser.feed(&self.scan.flush())
     }
 
     fn expire_anchor(&mut self, parser: &mut Box<dyn StreamParser>) -> Vec<String> {
-        if self
-            .armed
-            .as_ref()
-            .and_then(|a| a.since)
-            .is_some_and(|start| start.elapsed() >= ANCHOR_LINE_TIMEOUT)
-        {
+        if self.armed.is_some() && self.scan.expired(ANCHOR_LINE_TIMEOUT) {
             let mut lines = self.reset_anchor(parser);
-            self.armed.as_mut().unwrap().line_start = false;
+            self.scan.give_up();
             lines.push("[dictionary: incomplete anchor line timed out; keeping active DB]".into());
             lines
         } else {

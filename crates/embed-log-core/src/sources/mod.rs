@@ -1,5 +1,6 @@
 pub mod dictionary;
 pub mod file;
+pub mod line_scan;
 pub mod traits;
 pub mod uart;
 pub mod udp;
