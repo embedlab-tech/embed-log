@@ -685,7 +685,7 @@ fn a_build_that_was_never_loaded_is_replaced_when_overwritten_and_dropped_when_d
 
 #[test]
 fn a_touched_file_is_the_same_build_and_a_broken_one_is_listed_with_its_error() {
-    let mut c = folder(&[("a.json", "image-A", "aaaaaaaa", 100)], true);
+    let c = folder(&[("a.json", "image-A", "aaaaaaaa", 100)], true);
     let json = std::fs::read(c.dir.join("log_dictionary_a.json")).unwrap();
     std::fs::write(c.dir.join("log_dictionary_a.json"), &json).unwrap(); // same bytes, new stamp
     c.control.rescan().unwrap();
