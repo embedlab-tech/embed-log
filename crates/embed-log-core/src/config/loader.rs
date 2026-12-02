@@ -495,6 +495,10 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                         ctx()
                     )));
                 }
+                // File paths are relative to the config file, like `logs.dir`
+                // and `parser.database`, not to the process working directory.
+                let resolved = super::paths::resolve_relative_to_config(config_path, port);
+                src.port = serde_yaml::Value::String(resolved.display().to_string());
             }
             other => {
                 return Err(ConfigError::validation(format!(
@@ -1182,6 +1186,26 @@ tabs:
             Some(expected_database)
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn file_source_path_resolves_against_config_dir() {
+        let dir = std::env::temp_dir().join(format!("file-src-rel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("embed-log.yml");
+        std::fs::write(
+            &path,
+            "version: 2\nsources:\n  DUT:\n    type: file\n    path: dut.log\n",
+        )
+        .unwrap();
+        let config = load_config(&path).unwrap();
+        assert_eq!(
+            yaml_string(&config.sources[0].port).unwrap(),
+            crate::config::paths::resolve_relative_to_config(&path, "dut.log")
+                .display()
+                .to_string()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
