@@ -1,3 +1,5 @@
+import { activeIndexOf, dictionaryState, shortName } from './dictionaryState.js';
+
 // Live per-source selection. Only the backend's acknowledged binding is displayed.
 let sources = {};
 let available = false;
@@ -28,16 +30,6 @@ function activeNote(source, status, activeItem) {
     return valid ? note.text : '';
 }
 
-const basename = path => path.split(/[\\/]/).filter(Boolean).pop() || path;
-
-// File name, plus the parent folder only when names would otherwise look identical.
-function shortName(path, all) {
-    // Zephyr keeps the file in a 'zephyr' folder inside the build folder; the build folder is the useful name.
-    const parts = path.split(/[\\/]/).filter(Boolean).filter((part, i, all) => !(part === 'zephyr' && i === all.length - 2 && all.length > 2));
-    const clash = all.filter(other => basename(other.path) === basename(path)).length > 1;
-    return clash && parts.length > 1 ? parts.slice(-2).join('/') : basename(path);
-}
-
 // "built 2 Dec, 11:42" from the file's modification time; empty when the server sent none.
 function builtLabel(iso) {
     const date = new Date(iso);
@@ -54,13 +46,6 @@ function activate(source, status, dictionaryId, configuredIndex) {
         dictionary_id: dictionaryId, configured_index: configuredIndex,
         expected_generation: status.generation, parser_type: status.parser_type,
     }).then(reply => reply.status);
-}
-
-// Which configured entry is active. Older servers do not send active_index.
-function activeIndexOf(status) {
-    if (Number.isInteger(status.active_index)) return status.active_index;
-    const id = status.dictionary?.dictionary_id;
-    return id ? status.configured.findIndex(item => item.dictionary?.dictionary_id === id) : -1;
 }
 
 const reload = (source, status) => control({
@@ -349,28 +334,13 @@ function render() {
                 : 'The active dictionary was uploaded, not read from a file';
 
         // One state pill: what the user needs to know about the file right now.
-        const changed = !!(activeItem?.changed_on_disk || activeItem?.superseded) && available && !pending.has(source) && selection !== 'auto';
         const note = pending.has(source) ? '' : activeNote(source, status, activeItem);
-        let state = ['', ''];
-        if (!available) state = ['unavailable', 'Status unavailable'];
-        else if (pending.has(source)) state = ['busy', 'Updating…'];
-        else if (changed) state = status.watch ? ['busy', 'File changed · reloading…'] : ['stale', 'File changed — reload to use it'];
-        else if (note) state = ['ok', note];
-        else if (selection === 'pinned') state = ['auto', 'Pinned'];
-        else if (selection === 'auto' && identity?.matched_dictionary_id && identity.matched_dictionary_id === activeId) state = ['ok', 'Verified · matches device'];
-        else if (selection === 'auto' && identity?.last_seen && !identity.matched_dictionary_id) state = ['bad', 'Unknown build'];
-        else if (selection === 'auto' || discovery) state = ['stale', 'Not verified'];
-        else if (activeItem && status.watch) state = ['auto', 'Auto-reload on'];
+        const { state, advice, changed } = dictionaryState(status, { available, pending: pending.has(source), note });
         const pill = row.querySelector('.dictionary-pill');
         pill.textContent = state[1];
         pill.dataset.state = state[0];
         pill.hidden = !state[1];
         button.classList.toggle('attention', changed && !status.watch);
-        const decoding = activeItem ? shortName(activeItem.path, status.configured) : 'the previous dictionary';
-        const advice = selection !== 'auto' ? ''
-            : identity?.last_seen && !identity.matched_dictionary_id
-                ? `Firmware identity …${identity.last_seen.slice(-12)} is not in the catalog. Still decoding with ${decoding}.`
-            : !identity?.last_seen ? 'No identity line seen on this UART yet. Choose a dictionary if the output looks wrong.' : '';
         row.querySelector('.dictionary-error').textContent = errors.get(source)
             || (status.watch_error ? `Auto-reload failed: ${status.watch_error}` : advice);
     }

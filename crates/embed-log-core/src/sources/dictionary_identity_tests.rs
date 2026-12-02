@@ -502,3 +502,14 @@ async fn reload_follows_the_newer_build_of_a_file_that_was_overwritten() {
     assert_eq!(status.dictionary.unwrap().dictionary_id, outcome.dictionary.dictionary_id);
     std::fs::remove_dir_all(c.dir).ok();
 }
+
+#[test]
+fn the_background_scan_leaves_a_file_that_is_still_being_written_for_the_next_scan() {
+    let c = folder(&[("a.json", "image-A", "aaaaaaaa", 100)], true);
+    write_build(&c.dir, "b.json", "image-B", "bbbbbbbb", 0); // modified just now
+    assert!(!c.control.rescan_settled(Duration::from_secs(3600)).unwrap());
+    assert_eq!(names(&c).len(), 1);
+    assert!(c.control.rescan().unwrap(), "a scan that does not wait lists it at once");
+    assert_eq!(names(&c).len(), 2);
+    std::fs::remove_dir_all(c.dir).ok();
+}

@@ -263,6 +263,21 @@ class EmbedLogClient:
                    **({"configured_index": configured_index} if configured_index is not None else {})},
         )["status"]
 
+    def dictionary_auto(self, source_id: str, expected_generation: int | None = None) -> dict:
+        """Follow the firmware again: the identity the device sends decides (parser.identity).
+
+        Undoes a dictionary chosen with ``activate_dictionary``. When the last identity seen
+        belongs to another catalog dictionary than the active one, it is activated at once.
+        Returns the status. Without expected_generation the current one is read first.
+        """
+        if expected_generation is None:
+            expected_generation = self.dictionary_status(source_id)["generation"]
+        self.assert_writable(source_id)
+        return self._send_and_wait(
+            f"dictionary-{time.time_ns()}", "dictionary.auto", "dictionary.auto.result",
+            extra={"source_id": source_id, "expected_generation": expected_generation},
+        )["status"]
+
     def reload_dictionary(self, source_id: str, expected_generation: int | None = None) -> dict:
         """Re-read the configured file behind the active DB and activate it.
 

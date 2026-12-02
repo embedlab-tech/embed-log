@@ -53,6 +53,15 @@ pub(crate) enum DictionaryCommand {
         #[arg(long)]
         expected_generation: Option<u64>,
     },
+    /// Follow the firmware again: the identity the device sends decides (needs
+    /// `parser.identity`). Undoes a dictionary chosen by hand; if the last identity seen belongs to
+    /// another dictionary than the active one, switches to it at once.
+    Auto {
+        /// Fails if the source changed dictionary since this generation.
+        /// Defaults to the generation reported by the daemon right now.
+        #[arg(long)]
+        expected_generation: Option<u64>,
+    },
     /// Show active DB, generation and raw capture offset.
     Status,
     /// Turn a `.log` that holds undecoded `[dict-raw:v1]` records (captured while
@@ -188,13 +197,16 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
         DictionaryCommand::Reload {
             expected_generation,
         } => json!({"type": "dictionary.reload", "expected_generation": expected_generation}),
+        DictionaryCommand::Auto {
+            expected_generation,
+        } => json!({"type": "dictionary.auto", "expected_generation": expected_generation}),
         DictionaryCommand::Status => json!({"type": "dictionary.status"}),
         DictionaryCommand::Decode { .. } => unreachable!("handled above"),
     };
     request["source_id"] = json!(source);
     let mut client = ControlClient::connect(&endpoint).await?;
     if matches!(request["expected_generation"], serde_json::Value::Null)
-        && request["type"] == "dictionary.reload"
+        && matches!(request["type"].as_str(), Some("dictionary.reload" | "dictionary.auto"))
     {
         let status = client
             .request(json!({"type": "dictionary.status", "source_id": args.source}))
@@ -309,6 +321,17 @@ mod tests {
                 DictionaryCommand::Reload { expected_generation } if expected_generation == expected
             ));
         }
+    }
+
+    #[test]
+    fn auto_takes_an_optional_generation() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["dictionary", "--source", "UART_A", "auto"];
+            argv.extend(extra);
+            Cli::try_parse_from(argv).unwrap().args.command
+        };
+        assert!(matches!(parse(&[]), DictionaryCommand::Auto { expected_generation: None }));
+        assert!(matches!(parse(&["--expected-generation", "4"]), DictionaryCommand::Auto { expected_generation: Some(4) }));
     }
 
     #[test]

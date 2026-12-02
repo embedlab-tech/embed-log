@@ -359,6 +359,13 @@ impl DictionaryControl {
     /// ever loaded (its snapshot is in the session), and the new build is a new entry. An entry
     /// that was never loaded is replaced or dropped: nothing of it is left to keep.
     pub fn rescan(&self) -> Result<bool, String> {
+        self.rescan_settled(Duration::ZERO)
+    }
+
+    /// Like `rescan`, but a file modified less than `settle` ago is left for the next scan: it may
+    /// still be being written. The scan on the receive path does not wait, since a device that
+    /// runs a build is long past its writing.
+    pub fn rescan_settled(&self, settle: Duration) -> Result<bool, String> {
         let Some(folder) = &self.folder else {
             return Ok(false);
         };
@@ -378,6 +385,9 @@ impl DictionaryControl {
             let stamp = file_stamp(path);
             if live(path).is_some_and(|(_, known, _)| *known == stamp) {
                 continue;
+            }
+            if stamp.is_some_and(|(modified, _)| modified.elapsed().is_ok_and(|age| age < settle)) {
+                continue; // still being written
             }
             fresh.push((path.clone(), stamp, read_dictionary_file(path).and_then(|json| self.describe(&json))));
         }
@@ -456,7 +466,9 @@ impl DictionaryControl {
                 return;
             }
             let control = self.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || control.rescan()).await {
+            // A file written a moment ago may be half there: it waits for the next scan.
+            let scan = move || control.rescan_settled(Duration::from_secs(1));
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(scan).await {
                 tracing::debug!("[{}] dictionary folder scan failed: {e}", self.status().source_id);
             }
         }

@@ -128,6 +128,7 @@ def fake_ws():
     ("stage_dictionary", "dictionary.stage", "dictionary"),
     ("dictionary_status", "dictionary.status", "status"),
     ("activate_dictionary", "dictionary.activate", "status"),
+    ("dictionary_auto", "dictionary.auto", "status"),
 ])
 def test_dictionary_commands_preserve_upload_and_generation(fake_ws, tmp_path, method, command, response_key):
     fake_ws.queue_send({"type": "hello.result", "id": "hello-init",
@@ -137,7 +138,7 @@ def test_dictionary_commands_preserve_upload_and_generation(fake_ws, tmp_path, m
     database = tmp_path / "db.json"
     database.write_bytes(b'  {"version":3}\r\n')
     arguments = {"stage_dictionary": [database], "dictionary_status": [],
-                 "activate_dictionary": ["sha256-id", 7]}[method]
+                 "activate_dictionary": ["sha256-id", 7], "dictionary_auto": [7]}[method]
     with patch.object(client, "_send_and_wait", return_value={response_key: {"generation": 8}}) as send:
         assert getattr(client, method)("UART_A", *arguments) == {"generation": 8}
         assert send.call_args.args[1:3] == (command, command + ".result")
@@ -145,6 +146,8 @@ def test_dictionary_commands_preserve_upload_and_generation(fake_ws, tmp_path, m
         assert extra["source_id"] == "UART_A"
         if method == "stage_dictionary":
             assert extra["dictionary_json"].encode() == database.read_bytes()
+        elif method == "dictionary_auto":
+            assert extra["expected_generation"] == 7
         elif method == "activate_dictionary":
             assert extra["dictionary_id"] == "sha256-id"
             assert extra["expected_generation"] == 7

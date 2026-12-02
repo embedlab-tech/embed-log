@@ -106,6 +106,16 @@ another dictionary, switches to it at once. `status` reports `selection` (`auto`
 device runs new firmware. Raw capture is on from startup, since the history of a switch records
 the raw offset.
 
+The selection is not kept across a restart: a source with `parser.identity` starts in Auto,
+with the newest build of a folder (or the first entry) active until the device sends its identity.
+
+The bar shows the state in one pill: `Pinned`; in Auto `Verified · matches device` when the device's
+identity belongs to the active dictionary, `Newer build in folder` when it does but the folder holds
+a newer build, `Unknown build` when nothing carries the identity, and `Not verified` while none was
+seen (or for a folder without `parser.identity`). For a pinned or fixed file it shows `File changed`
+once a rebuild replaced it. The selector lists the catalog, the entry that carries the device's
+identity first (`✓ matches device`), and **Auto** / **Back to auto** above it.
+
 The catalog is every dictionary of the source: the configured entries and whatever is
 uploaded with `dictionary.stage`. An uploaded dictionary is followed like a file: the identity
 comes from `identity.db_field` or from `stage --identity`, and the pane names it `uploaded #<id>`.
@@ -182,10 +192,13 @@ embed-log dictionary --instance bench --source UART_A --json stage target-log_di
 embed-log dictionary --instance bench --source UART_A --json status
 embed-log dictionary --instance bench --source UART_A --json activate <dictionary_id> --expected-generation 0
 embed-log dictionary --instance bench --source UART_A --json reload
+embed-log dictionary --instance bench --source UART_A --json auto
 ```
 
-`reload` re-reads the configured file of the active dictionary (see above). It
-uses the generation reported by the daemon unless `--expected-generation` is given.
+`reload` re-reads the configured file of the active dictionary (see above). `auto` goes back to
+following the firmware (see "Following the firmware"). Both use the generation reported by the
+daemon unless `--expected-generation` is given. `stage --identity <value>` adds a dictionary to
+the catalog with the identity it carries.
 The JSON result has `reloaded`, `path`, `dictionary` and `status`.
 
 `--url http://127.0.0.1:18080` can replace `--instance bench`. `source` identifies
@@ -202,6 +215,8 @@ with EmbedLogClient("ws://127.0.0.1:18080/api/v1/control") as client:
         "UART_A", target["dictionary_id"], before["generation"])
 
     # After rebuilding the firmware: re-read the configured file of the active DB.
+    client.activate_dictionary("UART_A", target["dictionary_id"], before["generation"])  # pins
+    client.dictionary_auto("UART_A")        # back to following the firmware (parser.identity)
     result = client.reload_dictionary("UART_A")
     print(result["reloaded"], result["dictionary"]["build_id"])
 ```
