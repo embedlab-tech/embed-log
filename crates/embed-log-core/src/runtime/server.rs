@@ -268,7 +268,15 @@ impl LogServer {
                     src.name
                 );
             }
-            if self.config.server.control_api {
+            // Following the firmware (parser.identity) is local: the receive path matches the identity
+            // line whether or not the control API is on. The API only adds remote control.
+            let control_api = self.config.server.control_api;
+            if control_api
+                || src
+                    .source
+                    .parser_config()
+                    .is_some_and(|c| c.identity.is_some())
+            {
                 if let Some(config) = src.source.parser_config().cloned() {
                     let config = &config;
                     match crate::sources::dictionary::DictionaryControl::new(
@@ -281,13 +289,20 @@ impl LogServer {
                             // Runtime control is UART-only: other sources drop the runtime,
                             // and must not offer Reload or a selector that cannot work.
                             if !control.is_closed() {
-                                if config.watch {
+                                if control_api && config.watch {
                                     tokio::spawn(control.clone().watch_active_file());
                                 }
                                 if config.database_folder.is_some() {
                                     tokio::spawn(control.clone().rescan_folder_loop());
                                 }
-                                dictionaries.insert(src.name.clone(), control);
+                                if control_api {
+                                    dictionaries.insert(src.name.clone(), control);
+                                } else {
+                                    info!(
+                                        "[{}] parser.identity is active without server.control_api: the dictionary follows the firmware, but cannot be selected or inspected remotely",
+                                        src.name
+                                    );
+                                }
                             }
                         }
                         Err(e) => warn!(

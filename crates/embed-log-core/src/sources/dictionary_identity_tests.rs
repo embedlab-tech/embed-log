@@ -748,6 +748,7 @@ fn row(path: &str) -> ConfiguredDictionary {
         dictionary: None,
         error: None,
         changed_on_disk: false,
+        matches_device: false,
         superseded: false,
         built_at: None,
         stamp: None,
@@ -780,4 +781,239 @@ fn builds_with_the_same_file_and_folder_name_are_told_apart_in_the_log_lines() {
     ];
     assert_eq!(entry_label("/x/zephyr/log_dictionary.json", &twice), "x");
     assert_eq!(entry_label("/only.json", &[row("/only.json")]), "only.json");
+}
+
+// ---- review findings: each of these left the user with a wrong dictionary ----
+
+#[test]
+fn every_identity_line_in_one_read_is_followed_and_a_split_one_is_kept_for_the_next_read() {
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    let mut read = b"\r\n@@ID:aaaaaaaa\r\n@@ID:bbbbbbbb\r\n".to_vec();
+    read.extend(record());
+    let lines = c.feed(&read);
+    assert!(
+        contains(&lines, "already active") && contains(&lines, "switched to it"),
+        "{lines:?}"
+    );
+    let status = c.control.status();
+    assert_eq!(
+        (
+            status.generation,
+            status
+                .identity
+                .unwrap()
+                .last_seen
+                .as_deref()
+                .map(str::to_string)
+        ),
+        (1, Some("bbbbbbbb".into()))
+    );
+    assert!(
+        lines.iter().any(|l| l.ends_with("image-B")),
+        "the record behind the markers decodes with B"
+    );
+
+    // The second line starts in this read and ends in the next one.
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    c.feed(b"\r\n@@ID:aaaaaaaa\r\n@@ID:bb");
+    let mut rest = b"bbbbbb\r\n".to_vec();
+    rest.extend(record());
+    let lines = c.feed(&rest);
+    assert!(contains(&lines, "switched to it"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.ends_with("image-B")));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn an_identity_line_right_behind_an_armed_one_is_seen() {
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    let control = c.control.clone();
+    let json = identified("image-C", None);
+    let task =
+        tokio::spawn(async move { control.stage_with_regex(&json, Some("^RAW-READY:C$")).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
+    // The armed line and an identity line arrive in one read.
+    let lines = c.feed(b"\r\nRAW-READY:C\r\n@@ID:bbbbbbbb\r\n");
+    assert!(
+        contains(&lines, "auto-activated by raw UART anchor")
+            && contains(&lines, "switched to it, generation 2"),
+        "{lines:?}"
+    );
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn back_to_auto_looks_the_identity_up_again_and_keeps_the_dictionary_when_it_is_ambiguous() {
+    let mut c = folder(
+        &[
+            ("a.json", "image-A", "aaaaaaaa", 10),
+            ("b.json", "image-B", "bbbbbbbb", 100),
+        ],
+        true,
+    );
+    let id_a = c.control.status().configured[0]
+        .dictionary
+        .clone()
+        .unwrap()
+        .dictionary_id;
+    c.identity_line("bbbbbbbb"); // the device runs B
+    let control = c.control.clone();
+    let task = tokio::spawn(async move {
+        control
+            .activate_configured(&id_a, "zephyr-dict", 1, Some(0))
+            .await
+    });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap(); // the user pins A
+    write_build(&c.dir, "b2.json", "image-B2", "bbbbbbbb", 1); // another dictionary now claims B's identity
+    assert!(c.control.rescan().unwrap());
+    assert_eq!(c.control.carriers("bbbbbbbb").len(), 2);
+
+    let generation = c.control.status().generation;
+    let control = c.control.clone();
+    let task = tokio::spawn(async move { control.auto(generation).await });
+    let status = apply_or_skip(&mut c, task).await.unwrap();
+    assert_eq!(
+        (status.selection, status.generation),
+        (Some("auto"), generation),
+        "nothing was chosen for the device"
+    );
+    assert_eq!(
+        status.dictionary.unwrap().build_id,
+        Some(serde_json::json!("image-A"))
+    );
+    assert!(status.identity.unwrap().matched_dictionary_id.is_none());
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+/// Await a control call that may or may not need the receive path to apply an update.
+async fn apply_or_skip<T: Send + 'static>(c: &mut Catalog, task: tokio::task::JoinHandle<T>) -> T {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !task.is_finished() && Instant::now() < deadline {
+        if !c.runtime.updates.is_empty() {
+            let (result, ack, _) = c.runtime.apply_next(&mut c.parser, &mut c.config).unwrap();
+            let _ = ack.send(result);
+        }
+        tokio::task::yield_now().await;
+    }
+    task.await.unwrap()
+}
+
+#[tokio::test]
+async fn back_to_auto_finds_a_build_that_appeared_after_the_identity_was_seen() {
+    let mut c = folder(&[("a.json", "image-A", "aaaaaaaa", 10)], true);
+    c.identity_line("cccccccc"); // unknown: the device runs a build nobody listed
+    let id_a = c.control.status().configured[0]
+        .dictionary
+        .clone()
+        .unwrap()
+        .dictionary_id;
+    c.control.set_selection(false);
+    write_build(&c.dir, "c.json", "image-C", "cccccccc", 1);
+    let generation = c.control.status().generation;
+    let control = c.control.clone();
+    let task = tokio::spawn(async move { control.auto(generation).await });
+    let status = apply_or_skip(&mut c, task).await.unwrap();
+    assert_ne!(status.dictionary.as_ref().unwrap().dictionary_id, id_a);
+    assert_eq!(
+        status.dictionary.unwrap().build_id,
+        Some(serde_json::json!("image-C"))
+    );
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn a_stale_confirmation_of_the_active_dictionary_does_not_take_the_source_out_of_auto() {
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    c.identity_line("bbbbbbbb"); // generation 1, the device runs B, Auto
+    let id_b = c.control.status().dictionary.unwrap().dictionary_id;
+
+    // Naming generation 0 is stale: still accepted as a confirmation, but the mode is not changed.
+    let (control, id) = (c.control.clone(), id_b.clone());
+    let task = tokio::spawn(async move { control.activate(&id, "zephyr-dict", 0).await });
+    let status = apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
+    assert_eq!((status.selection, status.generation), (Some("auto"), 1));
+    assert!(
+        contains(&c.identity_line("aaaaaaaa"), "switched to it"),
+        "Auto still follows the device"
+    );
+
+    // Naming the current generation is a real choice.
+    let id_a = c.control.status().dictionary.unwrap().dictionary_id;
+    let (control, id) = (c.control.clone(), id_a);
+    let task = tokio::spawn(async move { control.activate(&id, "zephyr-dict", 2).await });
+    let status = apply(&mut c.runtime, &mut c.parser, &mut c.config, task).await;
+    assert_eq!(status.unwrap().selection, Some("pinned"));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn the_entry_that_carries_the_identity_the_device_sent_says_so() {
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    assert!(
+        c.control
+            .status()
+            .configured
+            .iter()
+            .all(|e| !e.matches_device),
+        "nothing seen yet"
+    );
+    c.identity_line("bbbbbbbb");
+    let flags: Vec<bool> = c
+        .control
+        .status()
+        .configured
+        .iter()
+        .map(|e| e.matches_device)
+        .collect();
+    assert_eq!(flags, [false, true]);
+    // Seen again for the one that is already active: the flag does not wait for a switch.
+    c.identity_line("aaaaaaaa");
+    let flags: Vec<bool> = c
+        .control
+        .status()
+        .configured
+        .iter()
+        .map(|e| e.matches_device)
+        .collect();
+    assert_eq!(flags, [true, false]);
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn looking_up_an_identity_never_holds_the_staged_lock_while_it_waits_for_the_status_lock() {
+    // reload() takes the status lock and then the staged lock; the receive path must not take them
+    // the other way round, or a marker that arrives during a reload deadlocks the source.
+    let c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
+    let status_lock = c.control.status.lock().unwrap();
+    let control = c.control.clone();
+    let lookup = std::thread::spawn(move || control.carriers("aaaaaaaa"));
+    std::thread::sleep(Duration::from_millis(150)); // the lookup is now blocked on the status lock
+    assert!(
+        c.control.staged.try_lock().is_ok(),
+        "carriers() must not hold `staged` while it waits"
+    );
+    drop(status_lock);
+    assert_eq!(lookup.join().unwrap().len(), 1);
+    std::fs::remove_dir_all(c.dir).ok();
 }

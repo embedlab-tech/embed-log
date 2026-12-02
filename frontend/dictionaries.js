@@ -189,7 +189,7 @@ function fillMenu(menu, status, activeId, activeIndex) {
             tip: 'The dictionary follows the firmware identity the device sends',
         });
     }
-    const matches = item => !!item.dictionary?.identity && item.dictionary.identity === status.identity?.last_seen;
+    const matches = item => !!item.matches_device; // the server says which entry carries the device's identity
     const order = status.configured.map((item, index) => index)
         .sort((a, b) => Number(matches(status.configured[b])) - Number(matches(status.configured[a])));
     order.forEach(index => {
@@ -293,8 +293,8 @@ function render() {
         // A choice only exists with several configured dictionaries; Reload is always useful.
         const discovery = status.discovery;
         const selection = status.selection;
-        const identity = status.identity;
         const multiple = status.configured.length > 1 || !!discovery || !!selection;
+        row.classList.toggle('dictionary-catalog', !!(discovery || selection)); // a build name needs a wider selector
         if (multiple && !row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
         if (!multiple) {
             const own = row.querySelector('.dictionary-choice');
@@ -310,7 +310,7 @@ function render() {
         if (choice) {
             const trigger = choice.querySelector('.dd-trigger');
             const menu = choice.querySelector('.dd-menu');
-            const signature = JSON.stringify([status.configured, status.dictionary, status.active_index]);
+            const signature = JSON.stringify([status.configured, status.dictionary, status.active_index, status.selection]);
             if (menu.dataset.options !== signature) {
                 fillMenu(menu, status, activeId, activeIndex);
                 menu.dataset.options = signature;

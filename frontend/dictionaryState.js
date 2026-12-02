@@ -62,9 +62,12 @@ export function dictionaryState(status, { available = true, pending = false, not
     const rebuilt = matched ? rebuiltFile(status) : null;
 
     // [kind, short text, what it means]: the long explanation is a tooltip, not part of the bar.
+    // A plain file or list keeps the wording it always had; a catalog (folder or identity) is short.
+    const catalog = !!(discovery || selection);
     let state = ['', '', ''];
-    if (!available) state = ['unavailable', 'Unavailable', 'The status of this source cannot be read'];
+    if (!available) state = ['unavailable', catalog ? 'Unavailable' : 'Status unavailable', catalog ? 'The status of this source cannot be read' : ''];
     else if (pending) state = ['busy', 'Updating…', ''];
+    else if (changed && !catalog) state = status.watch ? ['busy', 'File changed · reloading…', ''] : ['stale', 'File changed — reload to use it', ''];
     else if (changed) state = status.watch ? ['busy', 'Reloading…', 'The file changed: it is read again'] : ['stale', 'File changed', 'The file changed: Reload to use the new build'];
     else if (note) state = ['ok', note, ''];
     else if (selection === 'pinned') state = ['auto', 'Pinned', 'Chosen by hand: identity lines are reported, nothing switches'];
@@ -72,7 +75,7 @@ export function dictionaryState(status, { available = true, pending = false, not
     else if (rebuilt) state = ['stale', 'Rebuilt', 'This file was rebuilt since: the device still runs the earlier build'];
     else if (matched) state = ['ok', 'Verified', 'The identity the device sent belongs to this dictionary'];
     else if (selection === 'auto' || discovery) state = ['stale', 'Not verified', 'No identity line seen yet: nothing confirms that this is the dictionary of the running firmware'];
-    else if (activeItem && status.watch) state = ['auto', 'Auto-reload', 'The file is read again when a rebuild overwrites it'];
+    else if (activeItem && status.watch) state = ['auto', 'Auto-reload on', ''];
 
     // Only a problem needs a line of its own.
     const decoding = activeItem ? entryName(activeItem.path, status.configured) : 'the previous dictionary';

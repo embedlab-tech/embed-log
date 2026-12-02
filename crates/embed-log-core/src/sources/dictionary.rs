@@ -47,6 +47,8 @@ pub struct ConfiguredDictionary {
     /// The file differs from the snapshot taken at startup or at the last reload
     /// (for example after a firmware rebuild). Computed on every status read.
     pub changed_on_disk: bool,
+    /// This entry carries the last identity the device sent. Computed on every status read.
+    pub matches_device: bool,
     /// The file now holds another build. This entry is kept for the dictionary it was, which the
     /// device may still run; the new build is a separate entry.
     pub superseded: bool,
@@ -307,6 +309,7 @@ impl DictionaryControl {
                         dictionary: described.as_ref().ok().cloned(),
                         error: described.err(),
                         changed_on_disk: false,
+                        matches_device: false,
                         superseded: false,
                         built_at: None,
                         stamp,
@@ -462,6 +465,7 @@ impl DictionaryControl {
                     dictionary: described.as_ref().ok().cloned(),
                     error: described.err(),
                     changed_on_disk: false,
+                    matches_device: false,
                     superseded: false,
                     built_at: None,
                     stamp,
@@ -505,6 +509,8 @@ impl DictionaryControl {
     /// The distinct dictionaries of the catalog that carry `identity`: what is staged (uploads and
     /// the loaded ones) and what a folder listed. One id is one content, so identical files are one.
     fn carriers(&self, identity: &str) -> Vec<String> {
+        // One lock at a time: `status` and `staged` are never held together (reload takes them in
+        // the other order), so the receive path cannot deadlock with a control request.
         let mut ids: Vec<String> = self
             .staged
             .lock()
@@ -512,17 +518,18 @@ impl DictionaryControl {
             .values()
             .filter(|s| s.info.identity.as_deref() == Some(identity))
             .map(|s| s.info.dictionary_id.clone())
-            .chain(
-                self.status
-                    .lock()
-                    .unwrap()
-                    .configured
-                    .iter()
-                    .filter_map(|c| c.dictionary.as_ref())
-                    .filter(|d| d.identity.as_deref() == Some(identity))
-                    .map(|d| d.dictionary_id.clone()),
-            )
             .collect();
+        let listed: Vec<String> = self
+            .status
+            .lock()
+            .unwrap()
+            .configured
+            .iter()
+            .filter_map(|c| c.dictionary.as_ref())
+            .filter(|d| d.identity.as_deref() == Some(identity))
+            .map(|d| d.dictionary_id.clone())
+            .collect();
+        ids.extend(listed);
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -557,7 +564,10 @@ impl DictionaryControl {
     pub fn status(&self) -> DictionaryStatus {
         let mut status = self.status.lock().unwrap().clone();
         status.active_index = status.resolved_active_index();
+        let seen = status.identity.as_ref().and_then(|i| i.last_seen.clone());
         for item in &mut status.configured {
+            item.matches_device = seen.is_some()
+                && item.dictionary.as_ref().and_then(|d| d.identity.as_ref()) == seen.as_ref();
             // A superseded entry is an old build kept on purpose, not a file to reload.
             item.changed_on_disk = !item.superseded
                 && item.dictionary.is_some()
@@ -779,8 +789,9 @@ impl DictionaryControl {
             .retain(|id, s| s.origin != Origin::Catalog || id == keep);
     }
 
-    /// Follow the device again: the identity it sends decides. When the last identity seen
-    /// belongs to another catalog dictionary than the active one, switch to it now.
+    /// Follow the device again: the identity it sends decides. The last identity seen is looked up
+    /// in the catalog as it is now: one dictionary carries it and it is not the active one, switch
+    /// to it; none or more than one, keep the active dictionary.
     pub async fn auto(&self, expected_generation: u64) -> Result<DictionaryStatus, String> {
         if self.identity.is_none() {
             return Err("parser.identity is not configured for this source".into());
@@ -792,25 +803,43 @@ impl DictionaryControl {
                 status.generation
             ));
         }
-        let matched = status
-            .identity
-            .as_ref()
-            .and_then(|identity| identity.matched_dictionary_id.clone());
-        if let Some(id) = matched {
-            let active = status.dictionary.as_ref().map(|d| d.dictionary_id.as_str());
-            if active != Some(id.as_str()) {
-                let index = status.configured.iter().position(|c| {
-                    c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(id.as_str())
-                });
-                self.queue_update(&id, &status.parser_type, expected_generation, None)
-                    .await?;
-                if index.is_some() {
-                    self.status.lock().unwrap().active_index = index;
+        let last_seen = status.identity.as_ref().and_then(|i| i.last_seen.clone());
+        let Some(last_seen) = last_seen else {
+            self.set_selection(true);
+            return Ok(self.status());
+        };
+        let mut ids = self.carriers(&last_seen);
+        if ids.is_empty() && self.folder.is_some() {
+            let control = self.clone();
+            let _ = tokio::task::spawn_blocking(move || control.rescan()).await;
+            ids = self.carriers(&last_seen);
+        }
+        let status = self.status();
+        match ids.as_slice() {
+            [id] => {
+                let active = status.dictionary.as_ref().map(|d| d.dictionary_id.as_str());
+                if active != Some(id.as_str()) {
+                    let index = status.configured.iter().position(|c| {
+                        c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(id.as_str())
+                    });
+                    self.queue_update(id, &status.parser_type, expected_generation, None)
+                        .await?;
+                    if index.is_some() {
+                        self.status.lock().unwrap().active_index = index;
+                    }
                 }
+                self.set_matched(Some(id));
             }
+            _ => self.set_matched(None), // unknown or ambiguous: nothing is chosen for the device
         }
         self.set_selection(true);
         Ok(self.status())
+    }
+
+    fn set_matched(&self, matched: Option<&str>) {
+        if let Some(identity) = self.status.lock().unwrap().identity.as_mut() {
+            identity.matched_dictionary_id = matched.map(str::to_string);
+        }
     }
 
     /// With `parser.identity`, a dictionary chosen by hand stays until the user goes back to Auto.
@@ -870,12 +899,21 @@ impl DictionaryControl {
                 return Ok(self.status());
             }
         }
+        let before = self.status();
+        let confirms_active = before.dictionary.as_ref().map(|d| d.dictionary_id.as_str())
+            == Some(dictionary_id)
+            && before.parser_type == parser_type;
         self.queue_update(dictionary_id, parser_type, expected_generation, None)
             .await?;
         if configured_index.is_some() {
             self.status.lock().unwrap().active_index = configured_index;
         }
-        self.set_selection(false);
+        // Confirming the dictionary that is already active succeeds whatever generation was named,
+        // as it always did. It only decides the mode when it names the current generation: a stale
+        // request must not take the source out of Auto.
+        if !confirms_active || before.generation == expected_generation {
+            self.set_selection(false);
+        }
         Ok(self.status())
     }
 
@@ -941,7 +979,7 @@ impl DictionaryControl {
             None,
         )
         .await?;
-        {
+        let still_used = {
             let mut current = self.status.lock().unwrap();
             // Keep the selector bound to the file: it now holds the new content.
             if let Some(item) = current.configured.get_mut(index) {
@@ -950,13 +988,14 @@ impl DictionaryControl {
                 item.stamp = stamp;
             }
             current.active_index = Some(index);
-            // Frequent rebuilds must not exhaust the per-source staging budget.
-            let still_used = current.configured.iter().any(|item| {
+            current.configured.iter().any(|item| {
                 item.dictionary.as_ref().map(|d| &d.dictionary_id) == Some(&active.dictionary_id)
-            });
-            if !still_used {
-                self.staged.lock().unwrap().remove(&active.dictionary_id);
-            }
+            })
+        };
+        // Frequent rebuilds must not exhaust the per-source staging budget. The status lock is
+        // released first: the receive path takes `staged` and `status` one after the other.
+        if !still_used {
+            self.staged.lock().unwrap().remove(&active.dictionary_id);
         }
         Ok(ReloadOutcome {
             reloaded: true,
@@ -1326,7 +1365,9 @@ impl DictionaryRuntime {
                         lines.extend(parser.feed(&raw));
                     }
                 }
-                lines.extend(parser.feed(&bytes[rest..]));
+                // The armed matcher is done: what follows is read as any other bytes, so an identity
+                // line right behind it is seen.
+                lines.extend(self.feed(parser, config, &bytes[rest..]));
             }
         }
         lines
@@ -1341,37 +1382,51 @@ impl DictionaryRuntime {
         config: &mut ParserConfig,
         bytes: &[u8],
     ) -> Vec<String> {
-        let Some(matcher) = self.control.identity.as_ref() else {
-            return parser.feed(bytes);
-        };
-        match self.scan.scan(bytes, MAX_ANCHOR_LINE, &mut |line| {
-            matcher.regex.is_match(line)
-        }) {
-            Scanned::Passed(passthrough) => parser.feed(&passthrough),
-            Scanned::Matched {
-                passthrough,
-                line,
-                raw,
-                rest,
-            } => {
-                let token = matcher
-                    .regex
-                    .captures(&line)
-                    .and_then(|captures| captures.get(1))
-                    .map_or(line.clone(), |group| group.as_str().to_string());
-                let mut lines = parser.feed(&passthrough);
-                lines.extend(parser.feed(&raw));
-                let status = self.control.status();
-                let boundary = if status.raw_error.is_none() {
-                    status.raw_offset.checked_sub((bytes.len() - rest) as u64)
-                } else {
-                    None
-                };
-                lines.extend(self.apply_identity(parser, config, &status, &token, &line, boundary));
-                lines.extend(parser.feed(&bytes[rest..]));
-                lines
+        let mut lines = Vec::new();
+        // A read can hold several identity lines (two boots close together) and the start of one
+        // that ends in the next read: the scanner sees all of it, and keeps the unfinished line.
+        let mut remaining = bytes;
+        loop {
+            let Some(matcher) = self.control.identity.as_ref() else {
+                lines.extend(parser.feed(remaining));
+                break;
+            };
+            match self.scan.scan(remaining, MAX_ANCHOR_LINE, &mut |line| {
+                matcher.regex.is_match(line)
+            }) {
+                Scanned::Passed(passthrough) => {
+                    lines.extend(parser.feed(&passthrough));
+                    break;
+                }
+                Scanned::Matched {
+                    passthrough,
+                    line,
+                    raw,
+                    rest,
+                } => {
+                    let token = matcher
+                        .regex
+                        .captures(&line)
+                        .and_then(|captures| captures.get(1))
+                        .map_or(line.clone(), |group| group.as_str().to_string());
+                    lines.extend(parser.feed(&passthrough));
+                    lines.extend(parser.feed(&raw));
+                    let status = self.control.status();
+                    let boundary = if status.raw_error.is_none() {
+                        status
+                            .raw_offset
+                            .checked_sub((remaining.len() - rest) as u64)
+                    } else {
+                        None
+                    };
+                    lines.extend(
+                        self.apply_identity(parser, config, &status, &token, &line, boundary),
+                    );
+                    remaining = &remaining[rest..];
+                }
             }
         }
+        lines
     }
 
     /// What the catalog makes of an identity: switch, already active, unknown or ambiguous.

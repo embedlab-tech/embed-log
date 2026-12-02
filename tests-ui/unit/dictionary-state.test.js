@@ -142,7 +142,25 @@ test('a folder without parser.identity is not verified, and a plain file shows n
     assert.equal(pill(noIdentity), 'Not verified');
     const plain = { ...noIdentity, discovery: undefined };
     assert.deepEqual(kindAndText(plain), ['', '']);
-    assert.deepEqual(kindAndText({ ...plain, watch: true }), ['auto', 'Auto-reload']);
+    assert.deepEqual(kindAndText({ ...plain, watch: true }), ['auto', 'Auto-reload on']);
+});
+
+test('a plain file or list keeps the wording it always had', () => {
+    const plain = folder();
+    delete plain.selection;
+    delete plain.identity;
+    delete plain.discovery;
+    plain.configured[1].changed_on_disk = true;
+    assert.equal(pill(plain), 'File changed — reload to use it');
+    plain.watch = true;
+    assert.equal(pill(plain), 'File changed · reloading…');
+    plain.configured[1].changed_on_disk = false;
+    assert.equal(pill(plain), 'Auto-reload on');
+    assert.equal(pill(plain, { available: false }), 'Status unavailable');
+    // A catalog is short.
+    const catalog = folder({ selection: 'pinned' });
+    catalog.configured[1].changed_on_disk = true;
+    assert.equal(pill(catalog), 'File changed');
 });
 
 test('the control plane being away, or busy, comes before everything else', () => {

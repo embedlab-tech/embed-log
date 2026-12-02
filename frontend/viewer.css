@@ -20,7 +20,7 @@
     display: inline-flex; align-items: center; gap: 8px; width: 270px; max-width: 100%;
     padding: 2px 8px; text-align: left;
 }
-.dictionary-control .dd-trigger { width: 300px; }
+.dictionary-control.dictionary-catalog .dd-trigger { width: 300px; }
 .dd-trigger-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
 .dd-trigger-build { color: var(--ansi-0); white-space: nowrap; }
 .dd-caret { color: var(--ansi-0); font-size: 10px; }

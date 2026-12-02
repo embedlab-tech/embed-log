@@ -98,11 +98,18 @@ adds one system line:
 | two different dictionaries carry it | `… → ambiguous …; keeping …` | unchanged |
 
 `dictionary.activate` (the selector, the CLI, the SDK) **pins** a dictionary. While pinned,
-identity lines are still reported and recorded but nothing is switched. `dictionary.auto`
-(`expected_generation` required) goes back to Auto and, if the last identity seen belongs to
-another dictionary, switches to it at once. `status` reports `selection` (`auto`/`pinned`),
-`identity: {last_seen, matched_dictionary_id, generation, at}` and `identity` on every entry's
-`dictionary`. In Auto, Reload and `parser.watch` do not apply: a changed file does not mean the
+identity lines are still reported and recorded but nothing is switched. Confirming the dictionary
+that is already active succeeds whatever generation was named, as it always did, but it only pins
+when it names the current generation: a stale request does not take the source out of Auto.
+`dictionary.auto` (`expected_generation` required) goes back to Auto. The last identity seen is
+looked up in the catalog as it is now: if exactly one dictionary carries it and it is not the active
+one, it is activated at once; if none or more than one does, the active dictionary stays.
+
+A read of the UART can hold several identity lines, or the start of one that ends in the next read;
+every one is followed, in order. `parser.identity` works with `server.control_api` off: matching is
+local. The API only adds the selector, `status` and the `dictionary.*` requests. `status` reports `selection` (`auto`/`pinned`),
+`identity: {last_seen, matched_dictionary_id, generation, at}`, `identity` on every entry's
+`dictionary`, and `matches_device` on every entry (it carries the identity the device sent last). In Auto, Reload and `parser.watch` do not apply: a changed file does not mean the
 device runs new firmware. Raw capture is on from startup, since the history of a switch records
 the raw offset.
 
