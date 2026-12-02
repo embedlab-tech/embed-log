@@ -11,6 +11,14 @@ export function shortName(path, all) {
     return clash && parts.length > 1 ? parts.slice(-2).join('/') : basename(path);
 }
 
+// What to call a build in a list of many: the file name, or, when every file has the same name (a
+// folder of builds), the build folder. The Zephyr folder holding the file is not a name.
+export function entryName(path, all) {
+    const parts = path.split(/[\\/]/).filter(Boolean).filter((part, i, list) => !(part === 'zephyr' && i === list.length - 2 && list.length > 2));
+    const same = all.length > 1 && all.every(other => basename(other.path) === basename(path));
+    return same && parts.length > 1 ? parts[parts.length - 2] : basename(path);
+}
+
 // Which configured entry is active. Older servers do not send active_index.
 export function activeIndexOf(status) {
     if (Number.isInteger(status.active_index)) return status.active_index;
@@ -39,24 +47,21 @@ export function dictionaryState(status, { available = true, pending = false, not
     const unknown = selection === 'auto' && !!identity?.last_seen && !identity.matched_dictionary_id;
     const rebuilt = matched ? rebuiltFile(status) : null;
 
-    let state = ['', ''];
-    if (!available) state = ['unavailable', 'Status unavailable'];
-    else if (pending) state = ['busy', 'Updating…'];
-    else if (changed) state = status.watch ? ['busy', 'File changed · reloading…'] : ['stale', 'File changed — reload to use it'];
-    else if (note) state = ['ok', note];
-    else if (selection === 'pinned') state = ['auto', 'Pinned'];
-    else if (unknown) state = ['bad', 'Unknown build'];
-    else if (rebuilt) state = ['stale', 'Newer build of this file'];
-    else if (matched) state = ['ok', 'Verified · matches device'];
-    else if (selection === 'auto' || discovery) state = ['stale', 'Not verified'];
-    else if (activeItem && status.watch) state = ['auto', 'Auto-reload on'];
+    // [kind, short text, what it means]: the long explanation is a tooltip, not part of the bar.
+    let state = ['', '', ''];
+    if (!available) state = ['unavailable', 'Unavailable', 'The status of this source cannot be read'];
+    else if (pending) state = ['busy', 'Updating…', ''];
+    else if (changed) state = status.watch ? ['busy', 'Reloading…', 'The file changed: it is read again'] : ['stale', 'File changed', 'The file changed: Reload to use the new build'];
+    else if (note) state = ['ok', note, ''];
+    else if (selection === 'pinned') state = ['auto', 'Pinned', 'Chosen by hand: identity lines are reported, nothing switches'];
+    else if (unknown) state = ['bad', 'Unknown build', 'The identity the device sent belongs to no dictionary of the catalog'];
+    else if (rebuilt) state = ['stale', 'Rebuilt', 'This file was rebuilt since: the device still runs the earlier build'];
+    else if (matched) state = ['ok', 'Verified', 'The identity the device sent belongs to this dictionary'];
+    else if (selection === 'auto' || discovery) state = ['stale', 'Not verified', 'No identity line seen yet: nothing confirms that this is the dictionary of the running firmware'];
+    else if (activeItem && status.watch) state = ['auto', 'Auto-reload', 'The file is read again when a rebuild overwrites it'];
 
-    const decoding = activeItem ? shortName(activeItem.path, status.configured) : 'the previous dictionary';
-    let advice = '';
-    if (selection === 'auto') {
-        if (unknown) advice = `Firmware identity …${identity.last_seen.slice(-12)} is not in the catalog. Still decoding with ${decoding}.`;
-        else if (!identity?.last_seen) advice = 'No identity line seen on this UART yet. Choose a dictionary if the output looks wrong.';
-        else if (rebuilt) advice = `${decoding} was rebuilt since. The device still runs the earlier build.`;
-    }
+    // Only a problem needs a line of its own.
+    const decoding = activeItem ? entryName(activeItem.path, status.configured) : 'the previous dictionary';
+    const advice = unknown ? `Identity …${identity.last_seen.slice(-8)} is in no dictionary. Decoding with ${decoding}.` : '';
     return { state, advice, changed, activeItem };
 }

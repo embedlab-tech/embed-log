@@ -109,12 +109,15 @@ the raw offset.
 The selection is not kept across a restart: a source with `parser.identity` starts in Auto,
 with the newest build of a folder (or the first entry) active until the device sends its identity.
 
-The bar shows the state in one pill: `Pinned`; in Auto `Verified · matches device` when the device's
-identity belongs to the active dictionary, `Newer build of this file` when it does but the file was
-rebuilt since (builds in other folders are other products or branches, never "newer"), `Unknown build` when nothing carries the identity, and `Not verified` while none was
-seen (or for a folder without `parser.identity`). For a pinned or fixed file it shows `File changed`
-once a rebuild replaced it. The selector lists the catalog, the entry that carries the device's
-identity first (`✓ matches device`), and **Auto** / **Back to auto** above it.
+The bar names the active build, with one short pill; hovering the pill explains it. In Auto the
+name is `Auto → <build>` and there is no Reload. `Pinned`: chosen by hand. In Auto, `Verified`: the
+device's identity belongs to the active dictionary; `Rebuilt`: it does, but the file was rebuilt
+since (builds in other folders are other products or branches, never "newer"); `Unknown build`:
+nothing carries the identity (the one line below the bar says which); `Not verified`: no identity
+seen yet, or a folder without `parser.identity`. For a pinned or fixed file `File changed` appears
+once a rebuild replaced it. The selector lists one build per line with its time, `old` for an
+entry whose file was rebuilt and `✓` for the one that carries the device's identity (first), and
+**Auto** / **Back to auto** above them; paths and build ids are tooltips.
 
 The catalog is every dictionary of the source: the configured entries and whatever is
 uploaded with `dictionary.stage`. An uploaded dictionary is followed like a file: the identity

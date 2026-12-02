@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { activeIndexOf, dictionaryState, rebuiltFile, shortName } from '../../frontend/dictionaryState.js';
+import { activeIndexOf, dictionaryState, entryName, rebuiltFile, shortName } from '../../frontend/dictionaryState.js';
 
 const entry = (name, built, extra = {}) => ({
     path: `/work/build/${name}/zephyr/log_dictionary.json`,
@@ -26,6 +26,15 @@ function folder({ active = 1, selection = 'auto', seen = null, matched = null, .
     };
 }
 const pill = (status, options) => dictionaryState(status, options).state[1];
+// [kind, text] of the pill; its third part is a tooltip.
+const kindAndText = (status, options) => dictionaryState(status, options).state.slice(0, 2);
+
+test('a build is named by its folder when every file has the same name, else by its file', () => {
+    const configured = folder().configured;
+    assert.equal(entryName(configured[0].path, configured), 'app-new');
+    assert.equal(entryName('/x/one.json', [{ path: '/x/one.json' }, { path: '/x/two.json' }]), 'one.json');
+    assert.equal(entryName('/x/only.json', [{ path: '/x/only.json' }]), 'only.json');
+});
 
 test('a file is named by its build folder when the names are alike, and the zephyr folder is skipped', () => {
     const configured = folder().configured;
@@ -43,27 +52,27 @@ test('the active entry comes from active_index, or from the dictionary id for ol
 
 test('Auto: verified when the identity seen belongs to the active dictionary', () => {
     const status = folder({ active: 0, seen: 'ident-app-new', matched: 'id-app-new' });
-    assert.deepEqual(dictionaryState(status).state, ['ok', 'Verified · matches device']);
+    assert.deepEqual(kindAndText(status), ['ok', 'Verified']);
     assert.equal(dictionaryState(status).advice, '');
 });
 
 test('Auto: an identity nothing carries is an unknown build, and the line below says what still decodes', () => {
     const { state, advice } = dictionaryState(folder({ seen: '0123456789abcdefghij' }));
-    assert.deepEqual(state, ['bad', 'Unknown build']);
-    assert.match(advice, /…[a-z0-9]{12} is not in the catalog\. Still decoding with app-dev/);
+    assert.deepEqual(state.slice(0, 2), ['bad', 'Unknown build']);
+    assert.match(advice, /…[a-z0-9]{8} is in no dictionary\. Decoding with app-dev\./);
 });
 
 test('Auto: nothing seen yet is not verified', () => {
     const { state, advice } = dictionaryState(folder());
-    assert.deepEqual(state, ['stale', 'Not verified']);
-    assert.match(advice, /No identity line seen/);
+    assert.deepEqual(state.slice(0, 2), ['stale', 'Not verified']);
+    assert.equal(advice, '', 'nothing seen yet is not a problem to spell out: the pill explains it');
 });
 
 test('Auto: a build in another folder is another build, never a newer one of this', () => {
     // app-new is the most recent file, but it is not a rebuild of app-dev.
     const status = folder({ active: 1, seen: 'ident-app-dev', matched: 'id-app-dev' });
     assert.equal(rebuiltFile(status), null);
-    assert.deepEqual(dictionaryState(status).state, ['ok', 'Verified · matches device']);
+    assert.deepEqual(kindAndText(status), ['ok', 'Verified']);
 });
 
 test('Auto: the file of the running build was rebuilt', () => {
@@ -73,8 +82,9 @@ test('Auto: the file of the running build was rebuilt', () => {
     status.configured.push(entry('app-dev', '2026-12-02T13:00:00Z', { dictionary: { dictionary_id: 'id-app-dev-2', identity: 'ident-app-dev-2' } }));
     assert.equal(rebuiltFile(status).dictionary.dictionary_id, 'id-app-dev-2');
     const { state, advice } = dictionaryState(status);
-    assert.deepEqual(state, ['stale', 'Newer build of this file']);
-    assert.match(advice, /app-dev\/log_dictionary\.json was rebuilt since/);
+    assert.deepEqual(state.slice(0, 2), ['stale', 'Rebuilt']);
+    assert.equal(advice, '');
+    assert.match(dictionaryState(status).state[2], /still runs the earlier build/);
     // Nothing seen: no claim about what the device runs.
     status.identity = { last_seen: null, matched_dictionary_id: null };
     assert.equal(pill(status), 'Not verified');
@@ -84,28 +94,28 @@ test('a superseded entry whose file is gone has no newer build', () => {
     const status = folder({ active: 1, seen: 'ident-app-dev', matched: 'id-app-dev' });
     status.configured[1].superseded = true;
     assert.equal(rebuiltFile(status), null);
-    assert.equal(pill(status), 'Verified · matches device');
+    assert.equal(pill(status), 'Verified');
 });
 
 test('Pinned shows Pinned and a changed file asks for a reload; in Auto the same file changes nothing', () => {
     const pinned = folder({ selection: 'pinned' });
     assert.equal(pill(pinned), 'Pinned');
     pinned.configured[1].changed_on_disk = true;
-    assert.deepEqual(dictionaryState(pinned).state, ['stale', 'File changed — reload to use it']);
+    assert.deepEqual(kindAndText(pinned), ['stale', 'File changed']);
     assert.equal(dictionaryState(pinned).changed, true);
     pinned.watch = true;
-    assert.equal(pill(pinned), 'File changed · reloading…');
+    assert.equal(pill(pinned), 'Reloading…');
 
     const auto = folder({ active: 1, seen: 'ident-app-dev', matched: 'id-app-dev' });
     auto.configured[1].changed_on_disk = true;
     assert.equal(dictionaryState(auto).changed, false);
-    assert.notEqual(pill(auto), 'File changed — reload to use it');
+    assert.notEqual(pill(auto), 'File changed');
 });
 
 test('a pinned entry that was replaced on disk counts as a changed file', () => {
     const pinned = folder({ selection: 'pinned' });
     pinned.configured[1].superseded = true;
-    assert.equal(pill(pinned), 'File changed — reload to use it');
+    assert.equal(pill(pinned), 'File changed');
 });
 
 test('a folder without parser.identity is not verified, and a plain file shows nothing', () => {
@@ -114,13 +124,13 @@ test('a folder without parser.identity is not verified, and a plain file shows n
     delete noIdentity.identity;
     assert.equal(pill(noIdentity), 'Not verified');
     const plain = { ...noIdentity, discovery: undefined };
-    assert.deepEqual(dictionaryState(plain).state, ['', '']);
-    assert.deepEqual(dictionaryState({ ...plain, watch: true }).state, ['auto', 'Auto-reload on']);
+    assert.deepEqual(kindAndText(plain), ['', '']);
+    assert.deepEqual(kindAndText({ ...plain, watch: true }), ['auto', 'Auto-reload']);
 });
 
 test('the control plane being away, or busy, comes before everything else', () => {
     const status = folder({ active: 0, seen: 'ident-app-new', matched: 'id-app-new' });
-    assert.equal(pill(status, { available: false }), 'Status unavailable');
+    assert.equal(pill(status, { available: false }), 'Unavailable');
     assert.equal(pill(status, { pending: true }), 'Updating…');
     assert.equal(pill(status, { note: 'Reloaded · build 1' }), 'Reloaded · build 1');
 });
