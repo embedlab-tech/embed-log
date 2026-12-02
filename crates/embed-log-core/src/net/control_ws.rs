@@ -272,10 +272,11 @@ async fn handle_control_command(
         "unsubscribe" => Some(handle_unsubscribe(&cmd, state, subscribed_sources, msg_id)),
         "log.inject" => Some(handle_log_inject(&cmd, state, msg_id).await),
         "tx.write" => Some(handle_tx_write(&cmd, state, msg_id).await),
-        "dictionary.stage" | "dictionary.activate" | "dictionary.auto" | "dictionary.reload"
-        | "dictionary.status" => {
-            Some(handle_dictionary(&cmd, state, cmd_type, msg_id).await)
-        }
+        "dictionary.stage"
+        | "dictionary.activate"
+        | "dictionary.auto"
+        | "dictionary.reload"
+        | "dictionary.status" => Some(handle_dictionary(&cmd, state, cmd_type, msg_id).await),
         "marker.create" => Some(handle_marker_create(&cmd, state, msg_id).await),
         "watch.create" => Some(handle_watch_create(&cmd, state, msg_id)),
         "watch.get" => Some(handle_watch_get(&cmd, state, msg_id)),

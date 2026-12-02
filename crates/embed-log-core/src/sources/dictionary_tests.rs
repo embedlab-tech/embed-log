@@ -82,7 +82,10 @@ fn a_folder_lists_every_file_and_activates_the_first_usable_one() {
     let (control, _runtime) = DictionaryControl::new("UART_A", &config, manager.clone()).unwrap();
     let status = control.status();
     assert_eq!(status.active_index, Some(1));
-    assert_eq!(status.dictionary.as_ref().unwrap().build_id, Some(serde_json::json!("image-A")));
+    assert_eq!(
+        status.dictionary.as_ref().unwrap().build_id,
+        Some(serde_json::json!("image-A"))
+    );
     assert!(status.configured[0].error.is_some() && status.configured[0].dictionary.is_none());
     assert!(status.configured[1].built_at.is_some());
     assert_eq!(status.discovery.unwrap().folder, dir.to_str().unwrap());

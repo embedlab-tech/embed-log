@@ -378,9 +378,13 @@ impl DictionaryControl {
             .iter()
             .map(|c| (c.path.clone(), c.stamp, c.superseded))
             .collect();
-        let live = |path: &str| rows.iter().find(|(p, _, superseded)| p == path && !superseded);
+        let live = |path: &str| {
+            rows.iter()
+                .find(|(p, _, superseded)| p == path && !superseded)
+        };
         // Read outside the lock: a build is a few MiB.
-        let mut fresh: Vec<(String, Option<FileStamp>, Result<DictionaryInfo, String>)> = Vec::new();
+        let mut fresh: Vec<(String, Option<FileStamp>, Result<DictionaryInfo, String>)> =
+            Vec::new();
         for path in &found {
             let stamp = file_stamp(path);
             if live(path).is_some_and(|(_, known, _)| *known == stamp) {
@@ -389,7 +393,11 @@ impl DictionaryControl {
             if stamp.is_some_and(|(modified, _)| modified.elapsed().is_ok_and(|age| age < settle)) {
                 continue; // still being written
             }
-            fresh.push((path.clone(), stamp, read_dictionary_file(path).and_then(|json| self.describe(&json))));
+            fresh.push((
+                path.clone(),
+                stamp,
+                read_dictionary_file(path).and_then(|json| self.describe(&json)),
+            ));
         }
         let gone: Vec<&String> = rows
             .iter()
@@ -410,8 +418,15 @@ impl DictionaryControl {
             .map(|(i, row)| (row, Some(i) == active))
             .collect();
         let supersede = |list: &mut Vec<(ConfiguredDictionary, bool)>, path: &str| {
-            if let Some(at) = list.iter().position(|(r, _)| r.path == path && !r.superseded) {
-                let keeps = list[at].0.dictionary.as_ref().is_some_and(|d| kept(&d.dictionary_id));
+            if let Some(at) = list
+                .iter()
+                .position(|(r, _)| r.path == path && !r.superseded)
+            {
+                let keeps = list[at]
+                    .0
+                    .dictionary
+                    .as_ref()
+                    .is_some_and(|d| kept(&d.dictionary_id));
                 if keeps {
                     list[at].0.superseded = true;
                 } else {
@@ -424,13 +439,18 @@ impl DictionaryControl {
         }
         for (path, stamp, described) in fresh {
             let same = described.as_ref().ok().and_then(|new| {
-                list.iter().find(|(r, _)| r.path == path && !r.superseded).filter(|(r, _)| {
-                    r.dictionary.as_ref().map(|d| &d.dictionary_id) == Some(&new.dictionary_id)
-                })
+                list.iter()
+                    .find(|(r, _)| r.path == path && !r.superseded)
+                    .filter(|(r, _)| {
+                        r.dictionary.as_ref().map(|d| &d.dictionary_id) == Some(&new.dictionary_id)
+                    })
             });
             if same.is_some() {
                 // A touched file: the same build, a new stamp.
-                if let Some((row, _)) = list.iter_mut().find(|(r, _)| r.path == path && !r.superseded) {
+                if let Some((row, _)) = list
+                    .iter_mut()
+                    .find(|(r, _)| r.path == path && !r.superseded)
+                {
                     row.stamp = stamp;
                 }
                 continue;
@@ -450,7 +470,12 @@ impl DictionaryControl {
             ));
         }
         // Newest build first, old builds kept for the device last. The sort is stable.
-        list.sort_by_key(|(r, _)| (r.superseded, std::cmp::Reverse(r.stamp.map(|(modified, _)| modified))));
+        list.sort_by_key(|(r, _)| {
+            (
+                r.superseded,
+                std::cmp::Reverse(r.stamp.map(|(modified, _)| modified)),
+            )
+        });
         status.active_index = list.iter().position(|(_, is_active)| *is_active);
         status.configured = list.into_iter().map(|(row, _)| row).collect();
         Ok(true)
@@ -469,7 +494,10 @@ impl DictionaryControl {
             // A file written a moment ago may be half there: it waits for the next scan.
             let scan = move || control.rescan_settled(Duration::from_secs(1));
             if let Ok(Err(e)) = tokio::task::spawn_blocking(scan).await {
-                tracing::debug!("[{}] dictionary folder scan failed: {e}", self.status().source_id);
+                tracing::debug!(
+                    "[{}] dictionary folder scan failed: {e}",
+                    self.status().source_id
+                );
             }
         }
     }
@@ -534,9 +562,9 @@ impl DictionaryControl {
             item.changed_on_disk = !item.superseded
                 && item.dictionary.is_some()
                 && file_stamp(&item.path) != item.stamp;
-            item.built_at = item
-                .stamp
-                .map(|(modified, _)| chrono::DateTime::<chrono::Local>::from(modified).to_rfc3339());
+            item.built_at = item.stamp.map(|(modified, _)| {
+                chrono::DateTime::<chrono::Local>::from(modified).to_rfc3339()
+            });
         }
         status
     }
@@ -587,7 +615,11 @@ impl DictionaryControl {
     /// the catalog is what Auto matches the device's identity line against. `identity` names the
     /// identity of a dictionary that has no `db_field`; it must agree with the field if there is one,
     /// and no other dictionary may carry the same identity.
-    pub fn stage_catalog(&self, json: &str, identity: Option<&str>) -> Result<DictionaryInfo, String> {
+    pub fn stage_catalog(
+        &self,
+        json: &str,
+        identity: Option<&str>,
+    ) -> Result<DictionaryInfo, String> {
         if let Some(given) = identity {
             if self.identity.is_none() {
                 return Err("parser.identity is not configured for this source".into());
@@ -602,7 +634,9 @@ impl DictionaryControl {
         let candidate = match (info.identity.as_deref(), identity) {
             (Some(field), Some(given)) if field != given => {
                 self.unstage_new(&id, existed);
-                return Err(format!("identity differs from the dictionary's own ({field})"));
+                return Err(format!(
+                    "identity differs from the dictionary's own ({field})"
+                ));
             }
             (Some(field), _) => Some(field.to_string()),
             (None, given) => given.map(str::to_string),
@@ -613,7 +647,9 @@ impl DictionaryControl {
                 .lock()
                 .unwrap()
                 .values()
-                .find(|s| s.info.dictionary_id != id && s.info.identity.as_deref() == Some(candidate))
+                .find(|s| {
+                    s.info.dictionary_id != id && s.info.identity.as_deref() == Some(candidate)
+                })
                 .map(|s| s.info.dictionary_id.clone());
             if let Some(other) = other {
                 self.unstage_new(&id, existed);
@@ -646,7 +682,12 @@ impl DictionaryControl {
         let known = status
             .dictionary
             .iter_mut()
-            .chain(status.configured.iter_mut().filter_map(|c| c.dictionary.as_mut()))
+            .chain(
+                status
+                    .configured
+                    .iter_mut()
+                    .filter_map(|c| c.dictionary.as_mut()),
+            )
             .filter(|d| d.dictionary_id == id);
         for info in known {
             info.identity = Some(identity.to_string());
@@ -684,8 +725,11 @@ impl DictionaryControl {
         }
         let dir = self.directory();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        atomic_write_file(&dir.join(format!("{}.json", info.dictionary_id)), json.as_bytes())
-            .map_err(|e| e.to_string())?;
+        atomic_write_file(
+            &dir.join(format!("{}.json", info.dictionary_id)),
+            json.as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         staged.insert(
             info.dictionary_id.clone(),
             Staged {
@@ -703,16 +747,21 @@ impl DictionaryControl {
         if self.staged.lock().unwrap().contains_key(dictionary_id) {
             return Ok(());
         }
-        let same = |json: &String| format!("{:x}", Sha256::digest(json.as_bytes())) == dictionary_id;
+        let same =
+            |json: &String| format!("{:x}", Sha256::digest(json.as_bytes())) == dictionary_id;
         let snapshot = self.directory().join(format!("{dictionary_id}.json"));
-        let from_snapshot = read_dictionary_file(&snapshot.to_string_lossy()).ok().filter(same);
+        let from_snapshot = read_dictionary_file(&snapshot.to_string_lossy())
+            .ok()
+            .filter(same);
         let paths: Vec<String> = self
             .status
             .lock()
             .unwrap()
             .configured
             .iter()
-            .filter(|c| c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(dictionary_id))
+            .filter(|c| {
+                c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(dictionary_id)
+            })
             .map(|c| c.path.clone())
             .collect();
         let json = from_snapshot
@@ -750,10 +799,9 @@ impl DictionaryControl {
         if let Some(id) = matched {
             let active = status.dictionary.as_ref().map(|d| d.dictionary_id.as_str());
             if active != Some(id.as_str()) {
-                let index = status
-                    .configured
-                    .iter()
-                    .position(|c| c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(id.as_str()));
+                let index = status.configured.iter().position(|c| {
+                    c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(id.as_str())
+                });
                 self.queue_update(&id, &status.parser_type, expected_generation, None)
                     .await?;
                 if index.is_some() {
@@ -872,7 +920,10 @@ impl DictionaryControl {
         let stamp = file_stamp(&path);
         let info = read_dictionary_file(&path)
             .map_err(|e| format!("cannot read {path}: {e}"))
-            .and_then(|json| self.stage_bytes(&json, Origin::Configured).map_err(|e| format!("{path}: {e}")))?;
+            .and_then(|json| {
+                self.stage_bytes(&json, Origin::Configured)
+                    .map_err(|e| format!("{path}: {e}"))
+            })?;
         if info.dictionary_id == active.dictionary_id {
             // Same bytes (for example a touched file): the hint is stale, not the dictionary.
             self.status.lock().unwrap().configured[index].stamp = stamp;
@@ -1243,10 +1294,9 @@ impl DictionaryRuntime {
             }
             return lines;
         };
-        match self
-            .scan
-            .scan(bytes, MAX_ANCHOR_LINE, &mut |line| armed.regex.is_match(line))
-        {
+        match self.scan.scan(bytes, MAX_ANCHOR_LINE, &mut |line| {
+            armed.regex.is_match(line)
+        }) {
             Scanned::Passed(passthrough) => {
                 lines.extend(parser.feed(&passthrough));
                 self.armed = Some(armed);
@@ -1294,10 +1344,9 @@ impl DictionaryRuntime {
         let Some(matcher) = self.control.identity.as_ref() else {
             return parser.feed(bytes);
         };
-        match self
-            .scan
-            .scan(bytes, MAX_ANCHOR_LINE, &mut |line| matcher.regex.is_match(line))
-        {
+        match self.scan.scan(bytes, MAX_ANCHOR_LINE, &mut |line| {
+            matcher.regex.is_match(line)
+        }) {
             Scanned::Passed(passthrough) => parser.feed(&passthrough),
             Scanned::Matched {
                 passthrough,
@@ -1351,7 +1400,9 @@ impl DictionaryRuntime {
         let keeping = status
             .active_index
             .and_then(|i| status.configured.get(i))
-            .map_or("the active dictionary".to_string(), |c| entry_label(&c.path));
+            .map_or("the active dictionary".to_string(), |c| {
+                entry_label(&c.path)
+            });
         let [id] = ids.as_slice() else {
             self.control.record_identity(token, None);
             return vec![if !self.control.auto.load(Ordering::Acquire) {
@@ -1364,10 +1415,9 @@ impl DictionaryRuntime {
         };
         let id = id.to_string();
         // A configured file names itself; an uploaded dictionary is known by its id.
-        let index = status
-            .configured
-            .iter()
-            .position(|c| c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(id.as_str()));
+        let index = status.configured.iter().position(|c| {
+            c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(id.as_str())
+        });
         let label = index.map_or_else(
             || format!("uploaded #{}", &id[..id.len().min(8)]),
             |i| entry_label(&status.configured[i].path),
@@ -1375,17 +1425,23 @@ impl DictionaryRuntime {
         if !self.control.auto.load(Ordering::Acquire) {
             // Pinned by hand: remember what the device runs, so Back to auto knows it.
             self.control.record_identity(token, Some(&id));
-            return vec![format!("[dictionary: firmware identity {short} → {label}; pinned, not switching]")];
+            return vec![format!(
+                "[dictionary: firmware identity {short} → {label}; pinned, not switching]"
+            )];
         }
         if active == Some(id.as_str()) {
             self.control.record_identity(token, Some(&id));
-            return vec![format!("[dictionary: firmware identity {short} → {label}; already active]")];
+            return vec![format!(
+                "[dictionary: firmware identity {short} → {label}; already active]"
+            )];
         }
-        let outcome = self.control.prepare(&id, "zephyr-dict").and_then(|(next_config, next_parser, info)| {
-            let event = serde_json::json!({"reason": "identity", "identity": token,
+        let outcome = self.control.prepare(&id, "zephyr-dict").and_then(
+            |(next_config, next_parser, info)| {
+                let event = serde_json::json!({"reason": "identity", "identity": token,
                 "anchor_line": line, "anchor_raw_offset": boundary});
-            self.switch(parser, config, next_parser, next_config, info, event)
-        });
+                self.switch(parser, config, next_parser, next_config, info, event)
+            },
+        );
         match outcome {
             Ok(next) => {
                 self.control.status.lock().unwrap().active_index = index;

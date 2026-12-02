@@ -81,7 +81,8 @@ impl LineScan {
                 }
                 passthrough.append(&mut self.pending);
                 self.since = None;
-            } else if (byte < 0x20 && !matches!(byte, b'\r' | b'\t')) || self.pending.len() > max_line
+            } else if (byte < 0x20 && !matches!(byte, b'\r' | b'\t'))
+                || self.pending.len() > max_line
             {
                 passthrough.append(&mut self.pending);
                 self.since = None;
@@ -119,7 +120,12 @@ mod tests {
         for chunk in chunks {
             match scan.scan(chunk, 64, &mut |line| line == wanted) {
                 Scanned::Passed(bytes) => passed.extend(bytes),
-                Scanned::Matched { passthrough, line, raw, rest } => {
+                Scanned::Matched {
+                    passthrough,
+                    line,
+                    raw,
+                    rest,
+                } => {
                     passed.extend(passthrough);
                     assert!(rest <= chunk.len());
                     return (passed, Some((line, raw)));
@@ -163,7 +169,13 @@ mod tests {
         let Scanned::Matched { passthrough, .. } = scan.scan(&long, 64, &mut |l| l == "ID") else {
             panic!("no match")
         };
-        assert_eq!(passthrough, vec![b'a'; 100].into_iter().chain(*b"\n").collect::<Vec<_>>());
+        assert_eq!(
+            passthrough,
+            vec![b'a'; 100]
+                .into_iter()
+                .chain(*b"\n")
+                .collect::<Vec<_>>()
+        );
         let (passed, hit) = scan_all(&[b"a\x00b\nID\n"], "ID");
         assert_eq!(passed, b"a\x00b\n");
         assert!(hit.is_some());
@@ -172,7 +184,10 @@ mod tests {
     #[test]
     fn flush_returns_the_unfinished_line_and_restarts_at_a_line_start() {
         let mut scan = LineScan::default();
-        assert_eq!(scan.scan(b"AB", 64, &mut |_| false), Scanned::Passed(vec![]));
+        assert_eq!(
+            scan.scan(b"AB", 64, &mut |_| false),
+            Scanned::Passed(vec![])
+        );
         assert_eq!(scan.flush(), b"AB");
         assert!(scan.since.is_none());
         assert!(matches!(

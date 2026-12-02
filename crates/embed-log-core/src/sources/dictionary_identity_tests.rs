@@ -1,5 +1,5 @@
-use super::*;
 use super::anchors::apply;
+use super::*;
 use crate::config::models::{DictionaryPaths, IdentityConfig};
 
 const REGEX: &str = r"^@@ID:([0-9a-f]{8})$";
@@ -45,7 +45,13 @@ fn catalog(entries: &[(&str, &str, Option<&str>)]) -> Catalog {
     let (control, runtime) = DictionaryControl::new("UART_A", &config, manager).unwrap();
     let config = runtime.current_config(config).unwrap();
     let parser = create_parser(&config);
-    Catalog { dir, control, runtime, parser, config }
+    Catalog {
+        dir,
+        control,
+        runtime,
+        parser,
+        config,
+    }
 }
 
 impl Catalog {
@@ -77,22 +83,37 @@ fn a_known_identity_switches_to_its_dictionary_and_keeps_the_raw_line() {
     assert_eq!(c.control.status().selection, Some("auto"));
 
     let lines = c.identity_line("bbbbbbbb");
-    assert!(contains(&lines, "@@ID:bbbbbbbb"), "the raw line stays visible: {lines:?}");
-    assert!(contains(&lines, "→ ") && contains(&lines, "b.json; switched to it, generation 1"), "{lines:?}");
+    assert!(
+        contains(&lines, "@@ID:bbbbbbbb"),
+        "the raw line stays visible: {lines:?}"
+    );
+    assert!(
+        contains(&lines, "→ ") && contains(&lines, "b.json; switched to it, generation 1"),
+        "{lines:?}"
+    );
     let status = c.control.status();
     assert_eq!((status.generation, status.active_index), (1, Some(1)));
     let seen = status.identity.unwrap();
     assert_eq!(seen.last_seen.as_deref(), Some("bbbbbbbb"));
-    assert_eq!(seen.matched_dictionary_id, status.dictionary.map(|d| d.dictionary_id));
+    assert_eq!(
+        seen.matched_dictionary_id,
+        status.dictionary.map(|d| d.dictionary_id)
+    );
     assert!(c.decoded().iter().any(|l| l.ends_with("image-B")));
     std::fs::remove_dir_all(c.dir).ok();
 }
 
 #[test]
 fn the_identity_of_the_active_dictionary_changes_nothing_but_is_still_reported() {
-    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa")), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
     let lines = c.identity_line("aaaaaaaa");
-    assert!(contains(&lines, "already active") && contains(&lines, "@@ID:aaaaaaaa"), "{lines:?}");
+    assert!(
+        contains(&lines, "already active") && contains(&lines, "@@ID:aaaaaaaa"),
+        "{lines:?}"
+    );
     let status = c.control.status();
     assert_eq!(status.generation, 0);
     assert!(status.identity.unwrap().matched_dictionary_id.is_some());
@@ -108,7 +129,10 @@ fn the_identity_of_the_active_dictionary_changes_nothing_but_is_still_reported()
 fn an_unknown_identity_keeps_the_dictionary_and_says_so() {
     let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
     let lines = c.identity_line("cccccccc");
-    assert!(contains(&lines, "not in the catalog") && contains(&lines, "keeping"), "{lines:?}");
+    assert!(
+        contains(&lines, "not in the catalog") && contains(&lines, "keeping"),
+        "{lines:?}"
+    );
     let status = c.control.status();
     assert_eq!(status.generation, 0);
     let seen = status.identity.unwrap();
@@ -144,15 +168,26 @@ fn identical_files_with_one_identity_are_not_ambiguous() {
 
 #[test]
 fn a_dictionary_without_the_field_is_never_matched() {
-    let mut c = catalog(&[("a.json", "image-A", None), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    let mut c = catalog(&[
+        ("a.json", "image-A", None),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
     assert!(contains(&c.identity_line("aaaaaaaa"), "not in the catalog"));
-    assert!(c.control.status().configured[0].dictionary.as_ref().unwrap().identity.is_none());
+    assert!(c.control.status().configured[0]
+        .dictionary
+        .as_ref()
+        .unwrap()
+        .identity
+        .is_none());
     std::fs::remove_dir_all(c.dir).ok();
 }
 
 #[test]
 fn a_line_that_does_not_fit_the_regex_or_is_not_a_whole_line_is_ordinary_text() {
-    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa")), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
     let lines = c.feed(b"\r\n@@ID:bbbbbbbb extra\r\nnote @@ID:bbbbbbbb\r\n");
     assert!(!contains(&lines, "firmware identity"), "{lines:?}");
     assert_eq!(c.control.status().generation, 0);
@@ -161,7 +196,10 @@ fn a_line_that_does_not_fit_the_regex_or_is_not_a_whole_line_is_ordinary_text() 
 
 #[test]
 fn an_identity_split_over_reads_still_matches() {
-    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa")), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
     c.feed(b"\r\n@@ID:bb");
     let lines = c.feed(b"bbbbbb\r\n");
     assert!(contains(&lines, "switched to it"), "{lines:?}");
@@ -170,30 +208,55 @@ fn an_identity_split_over_reads_still_matches() {
 
 #[tokio::test]
 async fn pinning_stops_following_the_device_and_auto_returns_to_it() {
-    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa")), ("b.json", "image-B", Some("bbbbbbbb"))]);
-    let id_a = c.control.status().configured[0].dictionary.clone().unwrap().dictionary_id;
-    let id_b = c.control.status().configured[1].dictionary.clone().unwrap().dictionary_id;
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    let id_a = c.control.status().configured[0]
+        .dictionary
+        .clone()
+        .unwrap()
+        .dictionary_id;
+    let id_b = c.control.status().configured[1]
+        .dictionary
+        .clone()
+        .unwrap()
+        .dictionary_id;
 
     // The device runs B, the user pins A.
     c.identity_line("bbbbbbbb");
     let control = c.control.clone();
-    let task = tokio::spawn(async move { control.activate_configured(&id_a, "zephyr-dict", 1, Some(0)).await });
-    let status = apply(&mut c.runtime, &mut c.parser, &mut c.config, task).await.unwrap();
+    let task = tokio::spawn(async move {
+        control
+            .activate_configured(&id_a, "zephyr-dict", 1, Some(0))
+            .await
+    });
+    let status = apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
     assert_eq!((status.selection, status.generation), (Some("pinned"), 2));
 
     // A pinned choice is not overridden, but the identity is still reported and recorded,
     // even a new one, so that Back to auto knows what the device runs now.
     let lines = c.identity_line("bbbbbbbb");
     assert!(contains(&lines, "pinned, not switching"), "{lines:?}");
-    assert!(contains(&c.identity_line("cccccccc"), "pinned, not switching"));
+    assert!(contains(
+        &c.identity_line("cccccccc"),
+        "pinned, not switching"
+    ));
     assert_eq!(c.control.status().generation, 2);
-    assert_eq!(c.control.status().identity.unwrap().last_seen.as_deref(), Some("cccccccc"));
+    assert_eq!(
+        c.control.status().identity.unwrap().last_seen.as_deref(),
+        Some("cccccccc")
+    );
     c.identity_line("bbbbbbbb");
 
     // Auto: the last identity seen was B's, so it goes back to B at once.
     let control = c.control.clone();
     let task = tokio::spawn(async move { control.auto(2).await });
-    let status = apply(&mut c.runtime, &mut c.parser, &mut c.config, task).await.unwrap();
+    let status = apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
     assert_eq!(status.selection, Some("auto"));
     assert_eq!(status.dictionary.unwrap().dictionary_id, id_b);
     assert!(c.decoded().iter().any(|l| l.ends_with("image-B")));
@@ -203,7 +266,10 @@ async fn pinning_stops_following_the_device_and_auto_returns_to_it() {
 #[test]
 fn auto_needs_an_identity_and_reload_does_not_apply_in_auto() {
     let c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
-    let reload = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let reload = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
     let err = reload.block_on(c.control.reload(0)).unwrap_err();
     assert!(err.contains("does not apply in Auto"), "{err}");
 
@@ -217,22 +283,34 @@ fn auto_needs_an_identity_and_reload_does_not_apply_in_auto() {
         ..Default::default()
     };
     let (control, _runtime) = DictionaryControl::new("UART_A", &plain, manager).unwrap();
-    assert!(reload.block_on(control.auto(0)).unwrap_err().contains("not configured"));
+    assert!(reload
+        .block_on(control.auto(0))
+        .unwrap_err()
+        .contains("not configured"));
     std::fs::remove_dir_all(dir).ok();
     std::fs::remove_dir_all(c.dir).ok();
 }
 
 #[test]
 fn the_history_records_the_identity_switch() {
-    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa")), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
     c.identity_line("bbbbbbbb");
     let history = std::fs::read_dir(c.dir.join("dictionaries"))
         .unwrap()
         .filter_map(Result::ok)
         .find(|e| e.file_name().to_string_lossy().ends_with("-changes.jsonl"))
         .unwrap();
-    let event: serde_json::Value =
-        serde_json::from_str(std::fs::read_to_string(history.path()).unwrap().lines().last().unwrap()).unwrap();
+    let event: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(history.path())
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(event["reason"], "identity");
     assert_eq!(event["identity"], "bbbbbbbb");
     assert_eq!(event["anchor_line"], "@@ID:bbbbbbbb");
@@ -246,19 +324,31 @@ fn staged_count(c: &Catalog) -> usize {
 #[test]
 fn an_uploaded_dictionary_joins_the_catalog_and_is_followed_without_being_activated() {
     let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
-    let info = c.control.stage_catalog(&identified("image-U", Some("dddddddd")), None).unwrap();
+    let info = c
+        .control
+        .stage_catalog(&identified("image-U", Some("dddddddd")), None)
+        .unwrap();
     assert_eq!(info.identity.as_deref(), Some("dddddddd"));
     let status = c.control.status();
     assert_eq!((status.generation, status.selection), (0, Some("auto")));
 
     let lines = c.identity_line("dddddddd");
-    assert!(contains(&lines, "uploaded #") && contains(&lines, "switched to it"), "{lines:?}");
+    assert!(
+        contains(&lines, "uploaded #") && contains(&lines, "switched to it"),
+        "{lines:?}"
+    );
     let status = c.control.status();
     assert_eq!(status.dictionary.unwrap().dictionary_id, info.dictionary_id);
-    assert_eq!(status.active_index, None, "an uploaded dictionary is not a configured entry");
+    assert_eq!(
+        status.active_index, None,
+        "an uploaded dictionary is not a configured entry"
+    );
     assert!(c.decoded().iter().any(|l| l.ends_with("image-U")));
     // The configured dictionary is still in the catalog: the device can go back to it.
-    assert!(contains(&c.identity_line("aaaaaaaa"), "a.json; switched to it, generation 2"));
+    assert!(contains(
+        &c.identity_line("aaaaaaaa"),
+        "a.json; switched to it, generation 2"
+    ));
     std::fs::remove_dir_all(c.dir).ok();
 }
 
@@ -276,12 +366,28 @@ fn an_identity_can_be_given_for_a_dictionary_that_has_no_field() {
 
 #[test]
 fn giving_an_identity_to_the_active_dictionary_updates_it_everywhere_and_it_stays_active() {
-    let mut c = catalog(&[("a.json", "image-A", None), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    let mut c = catalog(&[
+        ("a.json", "image-A", None),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
     assert!(c.control.status().dictionary.unwrap().identity.is_none());
-    c.control.stage_catalog(&identified("image-A", None), Some("aaaaaaaa")).unwrap();
+    c.control
+        .stage_catalog(&identified("image-A", None), Some("aaaaaaaa"))
+        .unwrap();
     let status = c.control.status();
-    assert_eq!(status.dictionary.unwrap().identity.as_deref(), Some("aaaaaaaa"));
-    assert_eq!(status.configured[0].dictionary.as_ref().unwrap().identity.as_deref(), Some("aaaaaaaa"));
+    assert_eq!(
+        status.dictionary.unwrap().identity.as_deref(),
+        Some("aaaaaaaa")
+    );
+    assert_eq!(
+        status.configured[0]
+            .dictionary
+            .as_ref()
+            .unwrap()
+            .identity
+            .as_deref(),
+        Some("aaaaaaaa")
+    );
     assert!(contains(&c.identity_line("aaaaaaaa"), "already active"));
     assert_eq!(c.control.status().generation, 0);
     std::fs::remove_dir_all(c.dir).ok();
@@ -303,7 +409,11 @@ fn staging_refuses_a_bad_or_conflicting_identity_and_leaves_the_catalog_alone() 
     // Empty and overlong.
     assert!(stage(identified("image-E", None), Some("")).is_err());
     assert!(stage(identified("image-L", None), Some(&"x".repeat(1025))).is_err());
-    assert_eq!(staged_count(&c), before, "a refused dictionary must not stay staged");
+    assert_eq!(
+        staged_count(&c),
+        before,
+        "a refused dictionary must not stay staged"
+    );
     std::fs::remove_dir_all(c.dir).ok();
 }
 
@@ -319,19 +429,32 @@ fn an_identity_needs_parser_identity_to_mean_anything() {
         ..Default::default()
     };
     let (control, _runtime) = DictionaryControl::new("UART_A", &config, manager).unwrap();
-    assert!(control.stage_catalog(&dictionary("image-B"), Some("bbbbbbbb")).unwrap_err().contains("not configured"));
+    assert!(control
+        .stage_catalog(&dictionary("image-B"), Some("bbbbbbbb"))
+        .unwrap_err()
+        .contains("not configured"));
     // Without an identity, staging is as it always was.
-    assert!(control.stage_catalog(&dictionary("image-B"), None).unwrap().identity.is_none());
+    assert!(control
+        .stage_catalog(&dictionary("image-B"), None)
+        .unwrap()
+        .identity
+        .is_none());
     std::fs::remove_dir_all(dir).ok();
 }
 
 #[tokio::test]
 async fn an_armed_matcher_goes_first_and_the_catalog_resumes_when_it_is_done() {
-    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa")), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
     let control = c.control.clone();
     let json = identified("image-C", None);
-    let task = tokio::spawn(async move { control.stage_with_regex(&json, Some("^RAW-READY:C$")).await });
-    apply(&mut c.runtime, &mut c.parser, &mut c.config, task).await.unwrap();
+    let task =
+        tokio::spawn(async move { control.stage_with_regex(&json, Some("^RAW-READY:C$")).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
     assert!(c.control.status().armed.is_some());
 
     // While armed, an identity line is only text: the catalog waits.
@@ -341,7 +464,10 @@ async fn an_armed_matcher_goes_first_and_the_catalog_resumes_when_it_is_done() {
 
     // The armed line fires, the matcher is gone, and the catalog follows again.
     let lines = c.feed(b"\r\nRAW-READY:C\r\n");
-    assert!(contains(&lines, "auto-activated by raw UART anchor"), "{lines:?}");
+    assert!(
+        contains(&lines, "auto-activated by raw UART anchor"),
+        "{lines:?}"
+    );
     assert!(c.control.status().armed.is_none());
     assert!(contains(&c.identity_line("bbbbbbbb"), "switched to it"));
     std::fs::remove_dir_all(c.dir).ok();
@@ -353,7 +479,12 @@ fn write_build(dir: &std::path::Path, file: &str, message: &str, identity: &str,
     let path = dir.join(format!("log_dictionary_{file}"));
     std::fs::write(&path, identified(message, Some(identity))).unwrap();
     let when = std::time::SystemTime::now() - Duration::from_secs(age_secs);
-    std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
 }
 
 /// A folder source like the loader would make it: the files newest first, `database_folder` set.
@@ -365,15 +496,26 @@ fn folder(builds: &[(&str, &str, &str, u64)], with_identity: bool) -> Catalog {
     }
     let config = ParserConfig {
         parser_type: "zephyr-dict".into(),
-        database: Some(DictionaryPaths::Multiple(crate::config::paths::discover_dictionaries(&dir).unwrap())),
+        database: Some(DictionaryPaths::Multiple(
+            crate::config::paths::discover_dictionaries(&dir).unwrap(),
+        )),
         database_folder: Some(dir.display().to_string()),
-        identity: with_identity.then(|| IdentityConfig { line_regex: REGEX.into(), db_field: "fw_id".into() }),
+        identity: with_identity.then(|| IdentityConfig {
+            line_regex: REGEX.into(),
+            db_field: "fw_id".into(),
+        }),
         ..Default::default()
     };
     let (control, runtime) = DictionaryControl::new("UART_A", &config, manager).unwrap();
     let config = runtime.current_config(config).unwrap();
     let parser = create_parser(&config);
-    Catalog { dir, control, runtime, parser, config }
+    Catalog {
+        dir,
+        control,
+        runtime,
+        parser,
+        config,
+    }
 }
 
 fn names(c: &Catalog) -> Vec<(String, bool)> {
@@ -381,25 +523,60 @@ fn names(c: &Catalog) -> Vec<(String, bool)> {
         .status()
         .configured
         .iter()
-        .map(|r| (r.path.rsplit('/').next().unwrap().trim_start_matches("log_dictionary_").to_string(), r.superseded))
+        .map(|r| {
+            (
+                r.path
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .trim_start_matches("log_dictionary_")
+                    .to_string(),
+                r.superseded,
+            )
+        })
         .collect()
 }
 
 #[test]
 fn a_folder_loads_only_the_dictionary_that_is_in_use() {
-    let mut c = folder(&[("new.json", "image-N", "c1c1c1c1", 10), ("old.json", "image-O", "d2d2d2d2", 99), ("older.json", "image-R", "e3e3e3e3", 999)], true);
-    assert_eq!(names(&c).iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["new.json", "old.json", "older.json"]);
+    let mut c = folder(
+        &[
+            ("new.json", "image-N", "c1c1c1c1", 10),
+            ("old.json", "image-O", "d2d2d2d2", 99),
+            ("older.json", "image-R", "e3e3e3e3", 999),
+        ],
+        true,
+    );
+    assert_eq!(
+        names(&c).iter().map(|n| n.0.as_str()).collect::<Vec<_>>(),
+        ["new.json", "old.json", "older.json"]
+    );
     // All three are listed with their identity, but only the active one is in memory.
-    assert!(c.control.status().configured.iter().all(|r| r.dictionary.as_ref().unwrap().identity.is_some()));
+    assert!(c.control.status().configured.iter().all(|r| r
+        .dictionary
+        .as_ref()
+        .unwrap()
+        .identity
+        .is_some()));
     assert_eq!(staged_count(&c), 1);
 
     let lines = c.identity_line("d2d2d2d2");
     assert!(contains(&lines, "old.json; switched to it"), "{lines:?}");
     assert!(c.decoded().iter().any(|l| l.ends_with("image-O")));
-    assert!(contains(&c.identity_line("e3e3e3e3"), "older.json; switched to it"));
-    assert_eq!(staged_count(&c), 1, "the dictionaries the device moved on from are freed");
+    assert!(contains(
+        &c.identity_line("e3e3e3e3"),
+        "older.json; switched to it"
+    ));
+    assert_eq!(
+        staged_count(&c),
+        1,
+        "the dictionaries the device moved on from are freed"
+    );
     // A freed dictionary is loaded again from its snapshot or file.
-    assert!(contains(&c.identity_line("c1c1c1c1"), "new.json; switched to it"));
+    assert!(contains(
+        &c.identity_line("c1c1c1c1"),
+        "new.json; switched to it"
+    ));
     assert!(c.decoded().iter().any(|l| l.ends_with("image-N")));
     std::fs::remove_dir_all(c.dir).ok();
 }
@@ -407,15 +584,24 @@ fn a_folder_loads_only_the_dictionary_that_is_in_use() {
 #[test]
 fn a_build_added_to_the_folder_is_followed_at_once_without_a_restart() {
     let mut c = folder(&[("a.json", "image-A", "aaaaaaaa", 100)], true);
-    assert!(!c.control.rescan().unwrap(), "nothing changed: no work, no change");
+    assert!(
+        !c.control.rescan().unwrap(),
+        "nothing changed: no work, no change"
+    );
     write_build(&c.dir, "b.json", "image-B", "bbbbbbbb", 1);
 
     // The identity of a build the last scan did not know: the scan runs on the spot, and the very
     // next record already decodes with the new dictionary.
     let lines = c.identity_line("bbbbbbbb");
-    assert!(contains(&lines, "b.json; switched to it, generation 1"), "{lines:?}");
+    assert!(
+        contains(&lines, "b.json; switched to it, generation 1"),
+        "{lines:?}"
+    );
     assert!(c.decoded().iter().any(|l| l.ends_with("image-B")));
-    assert_eq!(names(&c).iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["b.json", "a.json"]);
+    assert_eq!(
+        names(&c).iter().map(|n| n.0.as_str()).collect::<Vec<_>>(),
+        ["b.json", "a.json"]
+    );
     assert_eq!(c.control.status().active_index, Some(0));
     std::fs::remove_dir_all(c.dir).ok();
 }
@@ -435,10 +621,25 @@ fn an_overwritten_file_keeps_its_old_dictionary_while_the_device_runs_it() {
     // A rebuild overwrites the file in place.
     write_build(&c.dir, "app.json", "image-2", "22222222", 1);
     assert!(c.control.rescan().unwrap());
-    assert_eq!(names(&c), [("app.json".to_string(), false), ("app.json".to_string(), true)]);
-    assert!(c.control.status().configured.iter().all(|r| !r.changed_on_disk));
+    assert_eq!(
+        names(&c),
+        [
+            ("app.json".to_string(), false),
+            ("app.json".to_string(), true)
+        ]
+    );
+    assert!(c
+        .control
+        .status()
+        .configured
+        .iter()
+        .all(|r| !r.changed_on_disk));
     let status = c.control.status();
-    assert_eq!(status.active_index, Some(1), "the active one is the superseded entry");
+    assert_eq!(
+        status.active_index,
+        Some(1),
+        "the active one is the superseded entry"
+    );
     // The device still runs the old build, which stays active and decodes.
     assert!(contains(&c.identity_line("11111111"), "already active"));
     assert!(c.decoded().iter().any(|l| l.ends_with("image-1")));
@@ -452,11 +653,22 @@ fn an_overwritten_file_keeps_its_old_dictionary_while_the_device_runs_it() {
 
 #[test]
 fn a_build_that_was_never_loaded_is_replaced_when_overwritten_and_dropped_when_deleted() {
-    let mut c = folder(&[("a.json", "image-A", "aaaaaaaa", 10), ("b.json", "image-B", "bbbbbbbb", 100)], true);
+    let mut c = folder(
+        &[
+            ("a.json", "image-A", "aaaaaaaa", 10),
+            ("b.json", "image-B", "bbbbbbbb", 100),
+        ],
+        true,
+    );
     // a.json is active, so it was loaded; b.json was only listed.
     write_build(&c.dir, "b.json", "image-B2", "b2b2b2b2", 1);
     assert!(c.control.rescan().unwrap());
-    assert_eq!(names(&c).len(), 2, "nothing of the old b.json is left to keep: {:?}", names(&c));
+    assert_eq!(
+        names(&c).len(),
+        2,
+        "nothing of the old b.json is left to keep: {:?}",
+        names(&c)
+    );
     assert!(contains(&c.identity_line("bbbbbbbb"), "not in the catalog"));
 
     std::fs::remove_file(c.dir.join("log_dictionary_b.json")).unwrap();
@@ -482,8 +694,16 @@ fn a_touched_file_is_the_same_build_and_a_broken_one_is_listed_with_its_error() 
     std::fs::write(c.dir.join("notes.json"), "{}").unwrap(); // not a log_dictionary*.json
     assert!(c.control.rescan().unwrap());
     let status = c.control.status();
-    assert_eq!(status.configured.len(), 2, "only log_dictionary*.json joins the catalog");
-    let broken = status.configured.iter().find(|r| r.path.ends_with("broken.json")).unwrap();
+    assert_eq!(
+        status.configured.len(),
+        2,
+        "only log_dictionary*.json joins the catalog"
+    );
+    let broken = status
+        .configured
+        .iter()
+        .find(|r| r.path.ends_with("broken.json"))
+        .unwrap();
     assert!(broken.dictionary.is_none() && broken.error.is_some());
     std::fs::remove_dir_all(c.dir).ok();
 }
@@ -495,11 +715,16 @@ async fn reload_follows_the_newer_build_of_a_file_that_was_overwritten() {
     assert!(c.control.rescan().unwrap());
     let control = c.control.clone();
     let task = tokio::spawn(async move { control.reload(0).await });
-    let outcome = apply(&mut c.runtime, &mut c.parser, &mut c.config, task).await.unwrap();
+    let outcome = apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
     assert!(outcome.reloaded);
     assert!(c.decoded().iter().any(|l| l.ends_with("image-2")));
     let status = c.control.status();
-    assert_eq!(status.dictionary.unwrap().dictionary_id, outcome.dictionary.dictionary_id);
+    assert_eq!(
+        status.dictionary.unwrap().dictionary_id,
+        outcome.dictionary.dictionary_id
+    );
     std::fs::remove_dir_all(c.dir).ok();
 }
 
@@ -509,7 +734,10 @@ fn the_background_scan_leaves_a_file_that_is_still_being_written_for_the_next_sc
     write_build(&c.dir, "b.json", "image-B", "bbbbbbbb", 0); // modified just now
     assert!(!c.control.rescan_settled(Duration::from_secs(3600)).unwrap());
     assert_eq!(names(&c).len(), 1);
-    assert!(c.control.rescan().unwrap(), "a scan that does not wait lists it at once");
+    assert!(
+        c.control.rescan().unwrap(),
+        "a scan that does not wait lists it at once"
+    );
     assert_eq!(names(&c).len(), 2);
     std::fs::remove_dir_all(c.dir).ok();
 }

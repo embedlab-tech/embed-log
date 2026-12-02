@@ -206,7 +206,10 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
     request["source_id"] = json!(source);
     let mut client = ControlClient::connect(&endpoint).await?;
     if matches!(request["expected_generation"], serde_json::Value::Null)
-        && matches!(request["type"].as_str(), Some("dictionary.reload" | "dictionary.auto"))
+        && matches!(
+            request["type"].as_str(),
+            Some("dictionary.reload" | "dictionary.auto")
+        )
     {
         let status = client
             .request(json!({"type": "dictionary.status", "source_id": args.source}))
@@ -262,7 +265,9 @@ mod tests {
             Cli::try_parse_from(argv).map(|cli| cli.args)
         };
         let args = stage(&["--identity", "abc"]).unwrap();
-        assert!(matches!(args.command, DictionaryCommand::Stage { identity: Some(i), .. } if i == "abc"));
+        assert!(
+            matches!(args.command, DictionaryCommand::Stage { identity: Some(i), .. } if i == "abc")
+        );
         assert!(stage(&["--identity", "abc", "--activate-on-regex", "^x$"]).is_err());
     }
 
@@ -330,8 +335,18 @@ mod tests {
             argv.extend(extra);
             Cli::try_parse_from(argv).unwrap().args.command
         };
-        assert!(matches!(parse(&[]), DictionaryCommand::Auto { expected_generation: None }));
-        assert!(matches!(parse(&["--expected-generation", "4"]), DictionaryCommand::Auto { expected_generation: Some(4) }));
+        assert!(matches!(
+            parse(&[]),
+            DictionaryCommand::Auto {
+                expected_generation: None
+            }
+        ));
+        assert!(matches!(
+            parse(&["--expected-generation", "4"]),
+            DictionaryCommand::Auto {
+                expected_generation: Some(4)
+            }
+        ));
     }
 
     #[test]
