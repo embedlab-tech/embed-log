@@ -51,8 +51,10 @@ parser:
 A folder must be the only `database` entry. It is searched recursively (up to 8 levels,
 symlinked folders are not followed) for `log_dictionary*.json`, at most 512 files. Every file
 becomes a configured entry, newest build first, and the first one that loads is active. Files
-that fail to load are listed as unavailable with their error; if none loads, startup fails like
-it does for a single file. An empty folder is a configuration error.
+that fail to load are listed as unavailable with their error. If none loads, a source with
+`parser.identity` still starts, with no active dictionary: the scan picks up a repaired or new file
+and the next identity line selects it. Without `parser.identity` startup fails like it does for a
+single file. An empty folder is a configuration error.
 
 A folder is **listed, not loaded**: only the active dictionary is held in memory. The others are
 read when the device runs them, and freed again when it moves on; their snapshot stays in the

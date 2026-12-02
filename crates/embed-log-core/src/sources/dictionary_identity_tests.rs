@@ -1042,3 +1042,150 @@ fn looking_up_an_identity_never_holds_the_staged_lock_while_it_waits_for_the_sta
     assert_eq!(lookup.join().unwrap().len(), 1);
     std::fs::remove_dir_all(c.dir).ok();
 }
+
+#[test]
+fn a_record_ending_in_text_at_a_line_start_is_decoded_during_silence() {
+    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
+    let mut bytes = record();
+    bytes[4] = 4; // 4 bytes of hexdump, ending in "\nABC": ABC looks like a marker start
+    bytes.extend(b"\nABC");
+    let mut lines = c.feed(&bytes);
+    for secs in [1, 2, 6] {
+        lines.extend(
+            c.runtime
+                .on_idle(&mut c.parser, std::time::Duration::from_secs(secs)),
+        );
+    }
+    assert!(contains(&lines, "image-A"), "record lost: {lines:?}");
+    assert!(!contains(&lines, "abandoned"), "{lines:?}");
+    // The marker after the silence is still found.
+    assert!(contains(&c.identity_line("aaaaaaaa"), "already active"));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn reload_before_a_rescan_keeps_the_replaced_build_for_a_rollback() {
+    let mut c = folder(&[("app.json", "image-1", "11111111", 100)], true);
+    c.control.set_selection(false); // pinned: reload applies
+    write_build(&c.dir, "app.json", "image-2", "22222222", 0);
+    let control = c.control.clone();
+    let task = tokio::spawn(async move { control.reload(0).await });
+    let outcome = apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
+    assert!(outcome.reloaded);
+    c.control.set_selection(true);
+    // The device still runs the build that was replaced.
+    let lines = c.identity_line("11111111");
+    assert!(contains(&lines, "switched to it"), "{lines:?}");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-1")));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn a_rollback_to_an_old_build_still_works_after_the_session_rotates() {
+    let mut c = folder(
+        &[
+            ("a.json", "image-A", "aaaaaaaa", 100),
+            ("b.json", "image-B", "bbbbbbbb", 50),
+        ],
+        true,
+    );
+    c.identity_line("aaaaaaaa");
+    c.identity_line("bbbbbbbb");
+    // A is overwritten by another build: the scan keeps the old A for the device.
+    write_build(&c.dir, "a.json", "image-C", "cccccccc", 0);
+    assert!(c.control.rescan().unwrap());
+    c.runtime.record_raw(b"x").unwrap();
+    // A new session: it starts from empty directories.
+    let rotated = c.dir.join("rotated");
+    *c.control.session.lock().unwrap() = session(rotated.clone());
+    c.runtime.record_raw(b"\r\n@@ID:aaaaaaaa\r\n").unwrap();
+    let lines = c.identity_line("aaaaaaaa");
+    assert!(contains(&lines, "switched to it"), "{lines:?}");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-A")));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn repeated_rebuilds_of_a_pinned_file_do_not_exhaust_the_staging_budget() {
+    let mut c = folder(&[("app.json", "image-0", "00000000", 100)], true);
+    c.control.set_selection(false);
+    for n in 1..=10u32 {
+        let mut value: serde_json::Value = serde_json::from_str(&identified(
+            &format!("image-{n}"),
+            Some(&format!("{n:08x}")),
+        ))
+        .unwrap();
+        value["pad"] = "x".repeat(7 * 1024 * 1024).into();
+        std::fs::write(c.dir.join("log_dictionary_app.json"), value.to_string()).unwrap();
+        c.control.rescan().unwrap();
+        let (control, generation) = (c.control.clone(), c.control.status().generation);
+        let task = tokio::spawn(async move { control.reload(generation).await });
+        let outcome = apply(&mut c.runtime, &mut c.parser, &mut c.config, task).await;
+        assert!(outcome.is_ok(), "rebuild {n}: {:?}", outcome.err());
+    }
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn back_to_auto_restores_the_binary_parser_after_a_hex_pin() {
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    c.identity_line("bbbbbbbb"); // generation 1, B active, Auto
+    let id_b = c.control.status().dictionary.unwrap().dictionary_id;
+    let (control, id) = (c.control.clone(), id_b);
+    let task = tokio::spawn(async move { control.activate(&id, "zephyr-dict-hex", 1).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
+    assert_eq!(c.control.status().parser_type, "zephyr-dict-hex");
+
+    let (control, generation) = (c.control.clone(), c.control.status().generation);
+    let task = tokio::spawn(async move { control.auto(generation).await });
+    let status = apply_or_skip(&mut c, task).await.unwrap();
+    assert_eq!(
+        (status.selection, status.parser_type.as_str()),
+        (Some("auto"), "zephyr-dict")
+    );
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-B")));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn a_folder_of_broken_files_still_follows_the_device_once_a_file_is_fixed() {
+    let (dir, manager) = setup();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("log_dictionary_a.json"), "not json").unwrap();
+    let config = ParserConfig {
+        parser_type: "zephyr-dict".into(),
+        database: Some(DictionaryPaths::Multiple(
+            crate::config::paths::discover_dictionaries(&dir).unwrap(),
+        )),
+        database_folder: Some(dir.display().to_string()),
+        identity: Some(IdentityConfig {
+            line_regex: REGEX.into(),
+            db_field: "fw_id".into(),
+        }),
+        ..Default::default()
+    };
+    let (control, runtime) = DictionaryControl::new("UART_A", &config, manager).unwrap();
+    assert!(control.status().dictionary.is_none());
+    let config = runtime.current_config(config).unwrap();
+    let parser = create_parser(&config);
+    let mut c = Catalog {
+        dir,
+        control,
+        runtime,
+        parser,
+        config,
+    };
+    // The file is repaired; the next identity line finds it without a restart.
+    write_build(&c.dir, "a.json", "image-A", "aaaaaaaa", 100);
+    let lines = c.identity_line("aaaaaaaa");
+    assert!(contains(&lines, "switched to it"), "{lines:?}");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-A")));
+    std::fs::remove_dir_all(c.dir).ok();
+}

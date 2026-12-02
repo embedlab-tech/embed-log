@@ -23,7 +23,13 @@ pub const MAX_DICTIONARY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
 const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ANCHOR_LINE: usize = 16 * 1024;
+/// The parser identity matching uses; Back to Auto restores it.
+const AUTO_PARSER_TYPE: &str = "zephyr-dict";
 const ANCHOR_LINE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A half-seen line is handed to the parser once the UART has been quiet this long: its last
+/// bytes may be the tail of a record, and the parser gives up on a stalled record after 5 s.
+/// shortcut: a marker split by a pause this long is missed, fine for firmware that writes it whole.
+const ANCHOR_IDLE_FLUSH: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ArmedStatus {
@@ -340,7 +346,10 @@ impl DictionaryControl {
                     }
                 }
             }
-            if control.status.lock().unwrap().dictionary.is_none() {
+            // A folder that follows the firmware may start empty-handed: a repaired file is found
+            // by the rescan, and the device's identity line picks it.
+            let follows_device = folder && control.identity.is_some();
+            if control.status.lock().unwrap().dictionary.is_none() && !follows_device {
                 return Err(first_error.unwrap_or_else(|| "no usable dictionary".into()));
             }
         }
@@ -482,6 +491,8 @@ impl DictionaryControl {
         });
         status.active_index = list.iter().position(|(_, is_active)| *is_active);
         status.configured = list.into_iter().map(|(row, _)| row).collect();
+        drop(guard);
+        self.evict_stale();
         Ok(true)
     }
 
@@ -780,6 +791,27 @@ impl DictionaryControl {
         self.stage_bytes(&json, Origin::Catalog).map(|_| ())
     }
 
+    /// Free configured dictionaries that only an old build (a superseded entry) still names: their
+    /// snapshot file stays, and `ensure_staged` loads it again when the device runs that build.
+    fn evict_stale(&self) {
+        let (live, active) = {
+            let status = self.status.lock().unwrap();
+            let live: std::collections::HashSet<String> = status
+                .configured
+                .iter()
+                .filter(|c| !c.superseded)
+                .filter_map(|c| c.dictionary.as_ref().map(|d| d.dictionary_id.clone()))
+                .collect();
+            (
+                live,
+                status.dictionary.as_ref().map(|d| d.dictionary_id.clone()),
+            )
+        };
+        self.staged.lock().unwrap().retain(|id, s| {
+            s.origin != Origin::Configured || live.contains(id) || active.as_deref() == Some(id)
+        });
+    }
+
     /// The device moved on: free the catalog dictionaries that are no longer in use. Their
     /// snapshot files stay, so a later identity can load them again.
     fn evict_catalog(&self, keep: &str) {
@@ -803,8 +835,21 @@ impl DictionaryControl {
                 status.generation
             ));
         }
+        // Identity matching decodes binary records; a hand-picked HEX parser must not outlive Auto.
+        let wrong_parser = status.parser_type != AUTO_PARSER_TYPE;
         let last_seen = status.identity.as_ref().and_then(|i| i.last_seen.clone());
         let Some(last_seen) = last_seen else {
+            if wrong_parser {
+                if let Some(active) = status.dictionary.as_ref() {
+                    self.queue_update(
+                        &active.dictionary_id,
+                        AUTO_PARSER_TYPE,
+                        expected_generation,
+                        None,
+                    )
+                    .await?;
+                }
+            }
             self.set_selection(true);
             return Ok(self.status());
         };
@@ -818,11 +863,11 @@ impl DictionaryControl {
         match ids.as_slice() {
             [id] => {
                 let active = status.dictionary.as_ref().map(|d| d.dictionary_id.as_str());
-                if active != Some(id.as_str()) {
+                if active != Some(id.as_str()) || wrong_parser {
                     let index = status.configured.iter().position(|c| {
                         c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(id.as_str())
                     });
-                    self.queue_update(id, &status.parser_type, expected_generation, None)
+                    self.queue_update(id, AUTO_PARSER_TYPE, expected_generation, None)
                         .await?;
                     if index.is_some() {
                         self.status.lock().unwrap().active_index = index;
@@ -979,8 +1024,14 @@ impl DictionaryControl {
             None,
         )
         .await?;
-        let still_used = {
+        let kept = self
+            .directory()
+            .join(format!("{}.json", active.dictionary_id))
+            .exists();
+        {
             let mut current = self.status.lock().unwrap();
+            // The build the device may still run stays in the catalog, as a rescan would keep it.
+            let old = current.configured.get(index).cloned();
             // Keep the selector bound to the file: it now holds the new content.
             if let Some(item) = current.configured.get_mut(index) {
                 item.dictionary = Some(info.clone());
@@ -988,15 +1039,17 @@ impl DictionaryControl {
                 item.stamp = stamp;
             }
             current.active_index = Some(index);
-            current.configured.iter().any(|item| {
+            let carried = current.configured.iter().any(|item| {
                 item.dictionary.as_ref().map(|d| &d.dictionary_id) == Some(&active.dictionary_id)
-            })
-        };
+            });
+            if let Some(mut old) = old.filter(|_| kept && !carried) {
+                old.superseded = true;
+                current.configured.push(old);
+            }
+        }
         // Frequent rebuilds must not exhaust the per-source staging budget. The status lock is
         // released first: the receive path takes `staged` and `status` one after the other.
-        if !still_used {
-            self.staged.lock().unwrap().remove(&active.dictionary_id);
-        }
+        self.evict_stale();
         Ok(ReloadOutcome {
             reloaded: true,
             path,
@@ -1159,12 +1212,41 @@ impl DictionaryRuntime {
         let path = dir.join(format!("{}-uart.bin", self.control.artifact_name));
         if self.raw.as_ref().map(|(p, _)| p) != Some(&path) {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let previous = self
+                .raw
+                .as_ref()
+                .and_then(|(p, _)| p.parent().map(PathBuf::from));
             for db in self.control.staged.lock().unwrap().values() {
                 atomic_write_file(
                     &dir.join(format!("{}.json", db.info.dictionary_id)),
                     db.json.as_bytes(),
                 )
                 .map_err(|e| e.to_string())?;
+            }
+            // Catalog entries that are not in memory (an old build kept for a rollback) have
+            // their snapshot in the previous session only: carry it over.
+            if let Some(previous) = previous {
+                let listed: Vec<String> = self
+                    .control
+                    .status
+                    .lock()
+                    .unwrap()
+                    .configured
+                    .iter()
+                    .filter_map(|c| {
+                        c.dictionary
+                            .as_ref()
+                            .map(|d| format!("{}.json", d.dictionary_id))
+                    })
+                    .collect();
+                for name in listed {
+                    let target = dir.join(&name);
+                    if !target.exists() {
+                        if let Ok(bytes) = std::fs::read(previous.join(&name)) {
+                            atomic_write_file(&target, &bytes).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
             }
             let file = OpenOptions::new()
                 .create(true)
@@ -1542,6 +1624,10 @@ impl DictionaryRuntime {
 
     pub fn on_idle(&mut self, parser: &mut Box<dyn StreamParser>, idle: Duration) -> Vec<String> {
         let mut lines = self.expire_anchor(parser);
+        if self.scanning() && !self.scan.pending.is_empty() && idle >= ANCHOR_IDLE_FLUSH {
+            lines.extend(self.reset_anchor(parser));
+            self.scan.give_up();
+        }
         lines.extend(parser.on_idle(idle));
         lines
     }
