@@ -171,8 +171,8 @@ must change that name to `zephyr-dict-hex`; the formats are not auto-detected.
 The database path resolves relative to the configuration file and must match the firmware build that produced the logs.
 
 `database` may also be a **folder** (the only entry): it is searched recursively for
-`log_dictionary*.json` once at startup, and the newest build is active. See
-`docs/runtime-dictionaries.md`.
+`log_dictionary*.json`, the newest build is active, and the folder is scanned again every few
+seconds for new and rebuilt dictionaries. See `docs/runtime-dictionaries.md`.
 
 After a rebuild, the pane's **Reload** button re-reads the file, or set
 `parser.watch: true` to do that automatically; see `docs/runtime-dictionaries.md`.
