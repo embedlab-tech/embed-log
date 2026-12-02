@@ -47,6 +47,9 @@ pub struct ConfiguredDictionary {
     /// The file differs from the snapshot taken at startup or at the last reload
     /// (for example after a firmware rebuild). Computed on every status read.
     pub changed_on_disk: bool,
+    /// The file now holds another build. This entry is kept for the dictionary it was, which the
+    /// device may still run; the new build is a separate entry.
+    pub superseded: bool,
     /// When the file was last modified (RFC 3339): the build time of a rebuilt
     /// dictionary. Computed on every status read from the file's snapshot stamp.
     pub built_at: Option<String>,
@@ -156,9 +159,22 @@ type ActivationResult = (
     Vec<String>,
 );
 
+/// Why a dictionary is staged. Only `Catalog` entries are dropped from memory when the device
+/// moves on; their snapshot file stays in the session, so they can be loaded again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    /// Loaded on demand for a folder entry.
+    Catalog,
+    /// A configured file or list entry.
+    Configured,
+    /// Uploaded with `dictionary.stage`.
+    Upload,
+}
+
 struct Staged {
     info: DictionaryInfo,
     json: Arc<str>,
+    origin: Origin,
 }
 
 struct Update {
@@ -189,6 +205,8 @@ pub struct DictionaryControl {
     artifact_name: String,
     capture_raw: Arc<AtomicBool>,
     identity: Option<IdentityMatcher>,
+    /// `parser.database` was a folder: it is looked at again for new and rebuilt dictionaries.
+    folder: Option<PathBuf>,
     /// The selection is `auto`: the RX owner matches identity lines.
     auto: Arc<AtomicBool>,
     /// `parser.raw_capture`: a parser created at runtime keeps writing capture lines.
@@ -255,6 +273,7 @@ impl DictionaryControl {
             capture_raw: Arc::new(AtomicBool::new(identity.is_some())),
             auto: Arc::new(AtomicBool::new(identity.is_some())),
             identity,
+            folder: config.database_folder.clone().map(PathBuf::from),
             parser_raw_capture: config.raw_capture,
         };
         if matches!(
@@ -270,34 +289,53 @@ impl DictionaryControl {
                 return Err("dictionary path list is empty".into());
             }
             let folder = config.database_folder.is_some();
+            let rows = paths
+                .iter()
+                .map(|path| {
+                    // Stamp first: a write that lands after the read must show as changed.
+                    let stamp = file_stamp(path);
+                    // A folder may hold hundreds of builds: they are listed, and loaded when needed.
+                    let described = read_dictionary_file(path).and_then(|json| {
+                        if folder {
+                            control.describe(&json)
+                        } else {
+                            control.stage_bytes(&json, Origin::Configured)
+                        }
+                    });
+                    ConfiguredDictionary {
+                        path: path.clone(),
+                        dictionary: described.as_ref().ok().cloned(),
+                        error: described.err(),
+                        changed_on_disk: false,
+                        superseded: false,
+                        built_at: None,
+                        stamp,
+                    }
+                })
+                .collect::<Vec<_>>();
+            control.status.lock().unwrap().configured = rows;
+            // A configured file or list keeps its first entry mandatory. A folder may hold broken
+            // files: the first one that loads is active.
+            let rows = control.status.lock().unwrap().configured.clone();
             let mut first_error = None;
-            for (index, path) in paths.iter().enumerate() {
-                // Stamp first: a write that lands after the read must show as changed.
-                let stamp = file_stamp(path);
-                let staged = read_dictionary_file(path).and_then(|json| control.stage_bytes(&json));
-                let mut status = control.status.lock().unwrap();
-                if status.dictionary.is_none() {
-                    match &staged {
-                        Ok(info) => {
-                            status.dictionary = Some(info.clone());
-                            status.active_index = Some(index);
-                        }
-                        // A configured file or list keeps its first entry mandatory. A folder
-                        // may hold broken files: the first usable one is active.
-                        Err(e) if !folder && index == 0 => return Err(e.clone()),
-                        Err(e) => {
-                            first_error.get_or_insert_with(|| e.clone());
-                        }
+            for (index, row) in rows.iter().enumerate() {
+                let loaded = match (&row.dictionary, &row.error) {
+                    (Some(info), _) if folder => control.ensure_staged(&info.dictionary_id),
+                    (Some(_), _) => Ok(()),
+                    (None, error) => Err(error.clone().unwrap_or_default()),
+                };
+                match loaded {
+                    Ok(()) => {
+                        let mut status = control.status.lock().unwrap();
+                        status.dictionary = row.dictionary.clone();
+                        status.active_index = Some(index);
+                        break;
+                    }
+                    Err(e) if !folder => return Err(e),
+                    Err(e) => {
+                        first_error.get_or_insert(e);
                     }
                 }
-                status.configured.push(ConfiguredDictionary {
-                    path: path.clone(),
-                    dictionary: staged.as_ref().ok().cloned(),
-                    error: staged.err(),
-                    changed_on_disk: false,
-                    built_at: None,
-                    stamp,
-                });
             }
             if control.status.lock().unwrap().dictionary.is_none() {
                 return Err(first_error.unwrap_or_else(|| "no usable dictionary".into()));
@@ -311,6 +349,143 @@ impl DictionaryControl {
             scan: LineScan::default(),
         };
         Ok((control, runtime))
+    }
+
+    /// Look at the folder again: list new files, re-read files that changed, and keep what the
+    /// device may still run. Returns whether the catalog changed. Files are only read when their
+    /// modification time or size changed, so an idle scan costs a directory walk.
+    ///
+    /// A file that now holds another build keeps its old entry as `superseded` when that build was
+    /// ever loaded (its snapshot is in the session), and the new build is a new entry. An entry
+    /// that was never loaded is replaced or dropped: nothing of it is left to keep.
+    pub fn rescan(&self) -> Result<bool, String> {
+        let Some(folder) = &self.folder else {
+            return Ok(false);
+        };
+        let found = crate::config::paths::discover_dictionaries(folder)?;
+        let rows: Vec<(String, Option<FileStamp>, bool)> = self
+            .status
+            .lock()
+            .unwrap()
+            .configured
+            .iter()
+            .map(|c| (c.path.clone(), c.stamp, c.superseded))
+            .collect();
+        let live = |path: &str| rows.iter().find(|(p, _, superseded)| p == path && !superseded);
+        // Read outside the lock: a build is a few MiB.
+        let mut fresh: Vec<(String, Option<FileStamp>, Result<DictionaryInfo, String>)> = Vec::new();
+        for path in &found {
+            let stamp = file_stamp(path);
+            if live(path).is_some_and(|(_, known, _)| *known == stamp) {
+                continue;
+            }
+            fresh.push((path.clone(), stamp, read_dictionary_file(path).and_then(|json| self.describe(&json))));
+        }
+        let gone: Vec<&String> = rows
+            .iter()
+            .filter(|(p, _, superseded)| !superseded && !found.contains(p))
+            .map(|(p, _, _)| p)
+            .collect();
+        if fresh.is_empty() && gone.is_empty() {
+            return Ok(false);
+        }
+
+        let kept = |id: &str| self.directory().join(format!("{id}.json")).exists();
+        let mut guard = self.status.lock().unwrap();
+        let status = &mut *guard;
+        let active = status.active_index;
+        let mut list: Vec<(ConfiguredDictionary, bool)> = std::mem::take(&mut status.configured)
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| (row, Some(i) == active))
+            .collect();
+        let supersede = |list: &mut Vec<(ConfiguredDictionary, bool)>, path: &str| {
+            if let Some(at) = list.iter().position(|(r, _)| r.path == path && !r.superseded) {
+                let keeps = list[at].0.dictionary.as_ref().is_some_and(|d| kept(&d.dictionary_id));
+                if keeps {
+                    list[at].0.superseded = true;
+                } else {
+                    list.remove(at);
+                }
+            }
+        };
+        for path in gone {
+            supersede(&mut list, path);
+        }
+        for (path, stamp, described) in fresh {
+            let same = described.as_ref().ok().and_then(|new| {
+                list.iter().find(|(r, _)| r.path == path && !r.superseded).filter(|(r, _)| {
+                    r.dictionary.as_ref().map(|d| &d.dictionary_id) == Some(&new.dictionary_id)
+                })
+            });
+            if same.is_some() {
+                // A touched file: the same build, a new stamp.
+                if let Some((row, _)) = list.iter_mut().find(|(r, _)| r.path == path && !r.superseded) {
+                    row.stamp = stamp;
+                }
+                continue;
+            }
+            supersede(&mut list, &path);
+            list.push((
+                ConfiguredDictionary {
+                    path,
+                    dictionary: described.as_ref().ok().cloned(),
+                    error: described.err(),
+                    changed_on_disk: false,
+                    superseded: false,
+                    built_at: None,
+                    stamp,
+                },
+                false,
+            ));
+        }
+        // Newest build first, old builds kept for the device last. The sort is stable.
+        list.sort_by_key(|(r, _)| (r.superseded, std::cmp::Reverse(r.stamp.map(|(modified, _)| modified))));
+        status.active_index = list.iter().position(|(_, is_active)| *is_active);
+        status.configured = list.into_iter().map(|(row, _)| row).collect();
+        Ok(true)
+    }
+
+    /// Scan the folder in the background so that a new build is in the catalog (and in the
+    /// selector) before the device runs it. Ends when the UART source stops.
+    pub async fn rescan_folder_loop(self) {
+        const POLL: Duration = Duration::from_secs(3);
+        loop {
+            tokio::time::sleep(POLL).await;
+            if self.updates.is_closed() {
+                return;
+            }
+            let control = self.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || control.rescan()).await {
+                tracing::debug!("[{}] dictionary folder scan failed: {e}", self.status().source_id);
+            }
+        }
+    }
+
+    /// The distinct dictionaries of the catalog that carry `identity`: what is staged (uploads and
+    /// the loaded ones) and what a folder listed. One id is one content, so identical files are one.
+    fn carriers(&self, identity: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .staged
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.info.identity.as_deref() == Some(identity))
+            .map(|s| s.info.dictionary_id.clone())
+            .chain(
+                self.status
+                    .lock()
+                    .unwrap()
+                    .configured
+                    .iter()
+                    .filter_map(|c| c.dictionary.as_ref())
+                    .filter(|d| d.identity.as_deref() == Some(identity))
+                    .map(|d| d.dictionary_id.clone()),
+            )
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Remember the identity the device sent and the catalog dictionary that carries it.
@@ -343,8 +518,10 @@ impl DictionaryControl {
         let mut status = self.status.lock().unwrap().clone();
         status.active_index = status.resolved_active_index();
         for item in &mut status.configured {
-            item.changed_on_disk =
-                item.dictionary.is_some() && file_stamp(&item.path) != item.stamp;
+            // A superseded entry is an old build kept on purpose, not a file to reload.
+            item.changed_on_disk = !item.superseded
+                && item.dictionary.is_some()
+                && file_stamp(&item.path) != item.stamp;
             item.built_at = item
                 .stamp
                 .map(|(modified, _)| chrono::DateTime::<chrono::Local>::from(modified).to_rfc3339());
@@ -355,7 +532,7 @@ impl DictionaryControl {
     /// Upload exact UTF-8 JSON bytes, not an arbitrary server-side file path.
     /// SHA256 binds the snapshot to the actual artifact, not a branch name.
     pub fn stage(&self, json: &str) -> Result<DictionaryInfo, String> {
-        let info = self.stage_bytes(json)?;
+        let info = self.stage_bytes(json, Origin::Upload)?;
         self.capture_raw.store(true, Ordering::Release);
         Ok(info)
     }
@@ -464,13 +641,14 @@ impl DictionaryControl {
         }
     }
 
-    fn stage_bytes(&self, json: &str) -> Result<DictionaryInfo, String> {
+    /// Validate a dictionary and describe it. Nothing is stored.
+    fn describe(&self, json: &str) -> Result<DictionaryInfo, String> {
         if json.len() > MAX_DICTIONARY_BYTES {
             return Err("dictionary exceeds 8 MiB".into());
         }
         validate_dictionary(json)?;
         let value = serde_json::from_str::<serde_json::Value>(json).map_err(|e| e.to_string())?;
-        let info = DictionaryInfo {
+        Ok(DictionaryInfo {
             dictionary_id: format!("{:x}", Sha256::digest(json.as_bytes())),
             build_id: value.get("build_id").cloned(),
             identity: self
@@ -479,29 +657,65 @@ impl DictionaryControl {
                 .and_then(|matcher| value.get(&matcher.db_field))
                 .and_then(|identity| identity.as_str())
                 .map(str::to_string),
-        };
+        })
+    }
+
+    fn stage_bytes(&self, json: &str, origin: Origin) -> Result<DictionaryInfo, String> {
+        let info = self.describe(json)?;
         let mut staged = self.staged.lock().unwrap();
-        if !staged.contains_key(&info.dictionary_id) {
-            if staged.values().map(|s| s.json.len()).sum::<usize>() + json.len() > MAX_STAGED_BYTES
-            {
-                return Err("staged dictionaries exceed 64 MiB per source".into());
-            }
-            let dir = self.directory();
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            atomic_write_file(
-                &dir.join(format!("{}.json", info.dictionary_id)),
-                json.as_bytes(),
-            )
-            .map_err(|e| e.to_string())?;
-            staged.insert(
-                info.dictionary_id.clone(),
-                Staged {
-                    info: info.clone(),
-                    json: json.into(),
-                },
-            );
+        if let Some(known) = staged.get_mut(&info.dictionary_id) {
+            known.origin = known.origin.max(origin); // an upload must not be dropped as a catalog entry
+            return Ok(info);
         }
+        if staged.values().map(|s| s.json.len()).sum::<usize>() + json.len() > MAX_STAGED_BYTES {
+            return Err("staged dictionaries exceed 64 MiB per source".into());
+        }
+        let dir = self.directory();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        atomic_write_file(&dir.join(format!("{}.json", info.dictionary_id)), json.as_bytes())
+            .map_err(|e| e.to_string())?;
+        staged.insert(
+            info.dictionary_id.clone(),
+            Staged {
+                info: info.clone(),
+                json: json.into(),
+                origin,
+            },
+        );
         Ok(info)
+    }
+
+    /// Load a catalog dictionary that is not in memory: from the snapshot of an earlier use, else
+    /// from the file it was indexed from, as long as that file still holds the same bytes.
+    fn ensure_staged(&self, dictionary_id: &str) -> Result<(), String> {
+        if self.staged.lock().unwrap().contains_key(dictionary_id) {
+            return Ok(());
+        }
+        let same = |json: &String| format!("{:x}", Sha256::digest(json.as_bytes())) == dictionary_id;
+        let snapshot = self.directory().join(format!("{dictionary_id}.json"));
+        let from_snapshot = read_dictionary_file(&snapshot.to_string_lossy()).ok().filter(same);
+        let paths: Vec<String> = self
+            .status
+            .lock()
+            .unwrap()
+            .configured
+            .iter()
+            .filter(|c| c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(dictionary_id))
+            .map(|c| c.path.clone())
+            .collect();
+        let json = from_snapshot
+            .or_else(|| paths.iter().find_map(|path| read_dictionary_file(path).ok().filter(same)))
+            .ok_or("the dictionary file changed or is gone since it was listed; wait for the next scan")?;
+        self.stage_bytes(&json, Origin::Catalog).map(|_| ())
+    }
+
+    /// The device moved on: free the catalog dictionaries that are no longer in use. Their
+    /// snapshot files stay, so a later identity can load them again.
+    fn evict_catalog(&self, keep: &str) {
+        self.staged
+            .lock()
+            .unwrap()
+            .retain(|id, s| s.origin != Origin::Catalog || id == keep);
     }
 
     /// Follow the device again: the identity it sends decides. When the last identity seen
@@ -630,12 +844,23 @@ impl DictionaryControl {
         let index = status
             .active_index
             .ok_or("the active dictionary was uploaded, not read from a configured file; select a configured dictionary first")?;
+        // The file holds a newer build than this entry (a folder keeps the old one): follow it.
+        let index = if status.configured[index].superseded {
+            let path = &status.configured[index].path;
+            status
+                .configured
+                .iter()
+                .position(|c| !c.superseded && c.dictionary.is_some() && &c.path == path)
+                .ok_or("the file is gone or its new content cannot be used")?
+        } else {
+            index
+        };
         let path = status.configured[index].path.clone();
         // Stamp before reading: a write that lands after the read stays "changed".
         let stamp = file_stamp(&path);
         let info = read_dictionary_file(&path)
             .map_err(|e| format!("cannot read {path}: {e}"))
-            .and_then(|json| self.stage_bytes(&json).map_err(|e| format!("{path}: {e}")))?;
+            .and_then(|json| self.stage_bytes(&json, Origin::Configured).map_err(|e| format!("{path}: {e}")))?;
         if info.dictionary_id == active.dictionary_id {
             // Same bytes (for example a touched file): the hint is stale, not the dictionary.
             self.status.lock().unwrap().configured[index].stamp = stamp;
@@ -700,7 +925,7 @@ impl DictionaryControl {
             let Some(item) = status.active_index.and_then(|i| status.configured.get(i)) else {
                 continue;
             };
-            if !item.changed_on_disk {
+            if !(item.changed_on_disk || item.superseded) {
                 failed = None;
                 continue;
             }
@@ -744,6 +969,7 @@ impl DictionaryControl {
         dictionary_id: &str,
         parser_type: &str,
     ) -> Result<(ParserConfig, Box<dyn StreamParser>, DictionaryInfo), String> {
+        self.ensure_staged(dictionary_id)?;
         // One lock for both reads: a reload may drop the entry between two of them.
         let (config, info) = {
             let staged = self.staged.lock().unwrap();
@@ -981,6 +1207,10 @@ impl DictionaryRuntime {
         *parser = next_parser;
         *config = next_config;
         *status = next.clone();
+        drop(status);
+        if let Some(active) = &next.dictionary {
+            self.control.evict_catalog(&active.dictionary_id);
+        }
         Ok(next)
     }
 
@@ -1097,16 +1327,15 @@ impl DictionaryRuntime {
         let active = status.dictionary.as_ref().map(|d| d.dictionary_id.as_str());
         // The catalog: every staged dictionary, configured or uploaded. The id is unique per
         // content, so two identical files are one entry and are not ambiguous.
-        let mut ids: Vec<String> = self
-            .control
-            .staged
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|s| s.info.identity.as_deref() == Some(token))
-            .map(|s| s.info.dictionary_id.clone())
-            .collect();
-        ids.sort_unstable();
+        let mut ids = self.control.carriers(token);
+        if ids.is_empty() && self.control.folder.is_some() {
+            // A build the device runs may be newer than the last scan. Looking now, on the receive
+            // path, keeps the switch exactly at this line: no record decodes with the wrong dictionary.
+            let _ = self.control.rescan();
+            ids = self.control.carriers(token);
+        }
+        let fresh = self.control.status();
+        let status = &fresh;
         let keeping = status
             .active_index
             .and_then(|i| status.configured.get(i))

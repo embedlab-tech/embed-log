@@ -346,3 +346,159 @@ async fn an_armed_matcher_goes_first_and_the_catalog_resumes_when_it_is_done() {
     assert!(contains(&c.identity_line("bbbbbbbb"), "switched to it"));
     std::fs::remove_dir_all(c.dir).ok();
 }
+
+// ---- a folder: listed, loaded when needed, scanned again ----
+
+fn write_build(dir: &std::path::Path, file: &str, message: &str, identity: &str, age_secs: u64) {
+    let path = dir.join(format!("log_dictionary_{file}"));
+    std::fs::write(&path, identified(message, Some(identity))).unwrap();
+    let when = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+}
+
+/// A folder source like the loader would make it: the files newest first, `database_folder` set.
+fn folder(builds: &[(&str, &str, &str, u64)], with_identity: bool) -> Catalog {
+    let (dir, manager) = setup();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, message, identity, age) in builds {
+        write_build(&dir, file, message, identity, *age);
+    }
+    let config = ParserConfig {
+        parser_type: "zephyr-dict".into(),
+        database: Some(DictionaryPaths::Multiple(crate::config::paths::discover_dictionaries(&dir).unwrap())),
+        database_folder: Some(dir.display().to_string()),
+        identity: with_identity.then(|| IdentityConfig { line_regex: REGEX.into(), db_field: "fw_id".into() }),
+        ..Default::default()
+    };
+    let (control, runtime) = DictionaryControl::new("UART_A", &config, manager).unwrap();
+    let config = runtime.current_config(config).unwrap();
+    let parser = create_parser(&config);
+    Catalog { dir, control, runtime, parser, config }
+}
+
+fn names(c: &Catalog) -> Vec<(String, bool)> {
+    c.control
+        .status()
+        .configured
+        .iter()
+        .map(|r| (r.path.rsplit('/').next().unwrap().trim_start_matches("log_dictionary_").to_string(), r.superseded))
+        .collect()
+}
+
+#[test]
+fn a_folder_loads_only_the_dictionary_that_is_in_use() {
+    let mut c = folder(&[("new.json", "image-N", "c1c1c1c1", 10), ("old.json", "image-O", "d2d2d2d2", 99), ("older.json", "image-R", "e3e3e3e3", 999)], true);
+    assert_eq!(names(&c).iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["new.json", "old.json", "older.json"]);
+    // All three are listed with their identity, but only the active one is in memory.
+    assert!(c.control.status().configured.iter().all(|r| r.dictionary.as_ref().unwrap().identity.is_some()));
+    assert_eq!(staged_count(&c), 1);
+
+    let lines = c.identity_line("d2d2d2d2");
+    assert!(contains(&lines, "old.json; switched to it"), "{lines:?}");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-O")));
+    assert!(contains(&c.identity_line("e3e3e3e3"), "older.json; switched to it"));
+    assert_eq!(staged_count(&c), 1, "the dictionaries the device moved on from are freed");
+    // A freed dictionary is loaded again from its snapshot or file.
+    assert!(contains(&c.identity_line("c1c1c1c1"), "new.json; switched to it"));
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-N")));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn a_build_added_to_the_folder_is_followed_at_once_without_a_restart() {
+    let mut c = folder(&[("a.json", "image-A", "aaaaaaaa", 100)], true);
+    assert!(!c.control.rescan().unwrap(), "nothing changed: no work, no change");
+    write_build(&c.dir, "b.json", "image-B", "bbbbbbbb", 1);
+
+    // The identity of a build the last scan did not know: the scan runs on the spot, and the very
+    // next record already decodes with the new dictionary.
+    let lines = c.identity_line("bbbbbbbb");
+    assert!(contains(&lines, "b.json; switched to it, generation 1"), "{lines:?}");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-B")));
+    assert_eq!(names(&c).iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["b.json", "a.json"]);
+    assert_eq!(c.control.status().active_index, Some(0));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn a_list_is_not_scanned_for_an_unknown_identity() {
+    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
+    write_build(&c.dir, "b.json", "image-B", "bbbbbbbb", 1);
+    assert!(contains(&c.identity_line("bbbbbbbb"), "not in the catalog"));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn an_overwritten_file_keeps_its_old_dictionary_while_the_device_runs_it() {
+    let mut c = folder(&[("app.json", "image-1", "11111111", 100)], true);
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-1")));
+    // A rebuild overwrites the file in place.
+    write_build(&c.dir, "app.json", "image-2", "22222222", 1);
+    assert!(c.control.rescan().unwrap());
+    assert_eq!(names(&c), [("app.json".to_string(), false), ("app.json".to_string(), true)]);
+    assert!(c.control.status().configured.iter().all(|r| !r.changed_on_disk));
+    let status = c.control.status();
+    assert_eq!(status.active_index, Some(1), "the active one is the superseded entry");
+    // The device still runs the old build, which stays active and decodes.
+    assert!(contains(&c.identity_line("11111111"), "already active"));
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-1")));
+    // The new build, then back to the old one although the file no longer holds it.
+    assert!(contains(&c.identity_line("22222222"), "switched to it"));
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-2")));
+    assert!(contains(&c.identity_line("11111111"), "switched to it"));
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-1")));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn a_build_that_was_never_loaded_is_replaced_when_overwritten_and_dropped_when_deleted() {
+    let mut c = folder(&[("a.json", "image-A", "aaaaaaaa", 10), ("b.json", "image-B", "bbbbbbbb", 100)], true);
+    // a.json is active, so it was loaded; b.json was only listed.
+    write_build(&c.dir, "b.json", "image-B2", "b2b2b2b2", 1);
+    assert!(c.control.rescan().unwrap());
+    assert_eq!(names(&c).len(), 2, "nothing of the old b.json is left to keep: {:?}", names(&c));
+    assert!(contains(&c.identity_line("bbbbbbbb"), "not in the catalog"));
+
+    std::fs::remove_file(c.dir.join("log_dictionary_b.json")).unwrap();
+    assert!(c.control.rescan().unwrap());
+    assert_eq!(names(&c), [("a.json".to_string(), false)]);
+
+    // The active dictionary is kept after its file is gone: the device still runs it.
+    std::fs::remove_file(c.dir.join("log_dictionary_a.json")).unwrap();
+    assert!(c.control.rescan().unwrap());
+    assert_eq!(names(&c), [("a.json".to_string(), true)]);
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-A")));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn a_touched_file_is_the_same_build_and_a_broken_one_is_listed_with_its_error() {
+    let mut c = folder(&[("a.json", "image-A", "aaaaaaaa", 100)], true);
+    let json = std::fs::read(c.dir.join("log_dictionary_a.json")).unwrap();
+    std::fs::write(c.dir.join("log_dictionary_a.json"), &json).unwrap(); // same bytes, new stamp
+    c.control.rescan().unwrap();
+    assert_eq!(names(&c), [("a.json".to_string(), false)]);
+    std::fs::write(c.dir.join("log_dictionary_broken.json"), "{").unwrap();
+    std::fs::write(c.dir.join("notes.json"), "{}").unwrap(); // not a log_dictionary*.json
+    assert!(c.control.rescan().unwrap());
+    let status = c.control.status();
+    assert_eq!(status.configured.len(), 2, "only log_dictionary*.json joins the catalog");
+    let broken = status.configured.iter().find(|r| r.path.ends_with("broken.json")).unwrap();
+    assert!(broken.dictionary.is_none() && broken.error.is_some());
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn reload_follows_the_newer_build_of_a_file_that_was_overwritten() {
+    let mut c = folder(&[("app.json", "image-1", "11111111", 100)], false);
+    write_build(&c.dir, "app.json", "image-2", "22222222", 1);
+    assert!(c.control.rescan().unwrap());
+    let control = c.control.clone();
+    let task = tokio::spawn(async move { control.reload(0).await });
+    let outcome = apply(&mut c.runtime, &mut c.parser, &mut c.config, task).await.unwrap();
+    assert!(outcome.reloaded);
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-2")));
+    let status = c.control.status();
+    assert_eq!(status.dictionary.unwrap().dictionary_id, outcome.dictionary.dictionary_id);
+    std::fs::remove_dir_all(c.dir).ok();
+}

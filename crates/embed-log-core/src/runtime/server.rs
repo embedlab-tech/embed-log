@@ -284,6 +284,9 @@ impl LogServer {
                                 if config.watch {
                                     tokio::spawn(control.clone().watch_active_file());
                                 }
+                                if config.database_folder.is_some() {
+                                    tokio::spawn(control.clone().rescan_folder_loop());
+                                }
                                 dictionaries.insert(src.name.clone(), control);
                             }
                         }

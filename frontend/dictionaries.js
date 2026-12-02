@@ -204,6 +204,7 @@ function fillMenu(menu, status, activeId, activeIndex) {
         // long; the build time tells them apart. The build_id stays in the tooltip.
         const build = item.error ? 'unavailable'
             : [discovery ? builtLabel(item.built_at) : buildLabel(item.dictionary),
+                item.superseded && 'replaced on disk',
                 matches(item) && '✓ matches device'].filter(Boolean).join(' · ');
         add(String(index), shortName(item.path, status.configured), build, dir,
             { disabled: !!item.error, tip: item.error || [item.path, buildLabel(item.dictionary)].filter(Boolean).join('\n') });
@@ -348,7 +349,7 @@ function render() {
                 : 'The active dictionary was uploaded, not read from a file';
 
         // One state pill: what the user needs to know about the file right now.
-        const changed = !!activeItem?.changed_on_disk && available && !pending.has(source) && selection !== 'auto';
+        const changed = !!(activeItem?.changed_on_disk || activeItem?.superseded) && available && !pending.has(source) && selection !== 'auto';
         const note = pending.has(source) ? '' : activeNote(source, status, activeItem);
         let state = ['', ''];
         if (!available) state = ['unavailable', 'Status unavailable'];

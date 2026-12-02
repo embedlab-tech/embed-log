@@ -49,17 +49,27 @@ parser:
 ```
 
 A folder must be the only `database` entry. It is searched recursively (up to 8 levels,
-symlinked folders are not followed) for `log_dictionary*.json` once at startup, at most 512
-files. Every file becomes a configured entry, newest build first, and the first one that
-loads is active. Files that fail to load are listed as unavailable with their error; if none
-loads, startup fails like it does for a single file. An empty folder is a configuration error.
+symlinked folders are not followed) for `log_dictionary*.json`, at most 512 files. Every file
+becomes a configured entry, newest build first, and the first one that loads is active. Files
+that fail to load are listed as unavailable with their error; if none loads, startup fails like
+it does for a single file. An empty folder is a configuration error.
 
-The selector shows every file with its build time. Nothing identifies the firmware that is
-running yet, so the pane shows **Not verified** and the choice is the user's. `status` reports
-`discovery: {folder, identity: "unverified"}` and `built_at` (the file's modification time) per
-entry. Files added to the folder later are not picked up until a restart. Staged dictionaries
-share the 64 MiB per-source budget (see Artifacts and limits), so a folder with many large
-dictionaries lists the rest as unavailable.
+A folder is **listed, not loaded**: only the active dictionary is held in memory. The others are
+read when the device runs them, and freed again when it moves on; their snapshot stays in the
+session, so a folder is not limited by the 64 MiB staging budget of uploads.
+
+The folder is **scanned again every 3 seconds**, and at once when the device sends an identity
+no dictionary carries, so a build is in the catalog before the device runs it. A scan only reads
+files whose modification time or size changed. A new file is listed. A file that now holds
+another build keeps its old entry, marked `superseded` (the selector says "replaced on disk"),
+when that build was ever loaded, since the device may still run it; the new build is a separate
+entry. An entry that was never loaded is replaced, and one whose file is gone is dropped unless it
+was loaded. Reload and `parser.watch` follow the newer build of an overwritten file.
+
+The selector shows every file with its build time. Without `parser.identity` nothing identifies
+the firmware that is running, so the pane shows **Not verified** and the choice is the user's.
+`status` reports `discovery: {folder}`, and per entry `built_at` (the file's modification time)
+and `superseded`.
 
 ### Following the firmware (`parser.identity`)
 
@@ -96,11 +106,11 @@ another dictionary, switches to it at once. `status` reports `selection` (`auto`
 device runs new firmware. Raw capture is on from startup, since the history of a switch records
 the raw offset.
 
-The catalog is every staged dictionary of the source: the configured entries and whatever is
+The catalog is every dictionary of the source: the configured entries and whatever is
 uploaded with `dictionary.stage`. An uploaded dictionary is followed like a file: the identity
 comes from `identity.db_field` or from `stage --identity`, and the pane names it `uploaded #<id>`.
 Staging does not activate and does not change the selection. A dictionary that would give an
-identity already carried by another one is refused. Files added to a folder later need a restart.
+identity already carried by another one is refused.
 
 ### Reload after a rebuild
 
