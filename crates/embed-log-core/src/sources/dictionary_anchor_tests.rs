@@ -24,7 +24,7 @@ fn fixture() -> Fixture {
     (dir, control, runtime, parser, config)
 }
 
-async fn apply<T>(
+pub(super) async fn apply<T>(
     runtime: &mut DictionaryRuntime,
     parser: &mut Box<dyn StreamParser>,
     config: &mut ParserConfig,

@@ -61,6 +61,42 @@ entry. Files added to the folder later are not picked up until a restart. Staged
 share the 64 MiB per-source budget (see Artifacts and limits), so a folder with many large
 dictionaries lists the rest as unavailable.
 
+### Following the firmware (`parser.identity`)
+
+```yaml
+parser:
+  type: zephyr-dict
+  database: build/              # a folder, a list or one file
+  identity:
+    line_regex: '^@@IDENT:([0-9a-f]{64})$'   # a whole raw UART line; group 1 is the identity
+    db_field: firmware_identity             # the dictionary JSON field with the same string
+```
+
+The firmware sends the identity on the UART once per boot, before its first binary record,
+preceded by an LF and ended by an LF. The dictionary stores the same string in `db_field`.
+embed-log does not define the format; the regex and the field are the consumer's choice.
+Only for `type: zephyr-dict` on a UART source.
+
+The selection is **Auto** by default. For every identity line the pane keeps the raw line and
+adds one system line:
+
+| What happens | System line | Generation |
+|---|---|---|
+| a dictionary of the catalog carries it and is not active | `… → folder/file.json; switched to it, generation N` | +1, history `reason: "identity"` |
+| the active dictionary carries it | `…; already active` | unchanged, partial record kept |
+| no dictionary carries it | `… → not in the catalog; keeping …` | unchanged |
+| two different dictionaries carry it | `… → ambiguous …; keeping …` | unchanged |
+
+`dictionary.activate` (the selector, the CLI, the SDK) **pins** a dictionary. While pinned,
+identity lines are still reported and recorded but nothing is switched. `dictionary.auto`
+(`expected_generation` required) goes back to Auto and, if the last identity seen belongs to
+another dictionary, switches to it at once. `status` reports `selection` (`auto`/`pinned`),
+`identity: {last_seen, matched_dictionary_id, generation, at}` and `identity` on every entry's
+`dictionary`. In Auto, Reload and `parser.watch` do not apply: a changed file does not mean the
+device runs new firmware. Raw capture is on from startup, since the history of a switch records
+the raw offset. The catalog is the configured entries; files added to a folder later need a
+restart.
+
 ### Reload after a rebuild
 
 A firmware build overwrites `log_dictionary.json` in place, but the logger keeps

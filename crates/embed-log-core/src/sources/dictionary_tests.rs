@@ -8,6 +8,8 @@ use tokio::time::timeout;
 
 #[path = "dictionary_anchor_tests.rs"]
 mod anchors;
+#[path = "dictionary_identity_tests.rs"]
+mod identity;
 
 fn session(dir: PathBuf) -> SessionManager {
     SessionManager::new(
@@ -83,8 +85,9 @@ fn a_folder_lists_every_file_and_activates_the_first_usable_one() {
     assert_eq!(status.dictionary.as_ref().unwrap().build_id, Some(serde_json::json!("image-A")));
     assert!(status.configured[0].error.is_some() && status.configured[0].dictionary.is_none());
     assert!(status.configured[1].built_at.is_some());
-    let discovery = status.discovery.unwrap();
-    assert_eq!((discovery.folder.as_str(), discovery.identity), (dir.to_str().unwrap(), "unverified"));
+    assert_eq!(status.discovery.unwrap().folder, dir.to_str().unwrap());
+    // Nothing identifies the firmware without parser.identity.
+    assert!(status.selection.is_none() && status.identity.is_none());
 
     // Nothing usable at all is still an error, with the first reason.
     std::fs::write(&usable, "also not json").unwrap();

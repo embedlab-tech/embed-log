@@ -126,7 +126,7 @@ function createDropdown(source) {
         const auto = option.dataset.value === 'auto';
         const index = Number(option.dataset.value);
         const entry = current.configured[index];
-        if (auto ? current.discovery?.mode === 'auto' : (!entry?.dictionary || (index === activeIndexOf(current) && current.discovery?.mode !== 'auto'))) return;
+        if (auto ? current.selection === 'auto' : (!entry?.dictionary || (index === activeIndexOf(current) && current.selection !== 'auto'))) return;
         pending.add(source);
         errors.delete(source);
         notes.delete(source);
@@ -188,14 +188,15 @@ function fillMenu(menu, status, activeId, activeIndex) {
         menu.append(option);
     };
     const discovery = status.discovery;
-    if (discovery?.mode) { // Auto exists only where the server reports a selection mode.
-        const on = discovery.mode === 'auto';
+    if (status.selection) { // Auto exists where the server follows the identity the device sends.
+        const on = status.selection === 'auto';
         add('auto', on ? 'Auto (follow the device)' : 'Back to auto', on ? 'on' : '',
-            discovery.identity === 'verified' ? 'Switches by itself when the firmware build changes'
+            status.identity?.last_seen ? 'Switches by itself when the firmware identity changes'
                 : 'Waits for an identity line from the device');
     }
+    const matches = item => !!item.dictionary?.identity && item.dictionary.identity === status.identity?.last_seen;
     const order = status.configured.map((item, index) => index)
-        .sort((a, b) => Number(!!status.configured[b].matches_device) - Number(!!status.configured[a].matches_device));
+        .sort((a, b) => Number(matches(status.configured[b])) - Number(matches(status.configured[a])));
     order.forEach(index => {
         const item = status.configured[index];
         const dir = item.path.replace(/[\\/][^\\/]*$/, '');
@@ -203,7 +204,7 @@ function fillMenu(menu, status, activeId, activeIndex) {
         // long; the build time tells them apart. The build_id stays in the tooltip.
         const build = item.error ? 'unavailable'
             : [discovery ? builtLabel(item.built_at) : buildLabel(item.dictionary),
-                item.matches_device && '✓ matches device'].filter(Boolean).join(' · ');
+                matches(item) && '✓ matches device'].filter(Boolean).join(' · ');
         add(String(index), shortName(item.path, status.configured), build, dir,
             { disabled: !!item.error, tip: item.error || [item.path, buildLabel(item.dictionary)].filter(Boolean).join('\n') });
     });
@@ -252,7 +253,6 @@ function createRow(source) {
 }
 
 function control(request) {
-    if (MOCK) return Promise.resolve(mockControl(request));
     return new Promise((resolve, reject) => {
         const url = new URL('/api/v1/control', location.href);
         url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -294,7 +294,9 @@ function render() {
         }
         // A choice only exists with several configured dictionaries; Reload is always useful.
         const discovery = status.discovery;
-        const multiple = status.configured.length > 1 || !!discovery;
+        const selection = status.selection;
+        const identity = status.identity;
+        const multiple = status.configured.length > 1 || !!discovery || !!selection;
         if (multiple && !row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
         if (!multiple) {
             const own = row.querySelector('.dictionary-choice');
@@ -316,7 +318,7 @@ function render() {
                 menu.dataset.options = signature;
             }
             trigger.dataset.value = activeIndex >= 0 ? String(activeIndex) : 'uploaded';
-            trigger.querySelector('.dd-trigger-name').textContent = (discovery?.mode === 'auto' ? 'Auto → ' : '') + (activeItem
+            trigger.querySelector('.dd-trigger-name').textContent = (selection === 'auto' ? 'Auto → ' : '') + (activeItem
                 ? shortName(activeItem.path, status.configured) : (activeId ? 'Uploaded dictionary' : 'No dictionary'));
             trigger.querySelector('.dd-trigger-build').textContent = discovery ? builtLabel(activeItem?.built_at) : buildLabel(status.dictionary);
             trigger.title = activeItem?.path || activeId;
@@ -338,47 +340,42 @@ function render() {
 
         const button = row.querySelector('.dictionary-reload');
         const fromFile = !!activeItem;
-        button.disabled = !available || pending.has(source) || !fromFile;
-        button.title = fromFile
-            ? 'Re-read the active dictionary file, e.g. after rebuilding the firmware'
-            : 'The active dictionary was uploaded, not read from a file';
+        button.disabled = !available || pending.has(source) || !fromFile || selection === 'auto';
+        button.title = selection === 'auto'
+            ? 'Not used in Auto: a changed file does not mean the device runs new firmware'
+            : fromFile
+                ? 'Re-read the active dictionary file, e.g. after rebuilding the firmware'
+                : 'The active dictionary was uploaded, not read from a file';
 
         // One state pill: what the user needs to know about the file right now.
-        const changed = !!activeItem?.changed_on_disk && available && !pending.has(source);
+        const changed = !!activeItem?.changed_on_disk && available && !pending.has(source) && selection !== 'auto';
         const note = pending.has(source) ? '' : activeNote(source, status, activeItem);
         let state = ['', ''];
         if (!available) state = ['unavailable', 'Status unavailable'];
         else if (pending.has(source)) state = ['busy', 'Updating…'];
         else if (changed) state = status.watch ? ['busy', 'File changed · reloading…'] : ['stale', 'File changed — reload to use it'];
         else if (note) state = ['ok', note];
-        else if (discovery?.mode === 'pinned') state = ['auto', 'Pinned'];
-        else if (discovery?.identity === 'verified') state = ['ok', 'Verified · matches device'];
-        else if (discovery?.identity === 'unverified') state = ['stale', 'Not verified'];
-        else if (discovery?.identity === 'unknown') state = ['bad', 'Unknown build'];
+        else if (selection === 'pinned') state = ['auto', 'Pinned'];
+        else if (selection === 'auto' && identity?.matched_dictionary_id && identity.matched_dictionary_id === activeId) state = ['ok', 'Verified · matches device'];
+        else if (selection === 'auto' && identity?.last_seen && !identity.matched_dictionary_id) state = ['bad', 'Unknown build'];
+        else if (selection === 'auto' || discovery) state = ['stale', 'Not verified'];
         else if (activeItem && status.watch) state = ['auto', 'Auto-reload on'];
         const pill = row.querySelector('.dictionary-pill');
         pill.textContent = state[1];
         pill.dataset.state = state[0];
         pill.hidden = !state[1];
         button.classList.toggle('attention', changed && !status.watch);
-        const advice = discovery?.mode !== 'auto' ? ''
-            : discovery.identity === 'unknown' ? `Firmware build ${discovery.token} is not in ${discovery.folder}. Still decoding with ${activeItem ? shortName(activeItem.path, status.configured) : 'the previous dictionary'}.`
-            : discovery.identity === 'unverified' ? 'No identity line seen on this UART. Choose a dictionary if the output looks wrong.' : '';
+        const decoding = activeItem ? shortName(activeItem.path, status.configured) : 'the previous dictionary';
+        const advice = selection !== 'auto' ? ''
+            : identity?.last_seen && !identity.matched_dictionary_id
+                ? `Firmware identity …${identity.last_seen.slice(-12)} is not in the catalog. Still decoding with ${decoding}.`
+            : !identity?.last_seen ? 'No identity line seen on this UART yet. Choose a dictionary if the output looks wrong.' : '';
         row.querySelector('.dictionary-error').textContent = errors.get(source)
             || (status.watch_error ? `Auto-reload failed: ${status.watch_error}` : advice);
     }
 }
 
 async function refresh() {
-    if (MOCK) {
-        available = true;
-        for (const pane of document.querySelectorAll('.pane')) {
-            const id = pane.id.slice('pane-'.length);
-            if (!sources[id]) sources[id] = { dictionary: mockStatus(MOCK) };
-        }
-        render();
-        return;
-    }
     try {
         const response = await fetch('/api/v1/status', { cache: 'no-store' });
         if (!response.ok) throw new Error('Status unavailable');
@@ -398,52 +395,6 @@ async function refresh() {
         available = false;
     }
     render();
-}
-
-// Preview only: /?dictmock=single|list|matched|nomarker|unknown|changed fills every pane with fake
-// dictionary state, so the dictionary bar can be tried without a backend that supports folders.
-const MOCK = new URLSearchParams(location.search).get('dictmock');
-function mockStatus(kind) {
-    const files = [
-        ['app-dev', 2, '3fa9c1d2'], ['app-prod', 5, 'a91f07be'], ['app-test', 30, 'c4e8120a'],
-    ].map(([dir, hoursAgo, marker], i) => ({
-        path: `build/${dir}/zephyr/log_dictionary.json`, changed_on_disk: false,
-        built_at: new Date(Date.now() - hoursAgo * 3600e3).toISOString(),
-        dictionary: { dictionary_id: `${marker}${'0'.repeat(56)}`, build_id: `${i + 1}${marker.slice(0, 5)}` },
-    }));
-    const folder = ['matched', 'nomarker', 'unknown', 'changed'].includes(kind);
-    const matched = kind === 'matched' || kind === 'changed' ? 1 : -1;
-    if (matched >= 0) files[matched].matches_device = true;
-    if (kind === 'changed') files[matched].changed_on_disk = true;
-    const configured = kind === 'single' ? files.slice(0, 1) : files;
-    const index = matched >= 0 ? matched : 0;
-    return {
-        generation: 1, parser_type: 'zephyr-dict', watch: false, active_index: index,
-        dictionary: configured[index].dictionary, configured,
-        discovery: folder ? {
-            folder: 'build/', mode: 'auto', target: index, token: '7be0d4f1…',
-            identity: matched >= 0 ? 'verified' : kind === 'unknown' ? 'unknown' : 'unverified',
-        } : undefined,
-    };
-}
-function mockControl(request) {
-    const status = sources[request.source_id].dictionary;
-    const active = status.configured[status.active_index];
-    if (request.type === 'dictionary.reload') {
-        const reloaded = !!active.changed_on_disk;
-        active.changed_on_disk = false;
-        return { reloaded, dictionary: status.dictionary, status };
-    }
-    if (request.type === 'dictionary.auto') {
-        status.discovery.mode = 'auto';
-        status.active_index = status.discovery.target;
-    } else {
-        status.active_index = request.configured_index;
-        if (status.discovery) status.discovery.mode = 'pinned';
-    }
-    status.dictionary = status.configured[status.active_index].dictionary;
-    status.generation += 1;
-    return { status };
 }
 
 const container = document.getElementById('container');

@@ -527,6 +527,27 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                 ctx()
             )));
         }
+        if let Some(identity) = &src.parser.identity {
+            if parser_type != "zephyr-dict" || stype != "uart" {
+                return Err(ConfigError::validation(format!(
+                    "{}.parser.identity is only valid for parser.type 'zephyr-dict' on a UART source (got {parser_type:?} on {stype:?})",
+                    ctx()
+                )));
+            }
+            let regex = regex::Regex::new(&identity.line_regex).map_err(|e| {
+                ConfigError::validation(format!("{}.parser.identity.line_regex: {e}", ctx()))
+            })?;
+            if identity.line_regex.chars().count() > 1024
+                || regex.captures_len() < 2
+                || regex.is_match("")
+                || identity.db_field.trim().is_empty()
+            {
+                return Err(ConfigError::validation(format!(
+                    "{}.parser.identity needs a line_regex of at most 1024 characters with a capture group that does not match an empty line, and a db_field",
+                    ctx()
+                )));
+            }
+        }
         if parser_type == "slip-coap" && stype != "uart" {
             return Err(ConfigError::validation(format!(
                 "{}.parser.type 'slip-coap' is only valid for UART sources (got source type {stype:?})",
@@ -1202,6 +1223,34 @@ tabs:
             cfg.sources[0].parser.database.as_deref(),
             Some(expected_database)
         );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parser_identity_is_validated() {
+        let path = std::env::temp_dir().join(format!("parser-identity-{}.yml", std::process::id()));
+        let yaml = |parser: &str, source: &str, identity: &str| {
+            let place = if source == "uart" { "path: /dev/ttyUSB0" } else { "port: 6000" };
+            format!("version: 2\nsources:\n  UART_A:\n    type: {source}\n    {place}\n    parser:\n      type: {parser}\n      database: d.json\n      identity: {identity}\n")
+        };
+        let good = "{line_regex: '^@@ID:([0-9a-f]+)$', db_field: fw_id}";
+        std::fs::write(&path, yaml("zephyr-dict", "uart", good)).unwrap();
+        let cfg = load_config(&path).unwrap();
+        let identity = cfg.sources[0].parser.identity.as_ref().unwrap();
+        assert_eq!((identity.line_regex.as_str(), identity.db_field.as_str()), ("^@@ID:([0-9a-f]+)$", "fw_id"));
+
+        for (parser, source, identity, why) in [
+            ("zephyr-dict-hex", "uart", good, "the hex parser has no raw lines"),
+            ("zephyr-dict", "udp", good, "only a UART can switch at runtime"),
+            ("zephyr-dict", "uart", "{line_regex: '^@@ID:[0-9a-f]+$', db_field: fw_id}", "no capture group"),
+            ("zephyr-dict", "uart", "{line_regex: '^(.*)$', db_field: fw_id}", "matches an empty line"),
+            ("zephyr-dict", "uart", "{line_regex: '^(', db_field: fw_id}", "not a regex"),
+            ("zephyr-dict", "uart", "{line_regex: '^@@(x)$', db_field: ' '}", "blank field"),
+            ("zephyr-dict", "uart", "{line_regex: '^@@(x)$', db_field: f, extra: 1}", "unknown key"),
+        ] {
+            std::fs::write(&path, yaml(parser, source, identity)).unwrap();
+            assert!(load_config(&path).is_err(), "{why}");
+        }
         std::fs::remove_file(&path).ok();
     }
 
