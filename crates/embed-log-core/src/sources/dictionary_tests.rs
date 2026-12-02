@@ -57,6 +57,42 @@ fn record() -> Vec<u8> {
 }
 
 #[test]
+fn a_folder_lists_every_file_and_activates_the_first_usable_one() {
+    let (dir, manager) = setup();
+    std::fs::create_dir_all(&dir).unwrap();
+    let broken = dir.join("broken.json");
+    let usable = dir.join("usable.json");
+    std::fs::write(&broken, "not json").unwrap();
+    std::fs::write(&usable, dictionary("image-A")).unwrap();
+    let mut config = ParserConfig {
+        parser_type: "zephyr-dict".into(),
+        database: Some(crate::config::models::DictionaryPaths::Multiple(vec![
+            broken.display().to_string(),
+            usable.display().to_string(),
+        ])),
+        ..Default::default()
+    };
+
+    // A listed file must work, as before.
+    assert!(DictionaryControl::new("UART_A", &config, manager.clone()).is_err());
+
+    config.database_folder = Some(dir.display().to_string());
+    let (control, _runtime) = DictionaryControl::new("UART_A", &config, manager.clone()).unwrap();
+    let status = control.status();
+    assert_eq!(status.active_index, Some(1));
+    assert_eq!(status.dictionary.as_ref().unwrap().build_id, Some(serde_json::json!("image-A")));
+    assert!(status.configured[0].error.is_some() && status.configured[0].dictionary.is_none());
+    assert!(status.configured[1].built_at.is_some());
+    let discovery = status.discovery.unwrap();
+    assert_eq!((discovery.folder.as_str(), discovery.identity), (dir.to_str().unwrap(), "unverified"));
+
+    // Nothing usable at all is still an error, with the first reason.
+    std::fs::write(&usable, "also not json").unwrap();
+    assert!(DictionaryControl::new("UART_A", &config, manager).is_err());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn staging_validates_and_preserves_exact_artifact_bytes() {
     let (dir, manager) = setup();
     let (control, _) =

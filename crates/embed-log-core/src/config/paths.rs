@@ -20,6 +20,51 @@ pub fn resolve_relative_to_config(config_path: &Path, rel: &str) -> PathBuf {
     }
 }
 
+const MAX_DICTIONARIES_IN_FOLDER: usize = 512;
+const MAX_FOLDER_DEPTH: usize = 8;
+
+/// Find `log_dictionary*.json` files below `dir`, newest build first (ties by path).
+/// Symlinked folders are not followed, so a link cycle cannot loop.
+pub fn discover_dictionaries(dir: &Path) -> Result<Vec<String>, String> {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        found: &mut Vec<(std::time::SystemTime, String)>,
+    ) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                if depth < MAX_FOLDER_DEPTH {
+                    walk(&path, depth + 1, found)?;
+                }
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("log_dictionary") && name.ends_with(".json") {
+                // A symlink to a file is followed here; a failed stat sorts last.
+                let modified = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                found.push((modified, path.display().to_string()));
+            }
+        }
+        Ok(())
+    }
+    let mut found = Vec::new();
+    walk(dir, 0, &mut found)?;
+    if found.len() > MAX_DICTIONARIES_IN_FOLDER {
+        return Err(format!(
+            "{} holds more than {MAX_DICTIONARIES_IN_FOLDER} dictionaries; point at a narrower folder",
+            dir.display()
+        ));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(found.into_iter().map(|(_, path)| path).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

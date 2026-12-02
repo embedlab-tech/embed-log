@@ -120,6 +120,10 @@ pub struct ParserConfig {
     /// `type: zephyr-dict` (binary) or `zephyr-dict-hex`; ignored otherwise.
     #[serde(default)]
     pub database: Option<DictionaryPaths>,
+    /// Set by the loader when `database` named a folder: the folder itself. `database`
+    /// then holds the dictionary files found in it, newest build first.
+    #[serde(skip)]
+    pub database_folder: Option<String>,
     /// Reload the active dictionary file automatically when a rebuild overwrites
     /// it. Only for `zephyr-dict` / `zephyr-dict-hex`; needs the control API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -143,6 +147,7 @@ impl Default for ParserConfig {
         Self {
             parser_type: "text".to_string(),
             database: None,
+            database_folder: None,
             watch: false,
             raw_capture: false,
         }

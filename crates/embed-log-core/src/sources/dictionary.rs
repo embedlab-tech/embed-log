@@ -44,8 +44,19 @@ pub struct ConfiguredDictionary {
     /// The file differs from the snapshot taken at startup or at the last reload
     /// (for example after a firmware rebuild). Computed on every status read.
     pub changed_on_disk: bool,
+    /// When the file was last modified (RFC 3339): the build time of a rebuilt
+    /// dictionary. Computed on every status read from the file's snapshot stamp.
+    pub built_at: Option<String>,
     #[serde(skip)]
     stamp: Option<FileStamp>,
+}
+
+/// Set when `parser.database` is a folder.
+#[derive(Clone, Debug, Serialize)]
+pub struct DiscoveryStatus {
+    pub folder: String,
+    /// Nothing identifies the running firmware yet, so the choice is not verified.
+    pub identity: &'static str,
 }
 
 impl DictionaryStatus {
@@ -90,6 +101,7 @@ pub struct DictionaryStatus {
     /// Reload and `parser.watch` follow this file, not "the first with this id".
     pub active_index: Option<usize>,
     pub armed: Option<ArmedStatus>,
+    pub discovery: Option<DiscoveryStatus>,
     /// `parser.watch`: the active file is reloaded automatically when it changes.
     pub watch: bool,
     /// Why the last automatic reload failed; cleared by the next success.
@@ -189,6 +201,10 @@ impl DictionaryControl {
                 configured: Vec::new(),
                 active_index: None,
                 armed: None,
+                discovery: config.database_folder.clone().map(|folder| DiscoveryStatus {
+                    folder,
+                    identity: "unverified",
+                }),
                 watch: config.watch,
                 watch_error: None,
             })),
@@ -209,27 +225,38 @@ impl DictionaryControl {
             if paths.is_empty() {
                 return Err("dictionary path list is empty".into());
             }
+            let folder = config.database_folder.is_some();
+            let mut first_error = None;
             for (index, path) in paths.iter().enumerate() {
                 // Stamp first: a write that lands after the read must show as changed.
                 let stamp = file_stamp(path);
                 let staged = read_dictionary_file(path).and_then(|json| control.stage_bytes(&json));
-                if index == 0 {
-                    let mut status = control.status.lock().unwrap();
-                    status.dictionary = Some(staged.clone()?);
-                    status.active_index = Some(0);
+                let mut status = control.status.lock().unwrap();
+                if status.dictionary.is_none() {
+                    match &staged {
+                        Ok(info) => {
+                            status.dictionary = Some(info.clone());
+                            status.active_index = Some(index);
+                        }
+                        // A configured file or list keeps its first entry mandatory. A folder
+                        // may hold broken files: the first usable one is active.
+                        Err(e) if !folder && index == 0 => return Err(e.clone()),
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| e.clone());
+                        }
+                    }
                 }
-                control
-                    .status
-                    .lock()
-                    .unwrap()
-                    .configured
-                    .push(ConfiguredDictionary {
-                        path: path.clone(),
-                        dictionary: staged.as_ref().ok().cloned(),
-                        error: staged.err(),
-                        changed_on_disk: false,
-                        stamp,
-                    });
+                status.configured.push(ConfiguredDictionary {
+                    path: path.clone(),
+                    dictionary: staged.as_ref().ok().cloned(),
+                    error: staged.err(),
+                    changed_on_disk: false,
+                    built_at: None,
+                    stamp,
+                });
+            }
+            if control.status.lock().unwrap().dictionary.is_none() {
+                return Err(first_error.unwrap_or_else(|| "no usable dictionary".into()));
             }
         }
         let runtime = DictionaryRuntime {
@@ -261,6 +288,9 @@ impl DictionaryControl {
         for item in &mut status.configured {
             item.changed_on_disk =
                 item.dictionary.is_some() && file_stamp(&item.path) != item.stamp;
+            item.built_at = item
+                .stamp
+                .map(|(modified, _)| chrono::DateTime::<chrono::Local>::from(modified).to_rfc3339());
         }
         status
     }

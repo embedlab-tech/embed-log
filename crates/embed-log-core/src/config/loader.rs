@@ -551,6 +551,27 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                     .display()
                     .to_string();
             }
+            // A folder is expanded once, here: everything downstream sees plain files.
+            let database = src.parser.database.as_mut().unwrap();
+            if database.paths().iter().any(|path| std::path::Path::new(path).is_dir()) {
+                if database.paths().len() != 1 {
+                    return Err(ConfigError::validation(format!(
+                        "{}.parser.database: a folder must be the only entry",
+                        ctx()
+                    )));
+                }
+                let folder = database.paths()[0].clone();
+                let found = super::paths::discover_dictionaries(std::path::Path::new(&folder))
+                    .map_err(|e| ConfigError::validation(format!("{}.parser.database: {e}", ctx())))?;
+                if found.is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "{}.parser.database: no log_dictionary*.json found in {folder}",
+                        ctx()
+                    )));
+                }
+                *database = DictionaryPaths::Multiple(found);
+                src.parser.database_folder = Some(folder);
+            }
         }
     }
 
@@ -1182,6 +1203,49 @@ tabs:
             Some(expected_database)
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn dictionary_folder_is_expanded_newest_build_first() {
+        let root = std::env::temp_dir().join(format!("dictionary-folder-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        // The loader resolves a relative folder to its canonical path (/tmp is a link on macOS).
+        let root = root.canonicalize().unwrap();
+        let make = |relative: &str, age_secs: u64| {
+            let path = root.join("build").join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+            path.display().to_string()
+        };
+        let old = make("app-old/zephyr/log_dictionary.json", 3600);
+        let new = make("app-new/log_dictionary.json", 60);
+        make("app-new/readme.json", 10); // not a dictionary
+        let yaml = |database: &str| {
+            format!("version: 2\nsources:\n  UART_A:\n    type: uart\n    path: /dev/ttyUSB0\n    parser:\n      type: zephyr-dict\n      database: {database}\n")
+        };
+        let config_path = root.join("embed-log.yml");
+        std::fs::write(&config_path, yaml("build")).unwrap();
+        let config = load_config(&config_path).unwrap();
+        let parser = &config.sources[0].parser;
+        assert_eq!(parser.database.as_ref().unwrap().paths(), [new.clone(), old.clone()]);
+        assert_eq!(parser.database_folder, Some(root.join("build").display().to_string()));
+        // The folder is not part of the serialized config; the files are plain paths.
+        assert!(!serde_json::to_string(parser).unwrap().contains("database_folder"));
+
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(&config_path, yaml("empty")).unwrap();
+        assert!(load_config(&config_path).unwrap_err().to_string().contains("no log_dictionary*.json"));
+
+        std::fs::write(&config_path, yaml(&format!("[build, {old}]"))).unwrap();
+        assert!(load_config(&config_path).unwrap_err().to_string().contains("only entry"));
+
+        // A file keeps working exactly as before and is not a folder.
+        std::fs::write(&config_path, yaml(&old)).unwrap();
+        assert_eq!(load_config(&config_path).unwrap().sources[0].parser.database_folder, None);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

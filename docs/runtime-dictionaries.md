@@ -40,6 +40,27 @@ reads backend state; it does not reset the dictionary. Other UARTs are unaffecte
 After restarting the logger, the first YAML entry is active again. Configured
 snapshots do not change if the original file is subsequently edited.
 
+### A folder instead of a file
+
+```yaml
+parser:
+  type: zephyr-dict
+  database: build/        # a folder, relative to the YAML file
+```
+
+A folder must be the only `database` entry. It is searched recursively (up to 8 levels,
+symlinked folders are not followed) for `log_dictionary*.json` once at startup, at most 512
+files. Every file becomes a configured entry, newest build first, and the first one that
+loads is active. Files that fail to load are listed as unavailable with their error; if none
+loads, startup fails like it does for a single file. An empty folder is a configuration error.
+
+The selector shows every file with its build time. Nothing identifies the firmware that is
+running yet, so the pane shows **Not verified** and the choice is the user's. `status` reports
+`discovery: {folder, identity: "unverified"}` and `built_at` (the file's modification time) per
+entry. Files added to the folder later are not picked up until a restart. Staged dictionaries
+share the 64 MiB per-source budget (see Artifacts and limits), so a folder with many large
+dictionaries lists the rest as unavailable.
+
 ### Reload after a rebuild
 
 A firmware build overwrites `log_dictionary.json` in place, but the logger keeps
