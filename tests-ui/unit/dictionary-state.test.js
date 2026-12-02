@@ -79,6 +79,15 @@ test('Auto: an identity nothing carries is an unknown build, and the line below 
     assert.match(advice, /…[a-z0-9]{8} is in no dictionary\. Decoding with app-dev\./);
 });
 
+test('Auto: one identity in two files is ambiguous, not unknown', () => {
+    const status = folder({ seen: 'ident-app-dev' });
+    status.configured[1].matches_device = true;
+    status.configured[2].matches_device = true;
+    const { state, advice } = dictionaryState(status);
+    assert.deepEqual(state.slice(0, 2), ['bad', 'Ambiguous build']);
+    assert.match(advice, /is in 2 dictionaries\. Decoding with app-dev\./);
+});
+
 test('Auto: nothing seen yet is not verified', () => {
     const { state, advice } = dictionaryState(folder());
     assert.deepEqual(state.slice(0, 2), ['stale', 'Not verified']);

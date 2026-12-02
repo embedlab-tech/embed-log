@@ -290,19 +290,11 @@ function render() {
             row = createRow(source);
             pane.insertBefore(row, pane.querySelector('.filter-bar'));
         }
-        // A choice only exists with several configured dictionaries; Reload is always useful.
+        // The selector is always drawn, even for one file (#133): the bar looks the same in every configuration.
         const discovery = status.discovery;
         const selection = status.selection;
-        const multiple = status.configured.length > 1 || !!discovery || !!selection;
         row.classList.toggle('dictionary-catalog', !!(discovery || selection)); // a build name needs a wider selector
-        if (multiple && !row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
-        if (!multiple) {
-            const own = row.querySelector('.dictionary-choice');
-            if (own) {
-                closeMenu(own);
-                own.remove();
-            }
-        }
+        if (!row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
         const activeId = status.dictionary?.dictionary_id || '';
         const activeIndex = activeIndexOf(status);
         const activeItem = activeIndex >= 0 ? status.configured[activeIndex] : undefined;
@@ -329,12 +321,12 @@ function render() {
 
         // Name and details of the dictionary that is decoding right now.
         const name = row.querySelector('.dictionary-name');
-        name.hidden = multiple; // the selector already shows the name
+        name.hidden = true; // the selector already shows the name
         name.textContent = activeItem ? shortName(activeItem.path, status.configured)
             : (activeId ? 'Uploaded dictionary' : 'No dictionary');
         name.title = activeItem?.path || activeId;
         // The selector's options already carry the build; do not repeat it next to them.
-        const details = (discovery || selection) ? [] : [multiple ? '' : buildLabel(status.dictionary), activeId && `#${activeId.slice(0, 8)}`].filter(Boolean);
+        const details = (discovery || selection) ? [] : [activeId && `#${activeId.slice(0, 8)}`].filter(Boolean);
         const meta = row.querySelector('.dictionary-meta');
         meta.textContent = available ? details.join(' · ') : '';
         meta.title = activeId ? `${activeItem?.path || 'uploaded'}\nsha256 ${activeId}` : '';

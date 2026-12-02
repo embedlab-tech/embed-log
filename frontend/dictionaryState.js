@@ -58,7 +58,10 @@ export function dictionaryState(status, { available = true, pending = false, not
     // In Auto the identity decides, so a changed file is no reason to reload.
     const changed = !!(activeItem?.changed_on_disk || activeItem?.superseded) && available && !pending && selection !== 'auto';
     const matched = selection === 'auto' && !!identity?.matched_dictionary_id && identity.matched_dictionary_id === activeId;
-    const unknown = selection === 'auto' && !!identity?.last_seen && !identity.matched_dictionary_id;
+    // Several files carry the identity the device sent: the server picks none of them.
+    const carriers = status.configured.filter(item => item.matches_device).length;
+    const ambiguous = selection === 'auto' && !!identity?.last_seen && !identity.matched_dictionary_id && carriers > 1;
+    const unknown = selection === 'auto' && !!identity?.last_seen && !identity.matched_dictionary_id && !ambiguous;
     const rebuilt = matched ? rebuiltFile(status) : null;
 
     // [kind, short text, what it means]: the long explanation is a tooltip, not part of the bar.
@@ -71,6 +74,7 @@ export function dictionaryState(status, { available = true, pending = false, not
     else if (changed) state = status.watch ? ['busy', 'Reloading…', 'The file changed: it is read again'] : ['stale', 'File changed', 'The file changed: Reload to use the new build'];
     else if (note) state = ['ok', note, ''];
     else if (selection === 'pinned') state = ['auto', 'Pinned', 'Chosen by hand: identity lines are reported, nothing switches'];
+    else if (ambiguous) state = ['bad', 'Ambiguous build', `${carriers} dictionaries carry the identity the device sent: pick one`];
     else if (unknown) state = ['bad', 'Unknown build', 'The identity the device sent belongs to no dictionary of the catalog'];
     else if (rebuilt) state = ['stale', 'Rebuilt', 'This file was rebuilt since: the device still runs the earlier build'];
     else if (matched) state = ['ok', 'Verified', 'The identity the device sent belongs to this dictionary'];
@@ -79,6 +83,6 @@ export function dictionaryState(status, { available = true, pending = false, not
 
     // Only a problem needs a line of its own.
     const decoding = activeItem ? entryName(activeItem.path, status.configured) : 'the previous dictionary';
-    const advice = unknown ? `Identity …${identity.last_seen.slice(-8)} is in no dictionary. Decoding with ${decoding}.` : '';
+    const advice = ambiguous ? `Identity …${identity.last_seen.slice(-8)} is in ${carriers} dictionaries. Decoding with ${decoding}.` : unknown ? `Identity …${identity.last_seen.slice(-8)} is in no dictionary. Decoding with ${decoding}.` : '';
     return { state, advice, changed, activeItem };
 }

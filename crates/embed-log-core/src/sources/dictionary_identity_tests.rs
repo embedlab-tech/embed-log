@@ -964,6 +964,31 @@ async fn a_stale_confirmation_of_the_active_dictionary_does_not_take_the_source_
     std::fs::remove_dir_all(c.dir).ok();
 }
 
+#[tokio::test]
+async fn a_stale_confirmation_does_not_cut_an_identity_marker_in_flight() {
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    c.identity_line("bbbbbbbb"); // generation 1, B active, Auto
+    let id_b = c.control.status().dictionary.unwrap().dictionary_id;
+    c.feed(b"\r\n@@ID:"); // the marker starts...
+
+    let (control, id) = (c.control.clone(), id_b);
+    let task = tokio::spawn(async move { control.activate(&id, "zephyr-dict", 0).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
+
+    let lines = c.feed(b"aaaaaaaa\r\n"); // ...and ends after the stale confirmation
+    assert!(contains(&lines, "switched to it"), "{lines:?}");
+    assert_eq!(
+        c.control.status().identity.unwrap().last_seen.as_deref(),
+        Some("aaaaaaaa")
+    );
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
 #[test]
 fn the_entry_that_carries_the_identity_the_device_sent_says_so() {
     let mut c = catalog(&[

@@ -1223,9 +1223,12 @@ impl DictionaryRuntime {
             let same = status.dictionary.as_ref() == Some(&update.info)
                 && status.parser_type == update.config.parser_type;
             if update.arm.is_none() && same {
-                lines.extend(self.reset_anchor(parser));
-                self.armed = None;
-                self.control.status.lock().unwrap().armed = None;
+                // A stale confirmation still succeeds, but must not flush a half-seen marker.
+                if status.generation == update.expected_generation {
+                    lines.extend(self.reset_anchor(parser));
+                    self.armed = None;
+                    self.control.status.lock().unwrap().armed = None;
+                }
                 return Ok(self.control.status());
             }
             if status.generation != update.expected_generation {
