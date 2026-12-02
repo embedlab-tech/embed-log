@@ -32,9 +32,17 @@ const basename = path => path.split(/[\\/]/).filter(Boolean).pop() || path;
 
 // File name, plus the parent folder only when names would otherwise look identical.
 function shortName(path, all) {
-    const parts = path.split(/[\\/]/).filter(Boolean);
+    // Zephyr keeps the file in a 'zephyr' folder inside the build folder; the build folder is the useful name.
+    const parts = path.split(/[\\/]/).filter(Boolean).filter((part, i, all) => !(part === 'zephyr' && i === all.length - 2 && all.length > 2));
     const clash = all.filter(other => basename(other.path) === basename(path)).length > 1;
     return clash && parts.length > 1 ? parts.slice(-2).join('/') : basename(path);
+}
+
+// "built 2 Dec, 11:42" from the file's modification time; empty when the server sent none.
+function builtLabel(iso) {
+    const date = new Date(iso);
+    return iso && !Number.isNaN(date.getTime())
+        ? `built ${date.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}` : '';
 }
 
 const buildLabel = info => (info?.build_id != null ? `build ${info.build_id}` : '');
@@ -115,15 +123,18 @@ function createDropdown(source) {
         closeMenu();
         trigger.focus();
         const current = sources[source].dictionary;
+        const auto = option.dataset.value === 'auto';
         const index = Number(option.dataset.value);
         const entry = current.configured[index];
-        if (!entry?.dictionary || index === activeIndexOf(current)) return;
+        if (auto ? current.discovery?.mode === 'auto' : (!entry?.dictionary || (index === activeIndexOf(current) && current.discovery?.mode !== 'auto'))) return;
         pending.add(source);
         errors.delete(source);
         notes.delete(source);
         render(); // Keep showing the active one until the RX owner acknowledges.
         try {
-            const applied = await activate(source, current, entry.dictionary.dictionary_id, index);
+            const applied = auto
+                ? await control({ type: 'dictionary.auto', source_id: source, expected_generation: current.generation }).then(reply => reply.status)
+                : await activate(source, current, entry.dictionary.dictionary_id, index);
             sources[source].dictionary = applied;
         } catch (error) {
             errors.set(source, error.message);
@@ -176,11 +187,25 @@ function fillMenu(menu, status, activeId, activeIndex) {
         }
         menu.append(option);
     };
-    status.configured.forEach((item, index) => {
+    const discovery = status.discovery;
+    if (discovery?.mode) { // Auto exists only where the server reports a selection mode.
+        const on = discovery.mode === 'auto';
+        add('auto', on ? 'Auto (follow the device)' : 'Back to auto', on ? 'on' : '',
+            discovery.identity === 'verified' ? 'Switches by itself when the firmware build changes'
+                : 'Waits for an identity line from the device');
+    }
+    const order = status.configured.map((item, index) => index)
+        .sort((a, b) => Number(!!status.configured[b].matches_device) - Number(!!status.configured[a].matches_device));
+    order.forEach(index => {
+        const item = status.configured[index];
         const dir = item.path.replace(/[\\/][^\\/]*$/, '');
-        add(String(index), shortName(item.path, status.configured),
-            item.error ? 'unavailable' : buildLabel(item.dictionary), dir,
-            { disabled: !!item.error, tip: item.error || item.path });
+        // A folder holds many builds of one tree, whose Zephyr build_id is often identical and
+        // long; the build time tells them apart. The build_id stays in the tooltip.
+        const build = item.error ? 'unavailable'
+            : [discovery ? builtLabel(item.built_at) : buildLabel(item.dictionary),
+                item.matches_device && '✓ matches device'].filter(Boolean).join(' · ');
+        add(String(index), shortName(item.path, status.configured), build, dir,
+            { disabled: !!item.error, tip: item.error || [item.path, buildLabel(item.dictionary)].filter(Boolean).join('\n') });
     });
     if (activeIndex < 0) {
         add('uploaded', activeId ? 'Uploaded dictionary' : 'No active dictionary', '', activeId ? `#${activeId.slice(0, 8)}` : '');
@@ -227,6 +252,7 @@ function createRow(source) {
 }
 
 function control(request) {
+    if (MOCK) return Promise.resolve(mockControl(request));
     return new Promise((resolve, reject) => {
         const url = new URL('/api/v1/control', location.href);
         url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -267,7 +293,8 @@ function render() {
             pane.insertBefore(row, pane.querySelector('.filter-bar'));
         }
         // A choice only exists with several configured dictionaries; Reload is always useful.
-        const multiple = status.configured.length > 1;
+        const discovery = status.discovery;
+        const multiple = status.configured.length > 1 || !!discovery;
         if (multiple && !row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
         if (!multiple) {
             const own = row.querySelector('.dictionary-choice');
@@ -289,9 +316,9 @@ function render() {
                 menu.dataset.options = signature;
             }
             trigger.dataset.value = activeIndex >= 0 ? String(activeIndex) : 'uploaded';
-            trigger.querySelector('.dd-trigger-name').textContent = activeItem
-                ? shortName(activeItem.path, status.configured) : (activeId ? 'Uploaded dictionary' : 'No dictionary');
-            trigger.querySelector('.dd-trigger-build').textContent = buildLabel(status.dictionary);
+            trigger.querySelector('.dd-trigger-name').textContent = (discovery?.mode === 'auto' ? 'Auto → ' : '') + (activeItem
+                ? shortName(activeItem.path, status.configured) : (activeId ? 'Uploaded dictionary' : 'No dictionary'));
+            trigger.querySelector('.dd-trigger-build').textContent = discovery ? builtLabel(activeItem?.built_at) : buildLabel(status.dictionary);
             trigger.title = activeItem?.path || activeId;
             trigger.disabled = !available || pending.has(source);
             if (trigger.disabled) closeMenu(choice);
@@ -324,18 +351,34 @@ function render() {
         else if (pending.has(source)) state = ['busy', 'Updating…'];
         else if (changed) state = status.watch ? ['busy', 'File changed · reloading…'] : ['stale', 'File changed — reload to use it'];
         else if (note) state = ['ok', note];
+        else if (discovery?.mode === 'pinned') state = ['auto', 'Pinned'];
+        else if (discovery?.identity === 'verified') state = ['ok', 'Verified · matches device'];
+        else if (discovery?.identity === 'unverified') state = ['stale', 'Not verified'];
+        else if (discovery?.identity === 'unknown') state = ['bad', 'Unknown build'];
         else if (activeItem && status.watch) state = ['auto', 'Auto-reload on'];
         const pill = row.querySelector('.dictionary-pill');
         pill.textContent = state[1];
         pill.dataset.state = state[0];
         pill.hidden = !state[1];
         button.classList.toggle('attention', changed && !status.watch);
+        const advice = discovery?.mode !== 'auto' ? ''
+            : discovery.identity === 'unknown' ? `Firmware build ${discovery.token} is not in ${discovery.folder}. Still decoding with ${activeItem ? shortName(activeItem.path, status.configured) : 'the previous dictionary'}.`
+            : discovery.identity === 'unverified' ? 'No identity line seen on this UART. Choose a dictionary if the output looks wrong.' : '';
         row.querySelector('.dictionary-error').textContent = errors.get(source)
-            || (status.watch_error ? `Auto-reload failed: ${status.watch_error}` : '');
+            || (status.watch_error ? `Auto-reload failed: ${status.watch_error}` : advice);
     }
 }
 
 async function refresh() {
+    if (MOCK) {
+        available = true;
+        for (const pane of document.querySelectorAll('.pane')) {
+            const id = pane.id.slice('pane-'.length);
+            if (!sources[id]) sources[id] = { dictionary: mockStatus(MOCK) };
+        }
+        render();
+        return;
+    }
     try {
         const response = await fetch('/api/v1/status', { cache: 'no-store' });
         if (!response.ok) throw new Error('Status unavailable');
@@ -355,6 +398,52 @@ async function refresh() {
         available = false;
     }
     render();
+}
+
+// Preview only: /?dictmock=single|list|matched|nomarker|unknown|changed fills every pane with fake
+// dictionary state, so the dictionary bar can be tried without a backend that supports folders.
+const MOCK = new URLSearchParams(location.search).get('dictmock');
+function mockStatus(kind) {
+    const files = [
+        ['app-dev', 2, '3fa9c1d2'], ['app-prod', 5, 'a91f07be'], ['app-test', 30, 'c4e8120a'],
+    ].map(([dir, hoursAgo, marker], i) => ({
+        path: `build/${dir}/zephyr/log_dictionary.json`, changed_on_disk: false,
+        built_at: new Date(Date.now() - hoursAgo * 3600e3).toISOString(),
+        dictionary: { dictionary_id: `${marker}${'0'.repeat(56)}`, build_id: `${i + 1}${marker.slice(0, 5)}` },
+    }));
+    const folder = ['matched', 'nomarker', 'unknown', 'changed'].includes(kind);
+    const matched = kind === 'matched' || kind === 'changed' ? 1 : -1;
+    if (matched >= 0) files[matched].matches_device = true;
+    if (kind === 'changed') files[matched].changed_on_disk = true;
+    const configured = kind === 'single' ? files.slice(0, 1) : files;
+    const index = matched >= 0 ? matched : 0;
+    return {
+        generation: 1, parser_type: 'zephyr-dict', watch: false, active_index: index,
+        dictionary: configured[index].dictionary, configured,
+        discovery: folder ? {
+            folder: 'build/', mode: 'auto', target: index, token: '7be0d4f1…',
+            identity: matched >= 0 ? 'verified' : kind === 'unknown' ? 'unknown' : 'unverified',
+        } : undefined,
+    };
+}
+function mockControl(request) {
+    const status = sources[request.source_id].dictionary;
+    const active = status.configured[status.active_index];
+    if (request.type === 'dictionary.reload') {
+        const reloaded = !!active.changed_on_disk;
+        active.changed_on_disk = false;
+        return { reloaded, dictionary: status.dictionary, status };
+    }
+    if (request.type === 'dictionary.auto') {
+        status.discovery.mode = 'auto';
+        status.active_index = status.discovery.target;
+    } else {
+        status.active_index = request.configured_index;
+        if (status.discovery) status.discovery.mode = 'pinned';
+    }
+    status.dictionary = status.configured[status.active_index].dictionary;
+    status.generation += 1;
+    return { status };
 }
 
 const container = document.getElementById('container');

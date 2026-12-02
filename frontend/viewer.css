@@ -52,6 +52,7 @@
 .dictionary-pill[data-state="auto"] { color: var(--accent); border-color: var(--accent); }
 .dictionary-pill[data-state="stale"] { color: var(--ansi-3); border-color: var(--ansi-3); }
 .dictionary-pill[data-state="busy"] { color: var(--ansi-3); }
+.dictionary-pill[data-state="bad"] { color: var(--ansi-1); border-color: var(--ansi-1); }
 .dictionary-error { color: var(--ansi-1); }
 
 /* Bundled so the UI renders correctly even when JetBrains Mono isn't
