@@ -394,6 +394,76 @@ impl DictionaryControl {
         Ok(info)
     }
 
+    /// Add a dictionary to this source's catalog without activating it. With `parser.identity`,
+    /// the catalog is what Auto matches the device's identity line against. `identity` names the
+    /// identity of a dictionary that has no `db_field`; it must agree with the field if there is one,
+    /// and no other dictionary may carry the same identity.
+    pub fn stage_catalog(&self, json: &str, identity: Option<&str>) -> Result<DictionaryInfo, String> {
+        if let Some(given) = identity {
+            if self.identity.is_none() {
+                return Err("parser.identity is not configured for this source".into());
+            }
+            if given.is_empty() || given.chars().count() > 1024 {
+                return Err("identity must be 1 to 1024 characters".into());
+            }
+        }
+        let id = format!("{:x}", Sha256::digest(json.as_bytes()));
+        let existed = self.staged.lock().unwrap().contains_key(&id);
+        let mut info = self.stage(json)?;
+        let candidate = match (info.identity.as_deref(), identity) {
+            (Some(field), Some(given)) if field != given => {
+                self.unstage_new(&id, existed);
+                return Err(format!("identity differs from the dictionary's own ({field})"));
+            }
+            (Some(field), _) => Some(field.to_string()),
+            (None, given) => given.map(str::to_string),
+        };
+        if let Some(candidate) = &candidate {
+            let other = self
+                .staged
+                .lock()
+                .unwrap()
+                .values()
+                .find(|s| s.info.dictionary_id != id && s.info.identity.as_deref() == Some(candidate))
+                .map(|s| s.info.dictionary_id.clone());
+            if let Some(other) = other {
+                self.unstage_new(&id, existed);
+                return Err(format!(
+                    "identity is already carried by dictionary {}",
+                    &other[..other.len().min(12)]
+                ));
+            }
+            if info.identity.is_none() {
+                self.set_identity(&id, candidate);
+                info.identity = Some(candidate.clone());
+            }
+        }
+        Ok(info)
+    }
+
+    fn unstage_new(&self, id: &str, existed: bool) {
+        if !existed {
+            self.staged.lock().unwrap().remove(id);
+        }
+    }
+
+    /// Give a staged dictionary the identity it was uploaded with, everywhere its info is kept.
+    fn set_identity(&self, id: &str, identity: &str) {
+        if let Some(staged) = self.staged.lock().unwrap().get_mut(id) {
+            staged.info.identity = Some(identity.to_string());
+        }
+        let mut guard = self.status.lock().unwrap();
+        let status = &mut *guard;
+        let known = status
+            .dictionary
+            .iter_mut()
+            .chain(status.configured.iter_mut().filter_map(|c| c.dictionary.as_mut()))
+            .filter(|d| d.dictionary_id == id);
+        for info in known {
+            info.identity = Some(identity.to_string());
+        }
+    }
+
     fn stage_bytes(&self, json: &str) -> Result<DictionaryInfo, String> {
         if json.len() > MAX_DICTIONARY_BYTES {
             return Err("dictionary exceeds 8 MiB".into());
@@ -1025,24 +1095,23 @@ impl DictionaryRuntime {
     ) -> Vec<String> {
         let short = short_identity(token);
         let active = status.dictionary.as_ref().map(|d| d.dictionary_id.as_str());
-        let holders: Vec<usize> = (0..status.configured.len())
-            .filter(|&i| {
-                status.configured[i].dictionary.as_ref().and_then(|d| d.identity.as_deref())
-                    == Some(token)
-            })
-            .collect();
-        let mut ids: Vec<&str> = holders
-            .iter()
-            .filter_map(|&i| status.configured[i].dictionary.as_ref())
-            .map(|d| d.dictionary_id.as_str())
+        // The catalog: every staged dictionary, configured or uploaded. The id is unique per
+        // content, so two identical files are one entry and are not ambiguous.
+        let mut ids: Vec<String> = self
+            .control
+            .staged
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.info.identity.as_deref() == Some(token))
+            .map(|s| s.info.dictionary_id.clone())
             .collect();
         ids.sort_unstable();
-        ids.dedup();
         let keeping = status
             .active_index
             .and_then(|i| status.configured.get(i))
             .map_or("the active dictionary".to_string(), |c| entry_label(&c.path));
-        let (Some(&index), [id]) = (holders.first(), ids.as_slice()) else {
+        let [id] = ids.as_slice() else {
             self.control.record_identity(token, None);
             return vec![if !self.control.auto.load(Ordering::Acquire) {
                 format!("[dictionary: firmware identity {short} → no single dictionary carries it; pinned, not switching]")
@@ -1053,7 +1122,15 @@ impl DictionaryRuntime {
             }];
         };
         let id = id.to_string();
-        let label = entry_label(&status.configured[index].path);
+        // A configured file names itself; an uploaded dictionary is known by its id.
+        let index = status
+            .configured
+            .iter()
+            .position(|c| c.dictionary.as_ref().map(|d| d.dictionary_id.as_str()) == Some(id.as_str()));
+        let label = index.map_or_else(
+            || format!("uploaded #{}", &id[..id.len().min(8)]),
+            |i| entry_label(&status.configured[i].path),
+        );
         if !self.control.auto.load(Ordering::Acquire) {
             // Pinned by hand: remember what the device runs, so Back to auto knows it.
             self.control.record_identity(token, Some(&id));
@@ -1070,7 +1147,7 @@ impl DictionaryRuntime {
         });
         match outcome {
             Ok(next) => {
-                self.control.status.lock().unwrap().active_index = Some(index);
+                self.control.status.lock().unwrap().active_index = index;
                 self.control.record_identity(token, Some(&id));
                 vec![format!(
                     "[dictionary: firmware identity {short} → {label}; switched to it, generation {}]",

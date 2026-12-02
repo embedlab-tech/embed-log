@@ -161,12 +161,27 @@ def test_dictionary_stage_optional_raw_anchor(fake_ws, tmp_path, pattern):
     database.write_text('{"version":3}')
     with EmbedLogClient("ws://127.0.0.1:18080/api/v1/control") as client:
         with patch.object(client, "_send_and_wait", return_value={"dictionary": {}}) as send:
-            client.stage_dictionary("UART_A", database, activate_on_regex=pattern)
-            extra = send.call_args.kwargs["extra"]
             if pattern is None:
-                assert "activate_on_regex" not in extra
+                client.stage_dictionary("UART_A", database)
+                assert "activate_on_regex" not in send.call_args.kwargs["extra"]
             else:
-                assert extra["activate_on_regex"] == pattern
+                with pytest.warns(DeprecationWarning, match="parser.identity"):
+                    client.stage_dictionary("UART_A", database, activate_on_regex=pattern)
+                assert send.call_args.kwargs["extra"]["activate_on_regex"] == pattern
+
+
+def test_dictionary_stage_identity(fake_ws, tmp_path):
+    fake_ws.queue_send({"type": "hello.result", "id": "hello-init",
+                        "sources": {"UART_A": {"type": "uart", "writable": True}},
+                        "session": {"id": "s1"}})
+    database = tmp_path / "db.json"
+    database.write_text('{"version":3}')
+    with EmbedLogClient("ws://127.0.0.1:18080/api/v1/control") as client:
+        with patch.object(client, "_send_and_wait", return_value={"dictionary": {}}) as send:
+            client.stage_dictionary("UART_A", database, identity="build-42")
+            extra = send.call_args.kwargs["extra"]
+            assert extra["identity"] == "build-42"
+            assert "activate_on_regex" not in extra
 
 
 def test_dictionary_activation_server_rejection_is_not_success(fake_ws):

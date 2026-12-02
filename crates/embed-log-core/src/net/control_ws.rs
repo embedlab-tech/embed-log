@@ -313,10 +313,23 @@ async fn handle_dictionary(
                     Some(serde_json::Value::String(pattern)) => Some(pattern.as_str()),
                     _ => return error("activate_on_regex must be a string or null"),
                 };
-                control
-                    .stage_with_regex(json, regex)
-                    .await
-                    .map(|info| serde_json::json!({"dictionary": info, "armed": control.status().armed.is_some()}))
+                let identity = match cmd.get("identity") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(identity)) => Some(identity.as_str()),
+                    _ => return error("identity must be a string or null"),
+                };
+                if regex.is_some() && identity.is_some() {
+                    return error("use either identity or activate_on_regex, not both");
+                }
+                match regex {
+                    Some(_) => control.stage_with_regex(json, regex).await.map(|info| {
+                        serde_json::json!({"dictionary": info, "armed": control.status().armed.is_some(),
+                            "warning": "activate_on_regex is deprecated: configure parser.identity and stage the dictionary instead"})
+                    }),
+                    None => control.stage_catalog(json, identity).map(|info| {
+                        serde_json::json!({"dictionary": info, "armed": control.status().armed.is_some()})
+                    }),
+                }
             }
             None => Err("missing dictionary_json UTF-8 string".into()),
         },

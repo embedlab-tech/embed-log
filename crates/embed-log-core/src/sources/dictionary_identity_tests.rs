@@ -238,3 +238,111 @@ fn the_history_records_the_identity_switch() {
     assert_eq!(event["anchor_line"], "@@ID:bbbbbbbb");
     std::fs::remove_dir_all(c.dir).ok();
 }
+
+fn staged_count(c: &Catalog) -> usize {
+    c.control.staged.lock().unwrap().len()
+}
+
+#[test]
+fn an_uploaded_dictionary_joins_the_catalog_and_is_followed_without_being_activated() {
+    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
+    let info = c.control.stage_catalog(&identified("image-U", Some("dddddddd")), None).unwrap();
+    assert_eq!(info.identity.as_deref(), Some("dddddddd"));
+    let status = c.control.status();
+    assert_eq!((status.generation, status.selection), (0, Some("auto")));
+
+    let lines = c.identity_line("dddddddd");
+    assert!(contains(&lines, "uploaded #") && contains(&lines, "switched to it"), "{lines:?}");
+    let status = c.control.status();
+    assert_eq!(status.dictionary.unwrap().dictionary_id, info.dictionary_id);
+    assert_eq!(status.active_index, None, "an uploaded dictionary is not a configured entry");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-U")));
+    // The configured dictionary is still in the catalog: the device can go back to it.
+    assert!(contains(&c.identity_line("aaaaaaaa"), "a.json; switched to it, generation 2"));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn an_identity_can_be_given_for_a_dictionary_that_has_no_field() {
+    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
+    let json = identified("image-N", None);
+    let info = c.control.stage_catalog(&json, Some("eeeeeeee")).unwrap();
+    assert_eq!(info.identity.as_deref(), Some("eeeeeeee"));
+    assert!(contains(&c.identity_line("eeeeeeee"), "switched to it"));
+    // Staging the same bytes again with the same identity changes nothing and is not a conflict.
+    assert!(c.control.stage_catalog(&json, Some("eeeeeeee")).is_ok());
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn giving_an_identity_to_the_active_dictionary_updates_it_everywhere_and_it_stays_active() {
+    let mut c = catalog(&[("a.json", "image-A", None), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    assert!(c.control.status().dictionary.unwrap().identity.is_none());
+    c.control.stage_catalog(&identified("image-A", None), Some("aaaaaaaa")).unwrap();
+    let status = c.control.status();
+    assert_eq!(status.dictionary.unwrap().identity.as_deref(), Some("aaaaaaaa"));
+    assert_eq!(status.configured[0].dictionary.as_ref().unwrap().identity.as_deref(), Some("aaaaaaaa"));
+    assert!(contains(&c.identity_line("aaaaaaaa"), "already active"));
+    assert_eq!(c.control.status().generation, 0);
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn staging_refuses_a_bad_or_conflicting_identity_and_leaves_the_catalog_alone() {
+    let c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
+    let before = staged_count(&c);
+    let stage = |json: String, identity: Option<&str>| c.control.stage_catalog(&json, identity);
+    // The same identity on different content.
+    let err = stage(identified("image-X", Some("aaaaaaaa")), None).unwrap_err();
+    assert!(err.contains("already carried"), "{err}");
+    let err = stage(identified("image-Y", None), Some("aaaaaaaa")).unwrap_err();
+    assert!(err.contains("already carried"), "{err}");
+    // An identity that disagrees with the dictionary's own.
+    let err = stage(identified("image-Z", Some("zzzzzzzz")), Some("yyyyyyyy")).unwrap_err();
+    assert!(err.contains("differs"), "{err}");
+    // Empty and overlong.
+    assert!(stage(identified("image-E", None), Some("")).is_err());
+    assert!(stage(identified("image-L", None), Some(&"x".repeat(1025))).is_err());
+    assert_eq!(staged_count(&c), before, "a refused dictionary must not stay staged");
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn an_identity_needs_parser_identity_to_mean_anything() {
+    let (dir, manager) = setup();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("only.json");
+    std::fs::write(&path, dictionary("image-A")).unwrap();
+    let config = ParserConfig {
+        parser_type: "zephyr-dict".into(),
+        database: Some(path.display().to_string().into()),
+        ..Default::default()
+    };
+    let (control, _runtime) = DictionaryControl::new("UART_A", &config, manager).unwrap();
+    assert!(control.stage_catalog(&dictionary("image-B"), Some("bbbbbbbb")).unwrap_err().contains("not configured"));
+    // Without an identity, staging is as it always was.
+    assert!(control.stage_catalog(&dictionary("image-B"), None).unwrap().identity.is_none());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn an_armed_matcher_goes_first_and_the_catalog_resumes_when_it_is_done() {
+    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa")), ("b.json", "image-B", Some("bbbbbbbb"))]);
+    let control = c.control.clone();
+    let json = identified("image-C", None);
+    let task = tokio::spawn(async move { control.stage_with_regex(&json, Some("^RAW-READY:C$")).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task).await.unwrap();
+    assert!(c.control.status().armed.is_some());
+
+    // While armed, an identity line is only text: the catalog waits.
+    let lines = c.identity_line("bbbbbbbb");
+    assert!(!contains(&lines, "firmware identity"), "{lines:?}");
+    assert_eq!(c.control.status().generation, 0);
+
+    // The armed line fires, the matcher is gone, and the catalog follows again.
+    let lines = c.feed(b"\r\nRAW-READY:C\r\n");
+    assert!(contains(&lines, "auto-activated by raw UART anchor"), "{lines:?}");
+    assert!(c.control.status().armed.is_none());
+    assert!(contains(&c.identity_line("bbbbbbbb"), "switched to it"));
+    std::fs::remove_dir_all(c.dir).ok();
+}

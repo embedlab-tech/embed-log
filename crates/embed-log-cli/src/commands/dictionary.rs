@@ -26,9 +26,14 @@ pub(crate) struct DictionaryArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum DictionaryCommand {
-    /// Upload a dictionary, optionally arming activation on a raw UART line.
+    /// Add a dictionary to the source's catalog (what Auto follows). `--identity` names its
+    /// firmware identity when the dictionary has no `parser.identity.db_field` of its own.
     Stage {
         database: PathBuf,
+        #[arg(long, conflicts_with = "activate_on_regex")]
+        identity: Option<String>,
+        /// Deprecated: arm activation on one raw UART line. Use `parser.identity` and stage
+        /// the dictionary instead.
         #[arg(long)]
         activate_on_regex: Option<String>,
     },
@@ -155,6 +160,7 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
     let mut request = match &args.command {
         DictionaryCommand::Stage {
             database,
+            identity,
             activate_on_regex,
         } => {
             let bytes =
@@ -166,6 +172,9 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
             let mut request = json!({"type": "dictionary.stage", "dictionary_json": String::from_utf8(bytes).context("dictionary must be UTF-8")?});
             if let Some(pattern) = activate_on_regex {
                 request["activate_on_regex"] = json!(pattern);
+            }
+            if let Some(identity) = identity {
+                request["identity"] = json!(identity);
             }
             request
         }
@@ -211,6 +220,9 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
             .and_then(|v| v.as_str())
             .unwrap_or("dictionary command failed")
     );
+    if let Some(warning) = response.get("warning").and_then(|v| v.as_str()) {
+        eprintln!("warning: {warning}");
+    }
     if args.json {
         println!("{}", serde_json::to_string(&response)?);
     } else {
@@ -228,6 +240,18 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: DictionaryArgs,
+    }
+
+    #[test]
+    fn stage_accepts_an_identity_but_not_together_with_a_raw_line_regex() {
+        let stage = |extra: &[&str]| {
+            let mut argv = vec!["dictionary", "--source", "UART_A", "stage", "target.json"];
+            argv.extend(extra);
+            Cli::try_parse_from(argv).map(|cli| cli.args)
+        };
+        let args = stage(&["--identity", "abc"]).unwrap();
+        assert!(matches!(args.command, DictionaryCommand::Stage { identity: Some(i), .. } if i == "abc"));
+        assert!(stage(&["--identity", "abc", "--activate-on-regex", "^x$"]).is_err());
     }
 
     #[test]

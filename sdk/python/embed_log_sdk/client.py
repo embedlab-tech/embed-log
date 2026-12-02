@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from collections import deque
 from pathlib import Path
 from typing import Deque, Generator, Optional
@@ -206,18 +207,27 @@ class EmbedLogClient:
 
     def stage_dictionary(
         self, source_id: str, database: str | Path, activate_on_regex: str | None = None,
+        identity: str | None = None,
     ) -> dict:
-        """Upload a DB; optionally arm activation on an actual raw UART line.
+        """Upload a DB into the source's catalog, which Auto follows (parser.identity).
 
         Uploads exact UTF-8 file bytes; returned dictionary_id is their SHA256.
         Enables raw UART capture for this source from the next received bytes.
-        activate_on_regex is matched before dictionary decoding, without CR/LF.
+        identity names the firmware identity of a DB that has no identity field of its own.
+        activate_on_regex (deprecated, use parser.identity) arms activation on one raw
+        UART line, matched before dictionary decoding, without CR/LF.
         """
         self.assert_writable(source_id)
         dictionary_json = Path(database).read_bytes().decode("utf-8")
         extra = {"source_id": source_id, "dictionary_json": dictionary_json}
         if activate_on_regex is not None:
+            warnings.warn(
+                "activate_on_regex is deprecated: configure parser.identity and stage the "
+                "dictionary (optionally with identity=...) instead",
+                DeprecationWarning, stacklevel=2)
             extra["activate_on_regex"] = activate_on_regex
+        if identity is not None:
+            extra["identity"] = identity
         return self._send_and_wait(
             f"dictionary-{time.time_ns()}", "dictionary.stage", "dictionary.stage.result",
             extra=extra,

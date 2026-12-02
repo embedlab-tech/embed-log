@@ -94,8 +94,13 @@ another dictionary, switches to it at once. `status` reports `selection` (`auto`
 `identity: {last_seen, matched_dictionary_id, generation, at}` and `identity` on every entry's
 `dictionary`. In Auto, Reload and `parser.watch` do not apply: a changed file does not mean the
 device runs new firmware. Raw capture is on from startup, since the history of a switch records
-the raw offset. The catalog is the configured entries; files added to a folder later need a
-restart.
+the raw offset.
+
+The catalog is every staged dictionary of the source: the configured entries and whatever is
+uploaded with `dictionary.stage`. An uploaded dictionary is followed like a file: the identity
+comes from `identity.db_field` or from `stage --identity`, and the pane names it `uploaded #<id>`.
+Staging does not activate and does not change the selection. A dictionary that would give an
+identity already carried by another one is refused. Files added to a folder later need a restart.
 
 ### Reload after a rebuild
 
@@ -197,7 +202,13 @@ or `build_id` alone does not uniquely bind a dictionary to a firmware image.
 Limits: 8 MiB per upload, 64 MiB staged per source for the process lifetime.
 Invalid uploads leave the active parser unchanged. Plain staging does not activate.
 
-## Optional raw UART anchor
+## Optional raw UART anchor (deprecated)
+
+> **Deprecated.** With `parser.identity`, stage the dictionary instead (`stage --identity ...` or
+> a dictionary carrying `identity.db_field`) and let Auto follow the device. That also handles
+> reboots, rollback and a same-image boot, which a one-shot anchor does not. The anchor keeps
+> working unchanged, `stage` reports a `warning` when it is used, and it will be removed in a
+> later release. While an anchor is armed it goes first; Auto waits until it has fired.
 
 ```sh
 embed-log dictionary --instance bench --source UART_A --json stage target.json \
@@ -255,8 +266,13 @@ All requests include `id` and `source_id`. Responses echo both, set `type` to
 `<request type>.result`, and include `ok` (or `error` on failure).
 
 * `dictionary.stage`: `dictionary_json` is a JSON **string containing file text**.
-  Optional `activate_on_regex` is a string; omitted/null keeps plain staging.
-  Response `dictionary`: `{dictionary_id, build_id}`, plus boolean `armed`.
+  Optional `identity` (string, 1 to 1024 characters) names the firmware identity of a dictionary
+  without its own `identity.db_field`; it needs `parser.identity`, must agree with the field when
+  there is one, and no other dictionary of the source may carry it. Optional `activate_on_regex`
+  (deprecated, see below) is a string and cannot be combined with `identity`; omitted/null keeps
+  plain staging. Response `dictionary`: `{dictionary_id, build_id, identity}`, plus boolean `armed`
+  (and `warning` when `activate_on_regex` was used).
+* `dictionary.auto`: `expected_generation` required. Back to Auto; see "Following the firmware".
 * `dictionary.status`: response `status`: `{source_id, generation, parser_type,
   dictionary, raw_file, raw_offset, raw_error, configured, armed}`. Initial generation is 0.
   `configured` contains `{path, dictionary, error}` for each YAML entry; unavailable
