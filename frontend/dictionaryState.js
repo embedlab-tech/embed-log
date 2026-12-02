@@ -18,16 +18,13 @@ export function activeIndexOf(status) {
     return id ? status.configured.findIndex(item => item.dictionary?.dictionary_id === id) : -1;
 }
 
-// The newest listed build, when it is newer than the active one. Superseded entries are old
-// builds kept for the device, never "newer".
-export function newerBuildInFolder(status) {
-    const stamp = item => Date.parse(item?.built_at);
+// The file of the active entry was rebuilt: it holds another build now, and this entry is the
+// earlier one, kept because the device runs it. Builds in other folders are other products or
+// branches, not newer builds of this one, so only the same file counts.
+export function rebuiltFile(status) {
     const active = status.configured[activeIndexOf(status)];
-    if (!active || Number.isNaN(stamp(active))) return null;
-    const newest = status.configured
-        .filter(item => !item.superseded && item.dictionary)
-        .reduce((best, item) => (stamp(item) > stamp(best) ? item : best), active);
-    return stamp(newest) > stamp(active) ? newest : null;
+    if (!active?.superseded) return null;
+    return status.configured.find(item => !item.superseded && item.dictionary && item.path === active.path) ?? null;
 }
 
 // The pill, the line below the bar, and whether the active file changed under a pinned choice.
@@ -40,7 +37,7 @@ export function dictionaryState(status, { available = true, pending = false, not
     const changed = !!(activeItem?.changed_on_disk || activeItem?.superseded) && available && !pending && selection !== 'auto';
     const matched = selection === 'auto' && !!identity?.matched_dictionary_id && identity.matched_dictionary_id === activeId;
     const unknown = selection === 'auto' && !!identity?.last_seen && !identity.matched_dictionary_id;
-    const newer = matched && discovery ? newerBuildInFolder(status) : null;
+    const rebuilt = matched ? rebuiltFile(status) : null;
 
     let state = ['', ''];
     if (!available) state = ['unavailable', 'Status unavailable'];
@@ -49,7 +46,7 @@ export function dictionaryState(status, { available = true, pending = false, not
     else if (note) state = ['ok', note];
     else if (selection === 'pinned') state = ['auto', 'Pinned'];
     else if (unknown) state = ['bad', 'Unknown build'];
-    else if (newer) state = ['stale', 'Newer build in folder'];
+    else if (rebuilt) state = ['stale', 'Newer build of this file'];
     else if (matched) state = ['ok', 'Verified · matches device'];
     else if (selection === 'auto' || discovery) state = ['stale', 'Not verified'];
     else if (activeItem && status.watch) state = ['auto', 'Auto-reload on'];
@@ -59,7 +56,7 @@ export function dictionaryState(status, { available = true, pending = false, not
     if (selection === 'auto') {
         if (unknown) advice = `Firmware identity …${identity.last_seen.slice(-12)} is not in the catalog. Still decoding with ${decoding}.`;
         else if (!identity?.last_seen) advice = 'No identity line seen on this UART yet. Choose a dictionary if the output looks wrong.';
-        else if (newer) advice = `${shortName(newer.path, status.configured)} is a newer build than the one the device runs (${decoding}).`;
+        else if (rebuilt) advice = `${decoding} was rebuilt since. The device still runs the earlier build.`;
     }
     return { state, advice, changed, activeItem };
 }

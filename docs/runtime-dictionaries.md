@@ -110,8 +110,8 @@ The selection is not kept across a restart: a source with `parser.identity` star
 with the newest build of a folder (or the first entry) active until the device sends its identity.
 
 The bar shows the state in one pill: `Pinned`; in Auto `Verified · matches device` when the device's
-identity belongs to the active dictionary, `Newer build in folder` when it does but the folder holds
-a newer build, `Unknown build` when nothing carries the identity, and `Not verified` while none was
+identity belongs to the active dictionary, `Newer build of this file` when it does but the file was
+rebuilt since (builds in other folders are other products or branches, never "newer"), `Unknown build` when nothing carries the identity, and `Not verified` while none was
 seen (or for a folder without `parser.identity`). For a pinned or fixed file it shows `File changed`
 once a rebuild replaced it. The selector lists the catalog, the entry that carries the device's
 identity first (`✓ matches device`), and **Auto** / **Back to auto** above it.

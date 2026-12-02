@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { activeIndexOf, dictionaryState, newerBuildInFolder, shortName } from '../../frontend/dictionaryState.js';
+import { activeIndexOf, dictionaryState, rebuiltFile, shortName } from '../../frontend/dictionaryState.js';
 
 const entry = (name, built, extra = {}) => ({
     path: `/work/build/${name}/zephyr/log_dictionary.json`,
@@ -59,22 +59,31 @@ test('Auto: nothing seen yet is not verified', () => {
     assert.match(advice, /No identity line seen/);
 });
 
-test('Auto: a newer build in the folder is noticed only once the device build is known', () => {
+test('Auto: a build in another folder is another build, never a newer one of this', () => {
+    // app-new is the most recent file, but it is not a rebuild of app-dev.
     const status = folder({ active: 1, seen: 'ident-app-dev', matched: 'id-app-dev' });
-    assert.equal(newerBuildInFolder(status).path, status.configured[0].path);
-    const { state, advice } = dictionaryState(status);
-    assert.deepEqual(state, ['stale', 'Newer build in folder']);
-    assert.match(advice, /app-new\/log_dictionary\.json is a newer build/);
-    // Nothing seen: no claim about what the device runs.
-    assert.equal(pill(folder({ active: 1 })), 'Not verified');
-    // The newest build is the one running.
-    assert.equal(newerBuildInFolder(folder({ active: 0 })), null);
+    assert.equal(rebuiltFile(status), null);
+    assert.deepEqual(dictionaryState(status).state, ['ok', 'Verified · matches device']);
 });
 
-test('a superseded entry is an old build kept for the device and never counts as newer', () => {
+test('Auto: the file of the running build was rebuilt', () => {
+    // The device runs the earlier build, kept as a superseded entry; the same path holds a newer one.
     const status = folder({ active: 1, seen: 'ident-app-dev', matched: 'id-app-dev' });
-    status.configured[0].superseded = true;
-    assert.equal(newerBuildInFolder(status), null);
+    status.configured[1].superseded = true;
+    status.configured.push(entry('app-dev', '2026-12-02T13:00:00Z', { dictionary: { dictionary_id: 'id-app-dev-2', identity: 'ident-app-dev-2' } }));
+    assert.equal(rebuiltFile(status).dictionary.dictionary_id, 'id-app-dev-2');
+    const { state, advice } = dictionaryState(status);
+    assert.deepEqual(state, ['stale', 'Newer build of this file']);
+    assert.match(advice, /app-dev\/log_dictionary\.json was rebuilt since/);
+    // Nothing seen: no claim about what the device runs.
+    status.identity = { last_seen: null, matched_dictionary_id: null };
+    assert.equal(pill(status), 'Not verified');
+});
+
+test('a superseded entry whose file is gone has no newer build', () => {
+    const status = folder({ active: 1, seen: 'ident-app-dev', matched: 'id-app-dev' });
+    status.configured[1].superseded = true;
+    assert.equal(rebuiltFile(status), null);
     assert.equal(pill(status), 'Verified · matches device');
 });
 
