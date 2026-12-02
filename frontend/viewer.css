@@ -31,7 +31,8 @@
     box-shadow: 0 6px 18px rgba(0, 0, 0, .25); font-size: 11px;
 }
 .dd-menu[hidden] { display: none; }
-.dd-option { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px 5px 22px; border-radius: 4px; cursor: pointer; position: relative; }
+/* role="option": the dictionary list leaves room for the check mark; the later generic .dd-option rule below must not take that padding away. */
+.dd-option[role="option"] { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px 5px 22px; border-radius: 4px; cursor: pointer; position: relative; }
 .dd-option:hover, .dd-option:focus { background: var(--selection); outline: none; }
 .dd-option[aria-selected="true"]::before { content: "✓"; position: absolute; left: 7px; color: var(--accent); }
 .dd-option[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }

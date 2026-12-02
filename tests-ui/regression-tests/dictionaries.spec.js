@@ -272,3 +272,16 @@ test('an open dictionary list survives status refreshes of another UART', async 
   await expect(menu).toBeVisible();
   await expect(trigger).toHaveAttribute('aria-expanded', 'true');
 });
+
+test('the check mark of the selected dictionary does not cover its name', async ({ page }) => {
+  await setup(page, 1);
+  await page.getByLabel('Dictionary for SENSOR_A', { exact: true }).click();
+  const option = page.locator('#pane-SENSOR_A .dd-option[aria-selected="true"]');
+  await expect(option).toBeVisible();
+  // The generic .dd-option rule of the other dropdowns comes later in the CSS and must not win.
+  await expect(option).toHaveCSS('padding-left', '22px');
+  const mark = await option.evaluate(el => parseFloat(getComputedStyle(el, '::before').left));
+  const name = await option.locator('.dd-option-name').evaluate(el => el.getBoundingClientRect().left);
+  const box = await option.evaluate(el => el.getBoundingClientRect().left);
+  expect(name - box).toBeGreaterThan(mark + 8); // the name starts after the check mark
+});
