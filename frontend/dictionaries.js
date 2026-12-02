@@ -198,7 +198,7 @@ function fillMenu(menu, status, activeId, activeIndex) {
         if (catalog) {
             // One line: the build, and on the right when it was built and whether it is the device's.
             const right = item.error ? 'unavailable'
-                : [item.superseded && 'old', shortTime(item.built_at), matches(item) && '✓'].filter(Boolean).join(' · ');
+                : [item.superseded && 'old', shortTime(item.built_at)].filter(Boolean).join(' · ');
             add(String(index), entryName(item.path, status.configured), right, '', { disabled: !!item.error, tip });
             return;
         }

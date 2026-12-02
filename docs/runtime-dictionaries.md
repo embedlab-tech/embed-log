@@ -125,7 +125,8 @@ since (builds in other folders are other products or branches, never "newer"); `
 nothing carries the identity (the one line below the bar says which); `Not verified`: no identity
 seen yet, or a folder without `parser.identity`. For a pinned or fixed file `File changed` appears
 once a rebuild replaced it. The selector lists one build per line with its time, `old` for an
-entry whose file was rebuilt and `✓` for the one that carries the device's identity (first), and
+entry whose file was rebuilt; the one that carries the device's identity is listed first, and the
+selected one has a check mark on the left, and
 **Auto** / **Back to auto** above them; paths and build ids are tooltips.
 
 The catalog is every dictionary of the source: the configured entries and whatever is
