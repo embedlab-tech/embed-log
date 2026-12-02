@@ -29,6 +29,23 @@ const pill = (status, options) => dictionaryState(status, options).state[1];
 // [kind, text] of the pill; its third part is a tooltip.
 const kindAndText = (status, options) => dictionaryState(status, options).state.slice(0, 2);
 
+test('builds with the same file name and the same folder name are told apart by the next folder up', () => {
+    // The real layout of GWLP build outputs: the folder above zephyr is the app, "gwl", in both.
+    const ws = '/work/gwlp/';
+    const all = [
+        'build_output/lnk121_inside@52-9205/gwl/zephyr/log_dictionary.json',
+        'build_output/gwl_rfid@52-9201/nrf5340/cpuapp/gwl/zephyr/log_dictionary.json',
+        'build_output/inside-6062/zephyr/log_dictionary.json',
+        'twister-samples/x/products/gwl/tsart.controller.development/zephyr/log_dictionary.json',
+    ].map(path => ({ path: ws + path }));
+    assert.deepEqual(all.map(item => entryName(item.path, all)), [
+        'lnk121_inside@52-9205/gwl', 'cpuapp/gwl', 'inside-6062', 'tsart.controller.development',
+    ]);
+    // Two entries for one file (a rebuilt file keeps its earlier build) are not told apart by name.
+    const rebuilt = [{ path: ws + 'a/zephyr/log_dictionary.json' }, { path: ws + 'a/zephyr/log_dictionary.json' }, { path: ws + 'b/zephyr/log_dictionary.json' }];
+    assert.deepEqual(rebuilt.map(item => entryName(item.path, rebuilt)), ['a', 'a', 'b']);
+});
+
 test('a build is named by its folder when every file has the same name, else by its file', () => {
     const configured = folder().configured;
     assert.equal(entryName(configured[0].path, configured), 'app-new');

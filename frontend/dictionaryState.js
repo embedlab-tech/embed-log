@@ -11,12 +11,26 @@ export function shortName(path, all) {
     return clash && parts.length > 1 ? parts.slice(-2).join('/') : basename(path);
 }
 
-// What to call a build in a list of many: the file name, or, when every file has the same name (a
-// folder of builds), the build folder. The Zephyr folder holding the file is not a name.
+// What to call a build in a list of many: the shortest tail of its path that no other entry has.
+// When every file has the same name (a folder of builds) the name of the file says nothing, so the
+// tail is made of folders; the Zephyr folder that holds the file is not one of them.
+// `build_output/inside/gwl/zephyr/log_dictionary.json` and `build_output/outside/cpuapp/gwl/zephyr/...`
+// are "inside/gwl" and "cpuapp/gwl", not both "gwl".
 export function entryName(path, all) {
-    const parts = path.split(/[\\/]/).filter(Boolean).filter((part, i, list) => !(part === 'zephyr' && i === list.length - 2 && list.length > 2));
-    const same = all.length > 1 && all.every(other => basename(other.path) === basename(path));
-    return same && parts.length > 1 ? parts[parts.length - 2] : basename(path);
+    const sameFile = all.length > 1 && all.every(other => basename(other.path) === basename(path));
+    const parts = from => {
+        const list = from.split(/[\\/]/).filter(Boolean);
+        const file = list.pop();
+        if (list[list.length - 1] === 'zephyr' && list.length > 1) list.pop();
+        return sameFile ? list : [...list, file];
+    };
+    const mine = parts(path);
+    const others = all.filter(other => other.path !== path).map(other => parts(other.path));
+    for (let size = 1; size <= mine.length; size++) {
+        const name = mine.slice(-size).join('/');
+        if (!others.some(other => other.slice(-size).join('/') === name)) return name;
+    }
+    return mine.slice(-1)[0] ?? basename(path);
 }
 
 // Which configured entry is active. Older servers do not send active_index.

@@ -741,3 +741,43 @@ fn the_background_scan_leaves_a_file_that_is_still_being_written_for_the_next_sc
     assert_eq!(names(&c).len(), 2);
     std::fs::remove_dir_all(c.dir).ok();
 }
+
+fn row(path: &str) -> ConfiguredDictionary {
+    ConfiguredDictionary {
+        path: path.into(),
+        dictionary: None,
+        error: None,
+        changed_on_disk: false,
+        superseded: false,
+        built_at: None,
+        stamp: None,
+    }
+}
+
+#[test]
+fn builds_with_the_same_file_and_folder_name_are_told_apart_in_the_log_lines() {
+    // The layout of real build outputs: the folder above zephyr is the app, `gwl`, in both.
+    let all: Vec<_> = [
+        "/ws/build_output/lnk121_inside@52-9205/gwl/zephyr/log_dictionary.json",
+        "/ws/build_output/gwl_rfid@52-9201/nrf5340/cpuapp/gwl/zephyr/log_dictionary.json",
+        "/ws/build_output/inside-6062/zephyr/log_dictionary.json",
+    ]
+    .iter()
+    .map(|p| row(p))
+    .collect();
+    let labels: Vec<_> = all.iter().map(|r| entry_label(&r.path, &all)).collect();
+    assert_eq!(
+        labels,
+        ["lnk121_inside@52-9205/gwl", "cpuapp/gwl", "inside-6062"]
+    );
+    // Different file names are the name; one file is one entry however many builds it held.
+    let named = [row("/x/a.json"), row("/x/b.json")];
+    assert_eq!(entry_label("/x/a.json", &named), "a.json");
+    let twice = [
+        row("/x/zephyr/log_dictionary.json"),
+        row("/x/zephyr/log_dictionary.json"),
+        row("/y/log_dictionary.json"),
+    ];
+    assert_eq!(entry_label("/x/zephyr/log_dictionary.json", &twice), "x");
+    assert_eq!(entry_label("/only.json", &[row("/only.json")]), "only.json");
+}

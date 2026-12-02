@@ -1401,7 +1401,7 @@ impl DictionaryRuntime {
             .active_index
             .and_then(|i| status.configured.get(i))
             .map_or("the active dictionary".to_string(), |c| {
-                entry_label(&c.path)
+                entry_label(&c.path, &status.configured)
             });
         let [id] = ids.as_slice() else {
             self.control.record_identity(token, None);
@@ -1420,7 +1420,7 @@ impl DictionaryRuntime {
         });
         let label = index.map_or_else(
             || format!("uploaded #{}", &id[..id.len().min(8)]),
-            |i| entry_label(&status.configured[i].path),
+            |i| entry_label(&status.configured[i].path, &status.configured),
         );
         if !self.control.auto.load(Ordering::Acquire) {
             // Pinned by hand: remember what the device runs, so Back to auto knows it.
@@ -1489,13 +1489,43 @@ impl DictionaryRuntime {
     }
 }
 
-/// `folder/file.json`: enough to tell builds apart in one line.
-fn entry_label(path: &str) -> String {
-    let mut parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-    if parts.len() > 2 && parts[parts.len() - 2] == "zephyr" {
-        parts.remove(parts.len() - 2); // the build folder is the useful name
-    }
-    parts[parts.len().saturating_sub(2)..].join("/")
+/// What to call a catalog entry in one line: the shortest tail of its path that no other entry has.
+/// When every file has the same name (a folder of builds) the folders carry the meaning, and the
+/// Zephyr folder that holds the file is not one of them: `outside/cpuapp/gwl/zephyr/log_dictionary.json`
+/// and `inside/gwl/zephyr/log_dictionary.json` are `cpuapp/gwl` and `inside/gwl`, not both `gwl`.
+fn entry_label(path: &str, all: &[ConfiguredDictionary]) -> String {
+    let file = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string();
+    let same_file = all.len() > 1 && all.iter().all(|c| file(&c.path) == file(path));
+    let parts = |p: &str| -> Vec<String> {
+        let mut list: Vec<String> = p
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let name = list.pop().unwrap_or_default();
+        if list.len() > 1 && list.last().map(String::as_str) == Some("zephyr") {
+            list.pop();
+        }
+        if !same_file {
+            list.push(name);
+        }
+        list
+    };
+    let mine = parts(path);
+    let others: Vec<Vec<String>> = all
+        .iter()
+        .filter(|c| c.path != path)
+        .map(|c| parts(&c.path))
+        .collect();
+    let tail = |list: &[String], size: usize| list[list.len().saturating_sub(size)..].join("/");
+    (1..=mine.len())
+        .find(|&size| {
+            !others
+                .iter()
+                .any(|other| tail(other, size) == tail(&mine, size))
+        })
+        .map(|size| tail(&mine, size))
+        .unwrap_or_else(|| mine.last().cloned().unwrap_or_else(|| file(path)))
 }
 
 /// The end of an identity: the start is usually a fixed prefix.
