@@ -875,7 +875,22 @@ impl DictionaryControl {
                 }
                 self.set_matched(Some(id));
             }
-            _ => self.set_matched(None), // unknown or ambiguous: nothing is chosen for the device
+            _ => {
+                // Unknown or ambiguous: nothing is chosen for the device, but Auto still decodes
+                // with the binary parser, not with a HEX one picked by hand.
+                if wrong_parser {
+                    if let Some(active) = status.dictionary.as_ref() {
+                        self.queue_update(
+                            &active.dictionary_id,
+                            AUTO_PARSER_TYPE,
+                            expected_generation,
+                            None,
+                        )
+                        .await?;
+                    }
+                }
+                self.set_matched(None)
+            }
         }
         self.set_selection(true);
         Ok(self.status())
@@ -1305,8 +1320,9 @@ impl DictionaryRuntime {
             let same = status.dictionary.as_ref() == Some(&update.info)
                 && status.parser_type == update.config.parser_type;
             if update.arm.is_none() && same {
-                // A stale confirmation still succeeds, but must not flush a half-seen marker.
-                if status.generation == update.expected_generation {
+                // A stale confirmation still succeeds, and so does one that changes nothing: only
+                // disarming a matcher ends a line, a half-seen identity marker must survive.
+                if status.generation == update.expected_generation && self.armed.is_some() {
                     lines.extend(self.reset_anchor(parser));
                     self.armed = None;
                     self.control.status.lock().unwrap().armed = None;
@@ -1569,7 +1585,8 @@ impl DictionaryRuntime {
                 "[dictionary: firmware identity {short} → {label}; pinned, not switching]"
             )];
         }
-        if active == Some(id.as_str()) {
+        // Active but decoded with another parser type (a HEX one picked by hand): not "already".
+        if active == Some(id.as_str()) && status.parser_type == AUTO_PARSER_TYPE {
             self.control.record_identity(token, Some(&id));
             return vec![format!(
                 "[dictionary: firmware identity {short} → {label}; already active]"
@@ -1624,7 +1641,13 @@ impl DictionaryRuntime {
 
     pub fn on_idle(&mut self, parser: &mut Box<dyn StreamParser>, idle: Duration) -> Vec<String> {
         let mut lines = self.expire_anchor(parser);
-        if self.scanning() && !self.scan.pending.is_empty() && idle >= ANCHOR_IDLE_FLUSH {
+        // Only the identity scanner gives up early; an armed `activate_on_regex` keeps waiting
+        // for the rest of its line for ANCHOR_LINE_TIMEOUT, as it always did.
+        if self.armed.is_none()
+            && self.scanning()
+            && !self.scan.pending.is_empty()
+            && idle >= ANCHOR_IDLE_FLUSH
+        {
             lines.extend(self.reset_anchor(parser));
             self.scan.give_up();
         }

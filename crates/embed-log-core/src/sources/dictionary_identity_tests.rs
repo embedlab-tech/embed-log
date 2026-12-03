@@ -1189,3 +1189,117 @@ fn a_folder_of_broken_files_still_follows_the_device_once_a_file_is_fixed() {
     assert!(c.decoded().iter().any(|l| l.ends_with("image-A")));
     std::fs::remove_dir_all(c.dir).ok();
 }
+
+// ---- review follow-ups ----
+
+/// `record()` with `data` appended as the record's extra (hexdump) section.
+fn record_with_data(data: &[u8]) -> Vec<u8> {
+    let mut bytes = record();
+    bytes[4..6].copy_from_slice(&(data.len() as u16).to_le_bytes());
+    bytes.extend(data);
+    bytes
+}
+
+#[test]
+fn a_record_ending_in_what_looks_like_a_line_start_is_not_lost_when_the_uart_goes_quiet() {
+    for with_identity in [false, true] {
+        let mut c = folder(&[("a.json", "image-A", "aaaaaaaa", 10)], with_identity);
+        let mut lines = c.feed(&record_with_data(b"\x01\x02\nABC"));
+        for secs in [1, 2, 3, 5, 7] {
+            lines.extend(c.runtime.on_idle(&mut c.parser, Duration::from_secs(secs)));
+        }
+        assert!(
+            lines.iter().any(|l| l.ends_with("image-A")),
+            "identity {with_identity}: {lines:?}"
+        );
+        std::fs::remove_dir_all(c.dir).ok();
+    }
+}
+
+#[tokio::test]
+async fn an_armed_marker_split_by_more_than_a_second_still_fires() {
+    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
+    let control = c.control.clone();
+    let json = identified("image-C", None);
+    let task = tokio::spawn(async move { control.stage_with_regex(&json, Some("^SWITCH$")).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
+    c.feed(b"\r\nSWI");
+    c.runtime.on_idle(&mut c.parser, Duration::from_secs(2));
+    let lines = c.feed(b"TCH\r\n");
+    assert!(
+        contains(&lines, "auto-activated by raw UART anchor"),
+        "{lines:?}"
+    );
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn confirming_the_active_dictionary_does_not_cut_an_identity_marker_in_flight() {
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    c.identity_line("bbbbbbbb"); // generation 1, B active, Auto
+    let status = c.control.status();
+    let (id_b, generation) = (status.dictionary.unwrap().dictionary_id, status.generation);
+    c.feed(b"\r\n@@ID:"); // the marker starts...
+
+    // ...the user pins the active B with the current generation, then goes back to Auto...
+    let (control, id) = (c.control.clone(), id_b);
+    let task = tokio::spawn(async move { control.activate(&id, "zephyr-dict", generation).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
+    let control = c.control.clone();
+    let task = tokio::spawn(async move { control.auto(generation).await });
+    apply_or_skip(&mut c, task).await.unwrap();
+
+    // ...and the marker ends: it is still seen whole.
+    let lines = c.feed(b"aaaaaaaa\r\n");
+    assert!(contains(&lines, "switched to it"), "{lines:?}");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-A")));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[tokio::test]
+async fn back_to_auto_restores_the_binary_parser_whatever_the_device_sent() {
+    let mut c = catalog(&[
+        ("a.json", "image-A", Some("aaaaaaaa")),
+        ("b.json", "image-B", Some("bbbbbbbb")),
+    ]);
+    let id_a = c.control.status().dictionary.unwrap().dictionary_id;
+    let (control, id) = (c.control.clone(), id_a);
+    let task = tokio::spawn(async move { control.activate(&id, "zephyr-dict-hex", 0).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap(); // pinned A, decoded as HEX
+    c.identity_line("cccccccc"); // unknown to the catalog
+
+    let generation = c.control.status().generation;
+    let control = c.control.clone();
+    let task = tokio::spawn(async move { control.auto(generation).await });
+    let status = apply_or_skip(&mut c, task).await.unwrap();
+    assert_eq!(
+        (status.selection, status.parser_type.as_str()),
+        (Some("auto"), "zephyr-dict")
+    );
+    c.identity_line("aaaaaaaa");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-A")));
+
+    // Even when the identity matches the active dictionary, a HEX parser is not "already active".
+    let id_a = c.control.status().dictionary.unwrap().dictionary_id;
+    let generation = c.control.status().generation;
+    let (control, id) = (c.control.clone(), id_a);
+    let task =
+        tokio::spawn(async move { control.activate(&id, "zephyr-dict-hex", generation).await });
+    apply(&mut c.runtime, &mut c.parser, &mut c.config, task)
+        .await
+        .unwrap();
+    c.control.set_selection(true);
+    let lines = c.identity_line("aaaaaaaa");
+    assert!(contains(&lines, "switched to it"), "{lines:?}");
+    assert_eq!(c.control.status().parser_type, "zephyr-dict");
+    std::fs::remove_dir_all(c.dir).ok();
+}
