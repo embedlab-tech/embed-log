@@ -26,9 +26,14 @@ pub(crate) struct DictionaryArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum DictionaryCommand {
-    /// Upload a dictionary, optionally arming activation on a raw UART line.
+    /// Add a dictionary to the source's catalog (what Auto follows). `--identity` names its
+    /// firmware identity when the dictionary has no `parser.identity.db_field` of its own.
     Stage {
         database: PathBuf,
+        #[arg(long, conflicts_with = "activate_on_regex")]
+        identity: Option<String>,
+        /// Deprecated: arm activation on one raw UART line. Use `parser.identity` and stage
+        /// the dictionary instead.
         #[arg(long)]
         activate_on_regex: Option<String>,
     },
@@ -43,6 +48,15 @@ pub(crate) enum DictionaryCommand {
     /// Re-read the configured file behind the active dictionary and activate it,
     /// for example after rebuilding the firmware. Keeps the old one on failure.
     Reload {
+        /// Fails if the source changed dictionary since this generation.
+        /// Defaults to the generation reported by the daemon right now.
+        #[arg(long)]
+        expected_generation: Option<u64>,
+    },
+    /// Follow the firmware again: the identity the device sends decides (needs
+    /// `parser.identity`). Undoes a dictionary chosen by hand; if the last identity seen belongs to
+    /// another dictionary than the active one, switches to it at once.
+    Auto {
         /// Fails if the source changed dictionary since this generation.
         /// Defaults to the generation reported by the daemon right now.
         #[arg(long)]
@@ -155,6 +169,7 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
     let mut request = match &args.command {
         DictionaryCommand::Stage {
             database,
+            identity,
             activate_on_regex,
         } => {
             let bytes =
@@ -166,6 +181,9 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
             let mut request = json!({"type": "dictionary.stage", "dictionary_json": String::from_utf8(bytes).context("dictionary must be UTF-8")?});
             if let Some(pattern) = activate_on_regex {
                 request["activate_on_regex"] = json!(pattern);
+            }
+            if let Some(identity) = identity {
+                request["identity"] = json!(identity);
             }
             request
         }
@@ -179,13 +197,19 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
         DictionaryCommand::Reload {
             expected_generation,
         } => json!({"type": "dictionary.reload", "expected_generation": expected_generation}),
+        DictionaryCommand::Auto {
+            expected_generation,
+        } => json!({"type": "dictionary.auto", "expected_generation": expected_generation}),
         DictionaryCommand::Status => json!({"type": "dictionary.status"}),
         DictionaryCommand::Decode { .. } => unreachable!("handled above"),
     };
     request["source_id"] = json!(source);
     let mut client = ControlClient::connect(&endpoint).await?;
     if matches!(request["expected_generation"], serde_json::Value::Null)
-        && request["type"] == "dictionary.reload"
+        && matches!(
+            request["type"].as_str(),
+            Some("dictionary.reload" | "dictionary.auto")
+        )
     {
         let status = client
             .request(json!({"type": "dictionary.status", "source_id": args.source}))
@@ -211,6 +235,9 @@ async fn run(args: &DictionaryArgs) -> Result<()> {
             .and_then(|v| v.as_str())
             .unwrap_or("dictionary command failed")
     );
+    if let Some(warning) = response.get("warning").and_then(|v| v.as_str()) {
+        eprintln!("warning: {warning}");
+    }
     if args.json {
         println!("{}", serde_json::to_string(&response)?);
     } else {
@@ -228,6 +255,20 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: DictionaryArgs,
+    }
+
+    #[test]
+    fn stage_accepts_an_identity_but_not_together_with_a_raw_line_regex() {
+        let stage = |extra: &[&str]| {
+            let mut argv = vec!["dictionary", "--source", "UART_A", "stage", "target.json"];
+            argv.extend(extra);
+            Cli::try_parse_from(argv).map(|cli| cli.args)
+        };
+        let args = stage(&["--identity", "abc"]).unwrap();
+        assert!(
+            matches!(args.command, DictionaryCommand::Stage { identity: Some(i), .. } if i == "abc")
+        );
+        assert!(stage(&["--identity", "abc", "--activate-on-regex", "^x$"]).is_err());
     }
 
     #[test]
@@ -285,6 +326,27 @@ mod tests {
                 DictionaryCommand::Reload { expected_generation } if expected_generation == expected
             ));
         }
+    }
+
+    #[test]
+    fn auto_takes_an_optional_generation() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["dictionary", "--source", "UART_A", "auto"];
+            argv.extend(extra);
+            Cli::try_parse_from(argv).unwrap().args.command
+        };
+        assert!(matches!(
+            parse(&[]),
+            DictionaryCommand::Auto {
+                expected_generation: None
+            }
+        ));
+        assert!(matches!(
+            parse(&["--expected-generation", "4"]),
+            DictionaryCommand::Auto {
+                expected_generation: Some(4)
+            }
+        ));
     }
 
     #[test]

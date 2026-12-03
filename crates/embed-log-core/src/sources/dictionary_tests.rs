@@ -8,6 +8,8 @@ use tokio::time::timeout;
 
 #[path = "dictionary_anchor_tests.rs"]
 mod anchors;
+#[path = "dictionary_identity_tests.rs"]
+mod identity;
 
 fn session(dir: PathBuf) -> SessionManager {
     SessionManager::new(
@@ -54,6 +56,46 @@ fn record() -> Vec<u8> {
     bytes.extend([2, 0, 0, 0]);
     bytes.extend(0x1000u32.to_le_bytes());
     bytes
+}
+
+#[test]
+fn a_folder_lists_every_file_and_activates_the_first_usable_one() {
+    let (dir, manager) = setup();
+    std::fs::create_dir_all(&dir).unwrap();
+    let broken = dir.join("broken.json");
+    let usable = dir.join("usable.json");
+    std::fs::write(&broken, "not json").unwrap();
+    std::fs::write(&usable, dictionary("image-A")).unwrap();
+    let mut config = ParserConfig {
+        parser_type: "zephyr-dict".into(),
+        database: Some(crate::config::models::DictionaryPaths::Multiple(vec![
+            broken.display().to_string(),
+            usable.display().to_string(),
+        ])),
+        ..Default::default()
+    };
+
+    // A listed file must work, as before.
+    assert!(DictionaryControl::new("UART_A", &config, manager.clone()).is_err());
+
+    config.database_folder = Some(dir.display().to_string());
+    let (control, _runtime) = DictionaryControl::new("UART_A", &config, manager.clone()).unwrap();
+    let status = control.status();
+    assert_eq!(status.active_index, Some(1));
+    assert_eq!(
+        status.dictionary.as_ref().unwrap().build_id,
+        Some(serde_json::json!("image-A"))
+    );
+    assert!(status.configured[0].error.is_some() && status.configured[0].dictionary.is_none());
+    assert!(status.configured[1].built_at.is_some());
+    assert_eq!(status.discovery.unwrap().folder, dir.to_str().unwrap());
+    // Nothing identifies the firmware without parser.identity.
+    assert!(status.selection.is_none() && status.identity.is_none());
+
+    // Nothing usable at all is still an error, with the first reason.
+    std::fs::write(&usable, "also not json").unwrap();
+    assert!(DictionaryControl::new("UART_A", &config, manager).is_err());
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]

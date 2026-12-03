@@ -20,6 +20,7 @@
     display: inline-flex; align-items: center; gap: 8px; width: 270px; max-width: 100%;
     padding: 2px 8px; text-align: left;
 }
+.dictionary-control.dictionary-catalog .dd-trigger { width: 300px; }
 .dd-trigger-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
 .dd-trigger-build { color: var(--ansi-0); white-space: nowrap; }
 .dd-caret { color: var(--ansi-0); font-size: 10px; }
@@ -30,7 +31,8 @@
     box-shadow: 0 6px 18px rgba(0, 0, 0, .25); font-size: 11px;
 }
 .dd-menu[hidden] { display: none; }
-.dd-option { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px 5px 22px; border-radius: 4px; cursor: pointer; position: relative; }
+/* role="option": the dictionary list leaves room for the check mark; the later generic .dd-option rule below must not take that padding away. */
+.dd-option[role="option"] { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px 5px 22px; border-radius: 4px; cursor: pointer; position: relative; }
 .dd-option:hover, .dd-option:focus { background: var(--selection); outline: none; }
 .dd-option[aria-selected="true"]::before { content: "✓"; position: absolute; left: 7px; color: var(--accent); }
 .dd-option[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
@@ -42,6 +44,7 @@
 .dictionary-meta { color: var(--ansi-0); white-space: nowrap; }
 .dictionary-meta:empty, .dictionary-name[hidden] { display: none; }
 .dictionary-control button { font-size: 11px; padding: 1px 8px; }
+.dictionary-control button[hidden] { display: none; }
 .dictionary-control button.attention { border-color: var(--ansi-3); color: var(--ansi-3); }
 .dictionary-pill {
     border: 1px solid var(--border); border-radius: 999px; padding: 0 8px;
@@ -52,6 +55,7 @@
 .dictionary-pill[data-state="auto"] { color: var(--accent); border-color: var(--accent); }
 .dictionary-pill[data-state="stale"] { color: var(--ansi-3); border-color: var(--ansi-3); }
 .dictionary-pill[data-state="busy"] { color: var(--ansi-3); }
+.dictionary-pill[data-state="bad"] { color: var(--ansi-1); border-color: var(--ansi-1); }
 .dictionary-error { color: var(--ansi-1); }
 
 /* Bundled so the UI renders correctly even when JetBrains Mono isn't

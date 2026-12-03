@@ -1,3 +1,5 @@
+import { activeIndexOf, dictionaryState, entryName, shortName } from './dictionaryState.js';
+
 // Live per-source selection. Only the backend's acknowledged binding is displayed.
 let sources = {};
 let available = false;
@@ -28,13 +30,20 @@ function activeNote(source, status, activeItem) {
     return valid ? note.text : '';
 }
 
-const basename = path => path.split(/[\\/]/).filter(Boolean).pop() || path;
+// "built 2 Dec, 11:42" from the file's modification time; empty when the server sent none.
+function builtLabel(iso) {
+    const date = new Date(iso);
+    return iso && !Number.isNaN(date.getTime())
+        ? `built ${date.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}` : '';
+}
 
-// File name, plus the parent folder only when names would otherwise look identical.
-function shortName(path, all) {
-    const parts = path.split(/[\\/]/).filter(Boolean);
-    const clash = all.filter(other => basename(other.path) === basename(path)).length > 1;
-    return clash && parts.length > 1 ? parts.slice(-2).join('/') : basename(path);
+// "11:30" for today, "2 Dec" before: enough to tell builds apart in a list.
+function shortTime(iso) {
+    const date = new Date(iso);
+    if (!iso || Number.isNaN(date.getTime())) return '';
+    return date.toDateString() === new Date().toDateString()
+        ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : date.toLocaleDateString([], { day: 'numeric', month: 'short' });
 }
 
 const buildLabel = info => (info?.build_id != null ? `build ${info.build_id}` : '');
@@ -46,13 +55,6 @@ function activate(source, status, dictionaryId, configuredIndex) {
         dictionary_id: dictionaryId, configured_index: configuredIndex,
         expected_generation: status.generation, parser_type: status.parser_type,
     }).then(reply => reply.status);
-}
-
-// Which configured entry is active. Older servers do not send active_index.
-function activeIndexOf(status) {
-    if (Number.isInteger(status.active_index)) return status.active_index;
-    const id = status.dictionary?.dictionary_id;
-    return id ? status.configured.findIndex(item => item.dictionary?.dictionary_id === id) : -1;
 }
 
 const reload = (source, status) => control({
@@ -115,15 +117,18 @@ function createDropdown(source) {
         closeMenu();
         trigger.focus();
         const current = sources[source].dictionary;
+        const auto = option.dataset.value === 'auto';
         const index = Number(option.dataset.value);
         const entry = current.configured[index];
-        if (!entry?.dictionary || index === activeIndexOf(current)) return;
+        if (auto ? current.selection === 'auto' : (!entry?.dictionary || (index === activeIndexOf(current) && current.selection !== 'auto'))) return;
         pending.add(source);
         errors.delete(source);
         notes.delete(source);
         render(); // Keep showing the active one until the RX owner acknowledges.
         try {
-            const applied = await activate(source, current, entry.dictionary.dictionary_id, index);
+            const applied = auto
+                ? await control({ type: 'dictionary.auto', source_id: source, expected_generation: current.generation }).then(reply => reply.status)
+                : await activate(source, current, entry.dictionary.dictionary_id, index);
             sources[source].dictionary = applied;
         } catch (error) {
             errors.set(source, error.message);
@@ -176,11 +181,30 @@ function fillMenu(menu, status, activeId, activeIndex) {
         }
         menu.append(option);
     };
-    status.configured.forEach((item, index) => {
+    const discovery = status.discovery;
+    const catalog = !!(discovery || status.selection); // a folder or identity: a list of builds
+    if (status.selection) { // Auto exists where the server follows the identity the device sends.
+        const on = status.selection === 'auto';
+        add('auto', on ? 'Auto' : 'Back to auto', on ? 'on' : '', '', {
+            tip: 'The dictionary follows the firmware identity the device sends',
+        });
+    }
+    const matches = item => !!item.matches_device; // the server says which entry carries the device's identity
+    const order = status.configured.map((item, index) => index)
+        .sort((a, b) => Number(matches(status.configured[b])) - Number(matches(status.configured[a])));
+    order.forEach(index => {
+        const item = status.configured[index];
+        const tip = item.error || [item.path, buildLabel(item.dictionary), builtLabel(item.built_at)].filter(Boolean).join('\n');
+        if (catalog) {
+            // One line: the build, and on the right when it was built and whether it is the device's.
+            const right = item.error ? 'unavailable'
+                : [item.superseded && 'old', shortTime(item.built_at)].filter(Boolean).join(' · ');
+            add(String(index), entryName(item.path, status.configured), right, '', { disabled: !!item.error, tip });
+            return;
+        }
         const dir = item.path.replace(/[\\/][^\\/]*$/, '');
-        add(String(index), shortName(item.path, status.configured),
-            item.error ? 'unavailable' : buildLabel(item.dictionary), dir,
-            { disabled: !!item.error, tip: item.error || item.path });
+        add(String(index), shortName(item.path, status.configured), item.error ? 'unavailable' : buildLabel(item.dictionary), dir,
+            { disabled: !!item.error, tip });
     });
     if (activeIndex < 0) {
         add('uploaded', activeId ? 'Uploaded dictionary' : 'No active dictionary', '', activeId ? `#${activeId.slice(0, 8)}` : '');
@@ -266,16 +290,11 @@ function render() {
             row = createRow(source);
             pane.insertBefore(row, pane.querySelector('.filter-bar'));
         }
-        // A choice only exists with several configured dictionaries; Reload is always useful.
-        const multiple = status.configured.length > 1;
-        if (multiple && !row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
-        if (!multiple) {
-            const own = row.querySelector('.dictionary-choice');
-            if (own) {
-                closeMenu(own);
-                own.remove();
-            }
-        }
+        // The selector is always drawn, even for one file (#133): the bar looks the same in every configuration.
+        const discovery = status.discovery;
+        const selection = status.selection;
+        row.classList.toggle('dictionary-catalog', !!(discovery || selection)); // a build name needs a wider selector
+        if (!row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
         const activeId = status.dictionary?.dictionary_id || '';
         const activeIndex = activeIndexOf(status);
         const activeItem = activeIndex >= 0 ? status.configured[activeIndex] : undefined;
@@ -283,55 +302,54 @@ function render() {
         if (choice) {
             const trigger = choice.querySelector('.dd-trigger');
             const menu = choice.querySelector('.dd-menu');
-            const signature = JSON.stringify([status.configured, status.dictionary, status.active_index]);
+            const signature = JSON.stringify([status.configured, status.dictionary, status.active_index, status.selection]);
             if (menu.dataset.options !== signature) {
                 fillMenu(menu, status, activeId, activeIndex);
                 menu.dataset.options = signature;
             }
             trigger.dataset.value = activeIndex >= 0 ? String(activeIndex) : 'uploaded';
-            trigger.querySelector('.dd-trigger-name').textContent = activeItem
-                ? shortName(activeItem.path, status.configured) : (activeId ? 'Uploaded dictionary' : 'No dictionary');
-            trigger.querySelector('.dd-trigger-build').textContent = buildLabel(status.dictionary);
-            trigger.title = activeItem?.path || activeId;
+            const catalog = !!(discovery || selection);
+            const label = activeItem ? (catalog ? entryName : shortName)(activeItem.path, status.configured)
+                : (activeId ? 'Uploaded dictionary' : 'No dictionary');
+            trigger.querySelector('.dd-trigger-name').textContent = (selection === 'auto' ? 'Auto → ' : '') + label;
+            // A catalog names the build; its time and details are in the tooltip and the list.
+            trigger.querySelector('.dd-trigger-build').textContent = catalog ? '' : buildLabel(status.dictionary);
+            trigger.title = [activeItem?.path || activeId, buildLabel(status.dictionary), builtLabel(activeItem?.built_at)].filter(Boolean).join('\n');
             trigger.disabled = !available || pending.has(source);
             if (trigger.disabled) closeMenu(choice);
         }
 
         // Name and details of the dictionary that is decoding right now.
         const name = row.querySelector('.dictionary-name');
-        name.hidden = multiple; // the selector already shows the name
+        name.hidden = true; // the selector already shows the name
         name.textContent = activeItem ? shortName(activeItem.path, status.configured)
             : (activeId ? 'Uploaded dictionary' : 'No dictionary');
         name.title = activeItem?.path || activeId;
         // The selector's options already carry the build; do not repeat it next to them.
-        const details = [multiple ? '' : buildLabel(status.dictionary), activeId && `#${activeId.slice(0, 8)}`].filter(Boolean);
+        const details = (discovery || selection) ? [] : [activeId && `#${activeId.slice(0, 8)}`].filter(Boolean);
         const meta = row.querySelector('.dictionary-meta');
         meta.textContent = available ? details.join(' · ') : '';
         meta.title = activeId ? `${activeItem?.path || 'uploaded'}\nsha256 ${activeId}` : '';
 
         const button = row.querySelector('.dictionary-reload');
         const fromFile = !!activeItem;
+        button.hidden = selection === 'auto'; // a changed file is no reason to switch: the device decides
         button.disabled = !available || pending.has(source) || !fromFile;
         button.title = fromFile
-            ? 'Re-read the active dictionary file, e.g. after rebuilding the firmware'
-            : 'The active dictionary was uploaded, not read from a file';
+                ? 'Re-read the active dictionary file, e.g. after rebuilding the firmware'
+                : 'The active dictionary was uploaded, not read from a file';
 
         // One state pill: what the user needs to know about the file right now.
-        const changed = !!activeItem?.changed_on_disk && available && !pending.has(source);
         const note = pending.has(source) ? '' : activeNote(source, status, activeItem);
-        let state = ['', ''];
-        if (!available) state = ['unavailable', 'Status unavailable'];
-        else if (pending.has(source)) state = ['busy', 'Updating…'];
-        else if (changed) state = status.watch ? ['busy', 'File changed · reloading…'] : ['stale', 'File changed — reload to use it'];
-        else if (note) state = ['ok', note];
-        else if (activeItem && status.watch) state = ['auto', 'Auto-reload on'];
+        const { state, advice, changed } = dictionaryState(status, { available, pending: pending.has(source), note });
         const pill = row.querySelector('.dictionary-pill');
         pill.textContent = state[1];
+        pill.title = state[2] || '';
         pill.dataset.state = state[0];
         pill.hidden = !state[1];
         button.classList.toggle('attention', changed && !status.watch);
         row.querySelector('.dictionary-error').textContent = errors.get(source)
-            || (status.watch_error ? `Auto-reload failed: ${status.watch_error}` : '');
+            || (status.watch_error ? `Auto-reload failed: ${status.watch_error}` : advice);
     }
 }
 

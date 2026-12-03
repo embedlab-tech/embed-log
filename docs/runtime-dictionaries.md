@@ -40,6 +40,101 @@ reads backend state; it does not reset the dictionary. Other UARTs are unaffecte
 After restarting the logger, the first YAML entry is active again. Configured
 snapshots do not change if the original file is subsequently edited.
 
+### A folder instead of a file
+
+```yaml
+parser:
+  type: zephyr-dict
+  database: build/        # a folder, relative to the YAML file
+```
+
+A folder must be the only `database` entry. It is searched recursively (up to 8 levels,
+symlinked folders are not followed) for `log_dictionary*.json`, at most 512 files. Every file
+becomes a configured entry, newest build first, and the first one that loads is active. Files
+that fail to load are listed as unavailable with their error. If none loads, a source with
+`parser.identity` still starts, with no active dictionary: the scan picks up a repaired or new file
+and the next identity line selects it. Without `parser.identity` startup fails like it does for a
+single file. An empty folder is a configuration error.
+
+A folder is **listed, not loaded**: only the active dictionary is held in memory. The others are
+read when the device runs them, and freed again when it moves on; their snapshot stays in the
+session, so a folder is not limited by the 64 MiB staging budget of uploads.
+
+The folder is **scanned again every 3 seconds**, and at once when the device sends an identity
+no dictionary carries, so a build is in the catalog before the device runs it. A scan only reads
+files whose modification time or size changed. A new file is listed. A file that now holds
+another build keeps its old entry, marked `superseded` (the selector says "replaced on disk"),
+when that build was ever loaded, since the device may still run it; the new build is a separate
+entry. An entry that was never loaded is replaced, and one whose file is gone is dropped unless it
+was loaded. Reload and `parser.watch` follow the newer build of an overwritten file.
+
+The selector shows every file with its build time. Without `parser.identity` nothing identifies
+the firmware that is running, so the pane shows **Not verified** and the choice is the user's.
+`status` reports `discovery: {folder}`, and per entry `built_at` (the file's modification time)
+and `superseded`.
+
+### Following the firmware (`parser.identity`)
+
+```yaml
+parser:
+  type: zephyr-dict
+  database: build/              # a folder, a list or one file
+  identity:
+    line_regex: '^@@IDENT:([0-9a-f]{64})$'   # a whole raw UART line; group 1 is the identity
+    db_field: firmware_identity             # the dictionary JSON field with the same string
+```
+
+The firmware sends the identity on the UART once per boot, before its first binary record,
+preceded by an LF and ended by an LF. The dictionary stores the same string in `db_field`.
+embed-log does not define the format; the regex and the field are the consumer's choice.
+Only for `type: zephyr-dict` on a UART source.
+
+The selection is **Auto** by default. For every identity line the pane keeps the raw line and
+adds one system line:
+
+| What happens | System line | Generation |
+|---|---|---|
+| a dictionary of the catalog carries it and is not active | `… → folder/file.json; switched to it, generation N` | +1, history `reason: "identity"` |
+| the active dictionary carries it | `…; already active` | unchanged, partial record kept |
+| no dictionary carries it | `… → not in the catalog; keeping …` | unchanged |
+| two different dictionaries carry it | `… → ambiguous …; keeping …` | unchanged |
+
+`dictionary.activate` (the selector, the CLI, the SDK) **pins** a dictionary. While pinned,
+identity lines are still reported and recorded but nothing is switched. Confirming the dictionary
+that is already active succeeds whatever generation was named, as it always did, but it only pins
+when it names the current generation: a stale request does not take the source out of Auto.
+`dictionary.auto` (`expected_generation` required) goes back to Auto. The last identity seen is
+looked up in the catalog as it is now: if exactly one dictionary carries it and it is not the active
+one, it is activated at once; if none or more than one does, the active dictionary stays.
+
+A read of the UART can hold several identity lines, or the start of one that ends in the next read;
+every one is followed, in order. `parser.identity` works with `server.control_api` off: matching is
+local. The API only adds the selector, `status` and the `dictionary.*` requests. `status` reports `selection` (`auto`/`pinned`),
+`identity: {last_seen, matched_dictionary_id, generation, at}`, `identity` on every entry's
+`dictionary`, and `matches_device` on every entry (it carries the identity the device sent last). In Auto, Reload and `parser.watch` do not apply: a changed file does not mean the
+device runs new firmware. Raw capture is on from startup, since the history of a switch records
+the raw offset.
+
+The selection is not kept across a restart: a source with `parser.identity` starts in Auto,
+with the newest build of a folder (or the first entry) active until the device sends its identity.
+
+The bar names the active build, with one short pill; hovering the pill explains it. In Auto the
+name is `Auto → <build>` and there is no Reload. `Pinned`: chosen by hand. In Auto, `Verified`: the
+device's identity belongs to the active dictionary; `Rebuilt`: it does, but the file was rebuilt
+since (builds in other folders are other products or branches, never "newer"); `Unknown build`:
+nothing carries the identity (the one line below the bar says which); `Not verified`: no identity
+seen yet, or a folder without `parser.identity`. For a pinned or fixed file `File changed` appears
+once a rebuild replaced it. The selector lists one build per line with its time, `old` for an
+entry whose file was rebuilt; the one that carries the device's identity is listed first, and the
+selected one has a check mark on the left, and
+**Auto** / **Back to auto** above them; paths and build ids are tooltips.
+
+The catalog is every dictionary of the source: the configured entries and whatever is
+uploaded with `dictionary.stage`. An uploaded dictionary is followed like a file: the identity
+comes from `identity.db_field` or from `stage --identity`, and the pane names it `uploaded #<id>`.
+Staging does not activate and does not change the selection. A dictionary that would give an
+identity already carried by another one is refused.
+
 ### Reload after a rebuild
 
 A firmware build overwrites `log_dictionary.json` in place, but the logger keeps
@@ -110,10 +205,13 @@ embed-log dictionary --instance bench --source UART_A --json stage target-log_di
 embed-log dictionary --instance bench --source UART_A --json status
 embed-log dictionary --instance bench --source UART_A --json activate <dictionary_id> --expected-generation 0
 embed-log dictionary --instance bench --source UART_A --json reload
+embed-log dictionary --instance bench --source UART_A --json auto
 ```
 
-`reload` re-reads the configured file of the active dictionary (see above). It
-uses the generation reported by the daemon unless `--expected-generation` is given.
+`reload` re-reads the configured file of the active dictionary (see above). `auto` goes back to
+following the firmware (see "Following the firmware"). Both use the generation reported by the
+daemon unless `--expected-generation` is given. `stage --identity <value>` adds a dictionary to
+the catalog with the identity it carries.
 The JSON result has `reloaded`, `path`, `dictionary` and `status`.
 
 `--url http://127.0.0.1:18080` can replace `--instance bench`. `source` identifies
@@ -130,6 +228,8 @@ with EmbedLogClient("ws://127.0.0.1:18080/api/v1/control") as client:
         "UART_A", target["dictionary_id"], before["generation"])
 
     # After rebuilding the firmware: re-read the configured file of the active DB.
+    client.activate_dictionary("UART_A", target["dictionary_id"], before["generation"])  # pins
+    client.dictionary_auto("UART_A")        # back to following the firmware (parser.identity)
     result = client.reload_dictionary("UART_A")
     print(result["reloaded"], result["dictionary"]["build_id"])
 ```
@@ -140,7 +240,13 @@ or `build_id` alone does not uniquely bind a dictionary to a firmware image.
 Limits: 8 MiB per upload, 64 MiB staged per source for the process lifetime.
 Invalid uploads leave the active parser unchanged. Plain staging does not activate.
 
-## Optional raw UART anchor
+## Optional raw UART anchor (deprecated)
+
+> **Deprecated.** With `parser.identity`, stage the dictionary instead (`stage --identity ...` or
+> a dictionary carrying `identity.db_field`) and let Auto follow the device. That also handles
+> reboots, rollback and a same-image boot, which a one-shot anchor does not. The anchor keeps
+> working unchanged, `stage` reports a `warning` when it is used, and it will be removed in a
+> later release. While an anchor is armed it goes first; Auto waits until it has fired.
 
 ```sh
 embed-log dictionary --instance bench --source UART_A --json stage target.json \
@@ -198,8 +304,13 @@ All requests include `id` and `source_id`. Responses echo both, set `type` to
 `<request type>.result`, and include `ok` (or `error` on failure).
 
 * `dictionary.stage`: `dictionary_json` is a JSON **string containing file text**.
-  Optional `activate_on_regex` is a string; omitted/null keeps plain staging.
-  Response `dictionary`: `{dictionary_id, build_id}`, plus boolean `armed`.
+  Optional `identity` (string, 1 to 1024 characters) names the firmware identity of a dictionary
+  without its own `identity.db_field`; it needs `parser.identity`, must agree with the field when
+  there is one, and no other dictionary of the source may carry it. Optional `activate_on_regex`
+  (deprecated, see below) is a string and cannot be combined with `identity`; omitted/null keeps
+  plain staging. Response `dictionary`: `{dictionary_id, build_id, identity}`, plus boolean `armed`
+  (and `warning` when `activate_on_regex` was used).
+* `dictionary.auto`: `expected_generation` required. Back to Auto; see "Following the firmware".
 * `dictionary.status`: response `status`: `{source_id, generation, parser_type,
   dictionary, raw_file, raw_offset, raw_error, configured, armed}`. Initial generation is 0.
   `configured` contains `{path, dictionary, error}` for each YAML entry; unavailable

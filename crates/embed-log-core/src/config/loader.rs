@@ -527,6 +527,27 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                 ctx()
             )));
         }
+        if let Some(identity) = &src.parser.identity {
+            if parser_type != "zephyr-dict" || stype != "uart" {
+                return Err(ConfigError::validation(format!(
+                    "{}.parser.identity is only valid for parser.type 'zephyr-dict' on a UART source (got {parser_type:?} on {stype:?})",
+                    ctx()
+                )));
+            }
+            let regex = regex::Regex::new(&identity.line_regex).map_err(|e| {
+                ConfigError::validation(format!("{}.parser.identity.line_regex: {e}", ctx()))
+            })?;
+            if identity.line_regex.chars().count() > 1024
+                || regex.captures_len() < 2
+                || regex.is_match("")
+                || identity.db_field.trim().is_empty()
+            {
+                return Err(ConfigError::validation(format!(
+                    "{}.parser.identity needs a line_regex of at most 1024 characters with a capture group that does not match an empty line, and a db_field",
+                    ctx()
+                )));
+            }
+        }
         if parser_type == "slip-coap" && stype != "uart" {
             return Err(ConfigError::validation(format!(
                 "{}.parser.type 'slip-coap' is only valid for UART sources (got source type {stype:?})",
@@ -550,6 +571,33 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                 *path = super::paths::resolve_relative_to_config(config_path, path)
                     .display()
                     .to_string();
+            }
+            // A folder is expanded once, here: everything downstream sees plain files.
+            let database = src.parser.database.as_mut().unwrap();
+            if database
+                .paths()
+                .iter()
+                .any(|path| std::path::Path::new(path).is_dir())
+            {
+                if database.paths().len() != 1 {
+                    return Err(ConfigError::validation(format!(
+                        "{}.parser.database: a folder must be the only entry",
+                        ctx()
+                    )));
+                }
+                let folder = database.paths()[0].clone();
+                let found = super::paths::discover_dictionaries(std::path::Path::new(&folder))
+                    .map_err(|e| {
+                        ConfigError::validation(format!("{}.parser.database: {e}", ctx()))
+                    })?;
+                if found.is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "{}.parser.database: no log_dictionary*.json found in {folder}",
+                        ctx()
+                    )));
+                }
+                *database = DictionaryPaths::Multiple(found);
+                src.parser.database_folder = Some(folder);
             }
         }
     }
@@ -1182,6 +1230,143 @@ tabs:
             Some(expected_database)
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parser_identity_is_validated() {
+        let path = std::env::temp_dir().join(format!("parser-identity-{}.yml", std::process::id()));
+        let yaml = |parser: &str, source: &str, identity: &str| {
+            let place = if source == "uart" {
+                "path: /dev/ttyUSB0"
+            } else {
+                "port: 6000"
+            };
+            format!("version: 2\nsources:\n  UART_A:\n    type: {source}\n    {place}\n    parser:\n      type: {parser}\n      database: d.json\n      identity: {identity}\n")
+        };
+        let good = "{line_regex: '^@@ID:([0-9a-f]+)$', db_field: fw_id}";
+        std::fs::write(&path, yaml("zephyr-dict", "uart", good)).unwrap();
+        let cfg = load_config(&path).unwrap();
+        let identity = cfg.sources[0].parser.identity.as_ref().unwrap();
+        assert_eq!(
+            (identity.line_regex.as_str(), identity.db_field.as_str()),
+            ("^@@ID:([0-9a-f]+)$", "fw_id")
+        );
+
+        for (parser, source, identity, why) in [
+            (
+                "zephyr-dict-hex",
+                "uart",
+                good,
+                "the hex parser has no raw lines",
+            ),
+            (
+                "zephyr-dict",
+                "udp",
+                good,
+                "only a UART can switch at runtime",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^@@ID:[0-9a-f]+$', db_field: fw_id}",
+                "no capture group",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^(.*)$', db_field: fw_id}",
+                "matches an empty line",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^(', db_field: fw_id}",
+                "not a regex",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^@@(x)$', db_field: ' '}",
+                "blank field",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^@@(x)$', db_field: f, extra: 1}",
+                "unknown key",
+            ),
+        ] {
+            std::fs::write(&path, yaml(parser, source, identity)).unwrap();
+            assert!(load_config(&path).is_err(), "{why}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn dictionary_folder_is_expanded_newest_build_first() {
+        let root = std::env::temp_dir().join(format!("dictionary-folder-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        // The loader resolves a relative folder to its canonical path (/tmp is a link on macOS).
+        let root = root.canonicalize().unwrap();
+        let make = |relative: &str, age_secs: u64| {
+            let path = root.join("build").join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            path.display().to_string()
+        };
+        let old = make("app-old/zephyr/log_dictionary.json", 3600);
+        let new = make("app-new/log_dictionary.json", 60);
+        make("app-new/readme.json", 10); // not a dictionary
+        let yaml = |database: &str| {
+            format!("version: 2\nsources:\n  UART_A:\n    type: uart\n    path: /dev/ttyUSB0\n    parser:\n      type: zephyr-dict\n      database: {database}\n")
+        };
+        let config_path = root.join("embed-log.yml");
+        std::fs::write(&config_path, yaml("build")).unwrap();
+        let config = load_config(&config_path).unwrap();
+        let parser = &config.sources[0].parser;
+        assert_eq!(
+            parser.database.as_ref().unwrap().paths(),
+            [new.clone(), old.clone()]
+        );
+        assert_eq!(
+            parser.database_folder,
+            Some(root.join("build").display().to_string())
+        );
+        // The folder is not part of the serialized config; the files are plain paths.
+        assert!(!serde_json::to_string(parser)
+            .unwrap()
+            .contains("database_folder"));
+
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(&config_path, yaml("empty")).unwrap();
+        assert!(load_config(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("no log_dictionary*.json"));
+
+        std::fs::write(&config_path, yaml(&format!("[build, {old}]"))).unwrap();
+        assert!(load_config(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("only entry"));
+
+        // A file keeps working exactly as before and is not a folder.
+        std::fs::write(&config_path, yaml(&old)).unwrap();
+        assert_eq!(
+            load_config(&config_path).unwrap().sources[0]
+                .parser
+                .database_folder,
+            None
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

@@ -272,9 +272,11 @@ async fn handle_control_command(
         "unsubscribe" => Some(handle_unsubscribe(&cmd, state, subscribed_sources, msg_id)),
         "log.inject" => Some(handle_log_inject(&cmd, state, msg_id).await),
         "tx.write" => Some(handle_tx_write(&cmd, state, msg_id).await),
-        "dictionary.stage" | "dictionary.activate" | "dictionary.reload" | "dictionary.status" => {
-            Some(handle_dictionary(&cmd, state, cmd_type, msg_id).await)
-        }
+        "dictionary.stage"
+        | "dictionary.activate"
+        | "dictionary.auto"
+        | "dictionary.reload"
+        | "dictionary.status" => Some(handle_dictionary(&cmd, state, cmd_type, msg_id).await),
         "marker.create" => Some(handle_marker_create(&cmd, state, msg_id).await),
         "watch.create" => Some(handle_watch_create(&cmd, state, msg_id)),
         "watch.get" => Some(handle_watch_get(&cmd, state, msg_id)),
@@ -312,10 +314,23 @@ async fn handle_dictionary(
                     Some(serde_json::Value::String(pattern)) => Some(pattern.as_str()),
                     _ => return error("activate_on_regex must be a string or null"),
                 };
-                control
-                    .stage_with_regex(json, regex)
-                    .await
-                    .map(|info| serde_json::json!({"dictionary": info, "armed": control.status().armed.is_some()}))
+                let identity = match cmd.get("identity") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(identity)) => Some(identity.as_str()),
+                    _ => return error("identity must be a string or null"),
+                };
+                if regex.is_some() && identity.is_some() {
+                    return error("use either identity or activate_on_regex, not both");
+                }
+                match regex {
+                    Some(_) => control.stage_with_regex(json, regex).await.map(|info| {
+                        serde_json::json!({"dictionary": info, "armed": control.status().armed.is_some(),
+                            "warning": "activate_on_regex is deprecated: configure parser.identity and stage the dictionary instead"})
+                    }),
+                    None => control.stage_catalog(json, identity).map(|info| {
+                        serde_json::json!({"dictionary": info, "armed": control.status().armed.is_some()})
+                    }),
+                }
             }
             None => Err("missing dictionary_json UTF-8 string".into()),
         },
@@ -341,6 +356,15 @@ async fn handle_dictionary(
             };
             control
                 .activate_configured(id, parser, generation, configured_index)
+                .await
+                .map(|status| serde_json::json!({"status": status}))
+        }
+        "dictionary.auto" => {
+            let Some(generation) = cmd.get("expected_generation").and_then(|v| v.as_u64()) else {
+                return error("missing expected_generation (query dictionary.status first)");
+            };
+            control
+                .auto(generation)
                 .await
                 .map(|status| serde_json::json!({"status": status}))
         }
