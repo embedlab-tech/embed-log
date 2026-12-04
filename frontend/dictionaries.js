@@ -46,6 +46,12 @@ function shortTime(iso) {
         : date.toLocaleDateString([], { day: 'numeric', month: 'short' });
 }
 
+// A folder, an identity or several files: a list of builds, shown compactly (name, time) rather than file, folder and build id.
+const isCatalog = status => !!(status.discovery || status.selection) || status.configured.length > 1;
+
+// The build folder names a lone dictionary (every Zephyr file is log_dictionary.json); the 'zephyr' folder is skipped.
+const folderName = path => { const l = path.split(/[\\/]/).filter(Boolean); l.pop(); if (l[l.length - 1] === 'zephyr' && l.length > 1) l.pop(); return l.pop() || ''; };
+
 const buildLabel = info => (info?.build_id != null ? `build ${info.build_id}` : '');
 
 // Files with identical bytes share a dictionary_id, so the choice names the entry too.
@@ -182,7 +188,7 @@ function fillMenu(menu, status, activeId, activeIndex) {
         menu.append(option);
     };
     const discovery = status.discovery;
-    const catalog = !!(discovery || status.selection); // a folder or identity: a list of builds
+    const catalog = isCatalog(status);
     if (status.selection) { // Auto exists where the server follows the identity the device sends.
         const on = status.selection === 'auto';
         add('auto', on ? 'Auto' : 'Back to auto', on ? 'on' : '', '', {
@@ -293,12 +299,15 @@ function render() {
         // The selector is always drawn, even for one file (#133): the bar looks the same in every configuration.
         const discovery = status.discovery;
         const selection = status.selection;
-        row.classList.toggle('dictionary-catalog', !!(discovery || selection)); // a build name needs a wider selector
+        row.classList.toggle('dictionary-catalog', isCatalog(status)); // a build name needs a wider selector
         if (!row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
         const activeId = status.dictionary?.dictionary_id || '';
         const activeIndex = activeIndexOf(status);
         const activeItem = activeIndex >= 0 ? status.configured[activeIndex] : undefined;
         const choice = row.querySelector('.dictionary-choice');
+        // One file and nothing to choose from: a plain label, not a list with a single entry.
+        const single = !!activeItem && !isCatalog(status);
+        row.classList.toggle('dictionary-single', single);
         if (choice) {
             const trigger = choice.querySelector('.dd-trigger');
             const menu = choice.querySelector('.dd-menu');
@@ -308,7 +317,7 @@ function render() {
                 menu.dataset.options = signature;
             }
             trigger.dataset.value = activeIndex >= 0 ? String(activeIndex) : 'uploaded';
-            const catalog = !!(discovery || selection);
+            const catalog = isCatalog(status);
             const label = activeItem ? (catalog ? entryName : shortName)(activeItem.path, status.configured)
                 : (activeId ? 'Uploaded dictionary' : 'No dictionary');
             trigger.querySelector('.dd-trigger-name').textContent = (selection === 'auto' ? 'Auto → ' : '') + label;
@@ -321,12 +330,13 @@ function render() {
 
         // Name and details of the dictionary that is decoding right now.
         const name = row.querySelector('.dictionary-name');
-        name.hidden = true; // the selector already shows the name
-        name.textContent = activeItem ? shortName(activeItem.path, status.configured)
+        name.hidden = !single; // otherwise the selector already shows the name
+        name.replaceChildren(); // a lone file: its whole path, cut on the left so the end (build folder, file) stays visible
+        if (single) { const tail = el('bdi', '', activeItem.path); name.append(tail); } else name.textContent = activeItem ? shortName(activeItem.path, status.configured)
             : (activeId ? 'Uploaded dictionary' : 'No dictionary');
         name.title = activeItem?.path || activeId;
         // The selector's options already carry the build; do not repeat it next to them.
-        const details = (discovery || selection) ? [] : [activeId && `#${activeId.slice(0, 8)}`].filter(Boolean);
+        const details = []; // the hash is in the tooltip
         const meta = row.querySelector('.dictionary-meta');
         meta.textContent = available ? details.join(' · ') : '';
         meta.title = activeId ? `${activeItem?.path || 'uploaded'}\nsha256 ${activeId}` : '';
