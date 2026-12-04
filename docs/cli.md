@@ -236,6 +236,7 @@ embed-log doctor --serial /dev/ttyUSB0
 - which OS / architecture the binary is running on
 - `config env: EMBED_LOG_CONFIG_YML_PATH=...` — shown whenever that env var is set, so you can tell why a given config got picked
 - `resolved config: <path>` — always shown; the exact config path `run` would load (`--config` → `EMBED_LOG_CONFIG_YML_PATH` → `embed-log.yml`), even if you didn't pass `--config` to `doctor` itself
+- a `warn` status and `config_error` when the config named by `--config` or `EMBED_LOG_CONFIG_YML_PATH` does not exist (the default `embed-log.yml` may be absent: `run` then takes sources from the command line)
 - resolved server endpoint, logs directory, and every configured physical source (name, type, parser, writability, source endpoint, and UART baud rate when applicable); UI tabs and virtual merges are intentionally omitted
 - configured UART paths, plus explicitly requested repeatable `--serial <path>` checks
 
