@@ -78,7 +78,7 @@ export function dictionaryState(status, { available = true, pending = false, not
     else if (unknown) state = ['bad', 'Unknown build', 'The identity the device sent belongs to no dictionary of the catalog'];
     else if (rebuilt) state = ['stale', 'Rebuilt', 'This file was rebuilt since: the device still runs the earlier build'];
     else if (matched) state = ['ok', 'Verified', 'The identity the device sent belongs to this dictionary'];
-    else if (selection === 'auto' || discovery) state = ['stale', 'Not verified', 'No identity line seen yet: nothing confirms that this is the dictionary of the running firmware'];
+    else if (selection === 'auto') state = ['stale', 'Not verified', 'No identity line seen yet: nothing confirms that this is the dictionary of the running firmware'];
     else if (activeItem && status.watch) state = ['auto', 'Auto-reload on', ''];
 
     // Only a problem needs a line of its own.

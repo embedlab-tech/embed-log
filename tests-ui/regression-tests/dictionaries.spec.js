@@ -137,7 +137,7 @@ test('Reload re-reads the active file, reports the result and keeps the choice o
   await button.click();
   await expect(page.getByRole('alert').filter({ hasText: 'cannot read' })).toBeVisible();
   await expect(note).toBeHidden();
-  await expect(page.locator('#pane-SENSOR_A .dictionary-name')).toHaveAttribute('title', '/images/A/database.json');
+  await expect(page.locator('#pane-SENSOR_A .dictionary-name')).toHaveAttribute('title', '/images/A/database.json\nbuild A2\nsha256 a2');
   expect(peer.states.SENSOR_A.generation).toBe(1);
 });
 
@@ -181,20 +181,21 @@ test('a stale "Already up to date" does not hide that the file changed afterward
   await expect(pane.locator('.dictionary-reload')).toHaveClass(/attention/);
 });
 
-test('the dictionary row shows the file name and build, with the full path on hover', async ({ page }) => {
+test('a single dictionary shows its path, a list is compact', async ({ page }) => {
   await setup(page, 1);
   const pane = page.locator('#pane-SENSOR_A');
-  await expect(pane.locator('.dictionary-name')).toHaveText('database.json');
-  await expect(pane.locator('.dictionary-name')).toHaveAttribute('title', '/images/A/database.json');
-  await expect(pane.locator('.dd-trigger-name')).toHaveText('database.json');
-  await expect(pane.locator('.dd-trigger-build')).toHaveText('build A');
-  await expect(pane.locator('.dictionary-meta')).toHaveText('#a');
-  // Same file name in two folders: the folder is shown, so the choices differ.
+  await expect(pane.locator('.dictionary-name')).toHaveText('/images/A/database.json');
+  await expect(pane.locator('.dictionary-name')).toHaveAttribute('title', '/images/A/database.json\nbuild A\nsha256 a');
+  // One file: a plain label with the build, not a selector with a single entry.
+  await expect(pane.locator('.dictionary-name')).toBeVisible();
+  await expect(pane.locator('.dd-trigger')).toBeHidden();
+  await expect(pane.locator('.dictionary-choice-label')).toBeVisible();
+  await expect(pane.locator('.dictionary-meta')).toBeEmpty();
+  // A list is compact like a catalog: same file name in two folders, so the choices differ by folder; the build id is not repeated in the list.
   await page.getByLabel('Dictionary for SENSOR_B', { exact: true }).click();
   const names = page.locator('#pane-SENSOR_B .dd-option-name');
   await expect(names.nth(0)).toHaveText('A/database.json');
   await expect(names.nth(1)).toHaveText('B/database.json');
-  await expect(page.locator('#pane-SENSOR_B .dd-option-build').nth(1)).toHaveText('build B');
   await expect(option(page, 'SENSOR_B', '0')).toHaveAttribute('aria-selected', 'true');
 });
 
@@ -274,7 +275,7 @@ test('an open dictionary list survives status refreshes of another UART', async 
 });
 
 test('the check mark of the selected dictionary does not cover its name', async ({ page }) => {
-  await setup(page, 1);
+  await setup(page);
   await page.getByLabel('Dictionary for SENSOR_A', { exact: true }).click();
   const option = page.locator('#pane-SENSOR_A .dd-option[aria-selected="true"]');
   await expect(option).toBeVisible();

@@ -18,12 +18,12 @@
 /* Fixed width: switching dictionary must not move the controls to its right. */
 .dd-trigger {
     display: inline-flex; align-items: center; gap: 8px; width: 270px; max-width: 100%;
-    padding: 2px 8px; text-align: left;
+    padding: 2px 8px; text-align: left; overflow: hidden;
 }
 .dictionary-control.dictionary-catalog .dd-trigger { width: 300px; }
 .dd-trigger-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
-.dd-trigger-build { color: var(--ansi-0); white-space: nowrap; }
-.dd-caret { color: var(--ansi-0); font-size: 10px; }
+.dd-trigger-build { color: var(--ansi-0); white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dd-caret { color: var(--ansi-0); font-size: 10px; flex: none; }
 .dd-menu {
     position: fixed; z-index: 1000; margin: 0; padding: 4px; list-style: none;
     max-width: min(560px, 90vw); max-height: 50vh; overflow: auto;
@@ -42,6 +42,8 @@
 .dd-option-path { color: var(--ansi-0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-size: 10px; }
 .dictionary-name { font-weight: 700; white-space: nowrap; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
 .dictionary-meta { color: var(--ansi-0); white-space: nowrap; }
+.dictionary-single .dd-trigger { display: none; } /* one file: the label stays, the list goes */
+.dictionary-single .dictionary-name { direction: rtl; text-align: left; max-width: 420px; }
 .dictionary-meta:empty, .dictionary-name[hidden] { display: none; }
 .dictionary-control button { font-size: 11px; padding: 1px 8px; }
 .dictionary-control button[hidden] { display: none; }

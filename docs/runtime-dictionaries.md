@@ -69,7 +69,7 @@ entry. An entry that was never loaded is replaced, and one whose file is gone is
 was loaded. Reload and `parser.watch` follow the newer build of an overwritten file.
 
 The selector shows every file with its build time. Without `parser.identity` nothing identifies
-the firmware that is running, so the pane shows **Not verified** and the choice is the user's.
+the firmware that is running, so the pane shows no verification state and the choice is the user's.
 `status` reports `discovery: {folder}`, and per entry `built_at` (the file's modification time)
 and `superseded`.
 
@@ -123,7 +123,7 @@ name is `Auto → <build>` and there is no Reload. `Pinned`: chosen by hand. In 
 device's identity belongs to the active dictionary; `Rebuilt`: it does, but the file was rebuilt
 since (builds in other folders are other products or branches, never "newer"); `Unknown build`:
 nothing carries the identity (the one line below the bar says which); `Not verified`: no identity
-seen yet, or a folder without `parser.identity`. For a pinned or fixed file `File changed` appears
+seen yet. A folder without `parser.identity` shows none of these. For a pinned or fixed file `File changed` appears
 once a rebuild replaced it. The selector lists one build per line with its time, `old` for an
 entry whose file was rebuilt; the one that carries the device's identity is listed first, and the
 selected one has a check mark on the left, and

@@ -144,11 +144,11 @@ test('a pinned entry that was replaced on disk counts as a changed file', () => 
     assert.equal(pill(pinned), 'File changed');
 });
 
-test('a folder without parser.identity is not verified, and a plain file shows nothing', () => {
+test('a folder without parser.identity shows nothing (no identity to verify), and a plain file shows nothing', () => {
     const noIdentity = folder();
     delete noIdentity.selection; // a source without parser.identity reports neither
     delete noIdentity.identity;
-    assert.equal(pill(noIdentity), 'Not verified');
+    assert.equal(pill(noIdentity), '');
     const plain = { ...noIdentity, discovery: undefined };
     assert.deepEqual(kindAndText(plain), ['', '']);
     assert.deepEqual(kindAndText({ ...plain, watch: true }), ['auto', 'Auto-reload on']);
