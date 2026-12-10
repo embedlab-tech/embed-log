@@ -296,7 +296,6 @@ function render() {
             row = createRow(source);
             pane.insertBefore(row, pane.querySelector('.filter-bar'));
         }
-        // The selector is always drawn, even for one file (#133): the bar looks the same in every configuration.
         const discovery = status.discovery;
         const selection = status.selection;
         row.classList.toggle('dictionary-catalog', isCatalog(status)); // a build name needs a wider selector
@@ -332,14 +331,11 @@ function render() {
         const name = row.querySelector('.dictionary-name');
         name.hidden = !single; // otherwise the selector already shows the name
         name.replaceChildren(); // a lone file: its whole path, cut on the left so the end (build folder, file) stays visible
-        if (single) { const tail = el('bdi', '', activeItem.path); name.append(tail); } else name.textContent = activeItem ? shortName(activeItem.path, status.configured)
-            : (activeId ? 'Uploaded dictionary' : 'No dictionary');
-        name.title = activeItem?.path || activeId;
+        if (single) name.append(el('bdi', '', activeItem.path));
+        else name.textContent = activeItem ? shortName(activeItem.path, status.configured) : (activeId ? 'Uploaded dictionary' : 'No dictionary');
+        // The build id and hash have no line of their own: they are in the tooltip.
+        name.title = activeItem ? [activeItem.path, buildLabel(activeItem.dictionary), `sha256 ${activeId}`].filter(Boolean).join('\n') : activeId;
         // The selector's options already carry the build; do not repeat it next to them.
-        const details = []; // the hash is in the tooltip
-        const meta = row.querySelector('.dictionary-meta');
-        meta.textContent = available ? details.join(' · ') : '';
-        meta.title = activeId ? `${activeItem?.path || 'uploaded'}\nsha256 ${activeId}` : '';
 
         const button = row.querySelector('.dictionary-reload');
         const fromFile = !!activeItem;

@@ -44,7 +44,6 @@
 .dictionary-meta { color: var(--ansi-0); white-space: nowrap; }
 .dictionary-single .dd-trigger { display: none; } /* one file: the label stays, the list goes */
 .dictionary-single .dictionary-name { direction: rtl; text-align: left; max-width: 420px; }
-.dictionary-single .dictionary-meta { overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 360px; }
 .dictionary-meta:empty, .dictionary-name[hidden] { display: none; }
 .dictionary-control button { font-size: 11px; padding: 1px 8px; }
 .dictionary-control button[hidden] { display: none; }

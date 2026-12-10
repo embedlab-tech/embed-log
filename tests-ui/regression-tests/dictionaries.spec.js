@@ -137,7 +137,7 @@ test('Reload re-reads the active file, reports the result and keeps the choice o
   await button.click();
   await expect(page.getByRole('alert').filter({ hasText: 'cannot read' })).toBeVisible();
   await expect(note).toBeHidden();
-  await expect(page.locator('#pane-SENSOR_A .dictionary-name')).toHaveAttribute('title', '/images/A/database.json');
+  await expect(page.locator('#pane-SENSOR_A .dictionary-name')).toHaveAttribute('title', '/images/A/database.json\nbuild A2\nsha256 a2');
   expect(peer.states.SENSOR_A.generation).toBe(1);
 });
 
@@ -181,11 +181,11 @@ test('a stale "Already up to date" does not hide that the file changed afterward
   await expect(pane.locator('.dictionary-reload')).toHaveClass(/attention/);
 });
 
-test('the dictionary row shows the file name and build, with the full path on hover', async ({ page }) => {
+test('a single dictionary shows its path, a list is compact', async ({ page }) => {
   await setup(page, 1);
   const pane = page.locator('#pane-SENSOR_A');
   await expect(pane.locator('.dictionary-name')).toHaveText('/images/A/database.json');
-  await expect(pane.locator('.dictionary-name')).toHaveAttribute('title', '/images/A/database.json');
+  await expect(pane.locator('.dictionary-name')).toHaveAttribute('title', '/images/A/database.json\nbuild A\nsha256 a');
   // One file: a plain label with the build, not a selector with a single entry.
   await expect(pane.locator('.dictionary-name')).toBeVisible();
   await expect(pane.locator('.dd-trigger')).toBeHidden();
