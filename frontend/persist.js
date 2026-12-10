@@ -77,6 +77,7 @@ function _snapshotTuple([ts, text, isTx, meta]) {
         sessionId: m.sessionId || null,
         lineIdx: _finiteOrNull(m.lineIdx),
         sourceId: m.sourceId || null,
+        originalBytes: _finiteOrNull(m.originalBytes),
         level: typeof m.level === 'string' && m.level ? m.level : null,
         absTs: m.absTs ?? null,
         absNum: _finiteOrNull(m.absNum),

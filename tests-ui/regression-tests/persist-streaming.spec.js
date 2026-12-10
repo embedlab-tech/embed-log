@@ -54,3 +54,25 @@ test('the pane cache is saved while lines keep streaming', async ({ page }) => {
   });
   expect(stillCompact).toBe(true);
 });
+
+test('a reload keeps the byte count of coloured rows (originalBytes is saved)', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(async () => {
+    const { appendLineBatch } = await import('/lines.js');
+    // The text carries colour the display added; the record itself is 6 bytes.
+    appendLineBatch(Array.from({ length: 1000 }, (_, i) => ({
+      paneId: 'A', ts: '12:00:00', rawText: `\x1b[32mline ${i}\x1b[0m`, isTx: false,
+      meta: { sequence: i + 1, sessionId: 'persist-stream', lineIdx: i, originalBytes: 6 },
+    })));
+  });
+  const stats = page.locator('#pane-A .pane-stats');
+  await expect(stats).toContainText('1,000 lines');
+  const before = await stats.textContent();
+  await expect.poll(async () => (await savedLines(page))?.length ?? 0).toBe(1000);
+  expect((await savedLines(page))[0].originalBytes).toBe(6);
+
+  await page.reload();
+  await expect(page.locator('#ws-status')).toContainText(/connected/i);
+  await expect(stats).toContainText('1,000 lines');
+  expect(await stats.textContent()).toBe(before);
+});
