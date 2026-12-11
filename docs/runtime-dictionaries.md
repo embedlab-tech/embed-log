@@ -112,7 +112,8 @@ every one is followed, in order. `parser.identity` works with `server.control_ap
 local. The API only adds the selector, `status` and the `dictionary.*` requests. `status` reports `selection` (`auto`/`pinned`),
 `identity: {last_seen, matched_dictionary_id, generation, at}`, `identity` on every entry's
 `dictionary`, and `matches_device` on every entry (it carries the identity the device sent last). In Auto, Reload and `parser.watch` do not apply: a changed file does not mean the
-device runs new firmware. Raw capture is on from startup, since the history of a switch records
+device runs new firmware. The identity the device sends is what picks up a
+rebuilt file: when no dictionary carries it, the configured files (a folder is scanned) are read again first. Raw capture is on from startup, since the history of a switch records
 the raw offset.
 
 The selection is not kept across a restart: a source with `parser.identity` starts in Auto,

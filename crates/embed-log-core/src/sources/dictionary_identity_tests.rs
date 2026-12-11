@@ -607,10 +607,26 @@ fn a_build_added_to_the_folder_is_followed_at_once_without_a_restart() {
 }
 
 #[test]
-fn a_list_is_not_scanned_for_an_unknown_identity() {
+fn a_list_does_not_pick_up_files_it_was_not_given() {
     let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
     write_build(&c.dir, "b.json", "image-B", "bbbbbbbb", 1);
     assert!(contains(&c.identity_line("bbbbbbbb"), "not in the catalog"));
+    std::fs::remove_dir_all(c.dir).ok();
+}
+
+#[test]
+fn an_overwritten_file_is_read_again_when_the_device_runs_the_new_build() {
+    let mut c = catalog(&[("a.json", "image-A", Some("aaaaaaaa"))]);
+    std::fs::write(
+        c.dir.join("a.json"),
+        identified("image-B", Some("bbbbbbbb")),
+    )
+    .unwrap();
+    let lines = c.identity_line("bbbbbbbb");
+    assert!(contains(&lines, "switched to it"), "{lines:?}");
+    assert!(c.decoded().iter().any(|l| l.ends_with("image-B")));
+    // The device may reboot into the old build again: it is still in the catalog.
+    assert!(contains(&c.identity_line("aaaaaaaa"), "switched to it"));
     std::fs::remove_dir_all(c.dir).ok();
 }
 
