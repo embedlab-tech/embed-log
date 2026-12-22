@@ -9,6 +9,7 @@ use tokio::sync::broadcast;
 use tracing::warn;
 
 use crate::models::LogEntry;
+use crate::session::markers::replace_marker;
 use crate::sources::TxCommand;
 
 /// Source metadata reported in the `hello.result` response.
@@ -1010,68 +1011,58 @@ async fn handle_marker_create(
         }
     };
 
-    let result = {
-        let mgr = match session_manager.lock() {
-            Ok(mgr) => mgr,
-            Err(_) => {
-                return make_result_error(
-                    "marker",
-                    msg_id,
-                    source_id,
-                    "session manager lock failed",
-                );
-            }
-        };
+    // Create new marker in frontend-compatible format.
+    let now = chrono::Local::now();
+    let mut new_marker = serde_json::json!({
+        "paneId": source_id,
+        "lineIdx": line_idx,
+        "endIdx": line_idx,
+        "numTs": num_ts,
+        "description": description,
+        "createdAt": now.to_rfc3339(),
+        "origin": origin,
+    });
+    // The session sequence of the marked record, when known: the one identity that
+    // is unique across sources, which a merged pane needs (line_idx is per source).
+    let sequence = cmd
+        .get("sequence")
+        .and_then(|v| v.as_u64())
+        .or_else(|| lookup_sequence_in_replay(&state.replay, source_id, line_idx));
+    if let Some(sequence) = sequence {
+        new_marker["sequence"] = serde_json::json!(sequence);
+    }
 
-        // Create new marker in frontend-compatible format.
-        let now = chrono::Local::now();
-        let mut new_marker = serde_json::json!({
-            "paneId": source_id,
-            "lineIdx": line_idx,
-            "endIdx": line_idx,
-            "numTs": num_ts,
-            "description": description,
-            "createdAt": now.to_rfc3339(),
-            "origin": origin,
-        });
-        // The session sequence of the marked record, when known: the one identity that
-        // is unique across sources, which a merged pane needs (line_idx is per source).
-        let sequence = cmd
-            .get("sequence")
-            .and_then(|v| v.as_u64())
-            .or_else(|| lookup_sequence_in_replay(&state.replay, source_id, line_idx));
-        if let Some(sequence) = sequence {
-            new_marker["sequence"] = serde_json::json!(sequence);
-        }
-
-        // Replace any existing marker at this (paneId, lineIdx) and persist.
-        match mgr.replace_marker(source_id, line_idx, new_marker) {
-            Ok(markers) => {
-                let broadcast_payload = serde_json::json!({
-                    "type": "markers_update",
-                    "markers": markers,
-                    "session": mgr.build_session_info(),
-                });
-                let _ = state.broadcast_tx.send(broadcast_payload.to_string());
-
-                let resp_data = serde_json::json!({
-                    "ok": true,
-                    "source_id": source_id,
-                });
-                Ok(make_response("marker.result", msg_id, resp_data))
-            }
-            Err(e) => Err(make_result_error(
-                "marker",
-                msg_id,
-                source_id,
-                &format!("failed to save markers: {e}"),
-            )),
-        }
-    };
-
-    match result {
-        Ok(resp) => resp,
-        Err(resp) => resp,
+    // Replace any existing marker at this (paneId, lineIdx) and persist.
+    let pane_id = source_id.to_string();
+    let broadcast_tx = state.broadcast_tx.clone();
+    let update = super::ws_server::update_markers(
+        session_manager.clone(),
+        move |markers, _| replace_marker(markers, &pane_id, line_idx, new_marker),
+        move |manager, markers, _| {
+            let payload = serde_json::json!({
+                "type": "markers_update",
+                "markers": markers,
+                "session": manager.build_session_info(),
+            });
+            let _ = broadcast_tx.send(payload.to_string());
+        },
+    )
+    .await;
+    match update {
+        Ok(_) => make_response(
+            "marker.result",
+            msg_id,
+            serde_json::json!({
+                "ok": true,
+                "source_id": source_id,
+            }),
+        ),
+        Err(e) => make_result_error(
+            "marker",
+            msg_id,
+            source_id,
+            &format!("failed to save markers: {e}"),
+        ),
     }
 }
 

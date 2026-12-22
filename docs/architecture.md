@@ -8,6 +8,8 @@ All source writers share one commit lock. Within that serialized section Embed-l
 
 Each session lazily opens and reuses one append handle for `combined.jsonl`. JSON and its terminating newline are submitted together, without a user-space buffer that could hide published records from readers or exports. Replacing the session manager on rotation closes the old handle. This does not add an `fsync` durability guarantee.
 
+`markers.json` is synced to disk on every save, so it has its own lock (`MarkerStore`) and is saved on a blocking thread. Capture does not wait for it. The marker lock is always taken before the session manager lock, never while holding it. Markers saved while the session rotates stay with the old session and are not published to the new one.
+
 ## High-level shape
 
 ```text

@@ -221,7 +221,7 @@ impl LogServer {
         )
         .with_source_levels(crate::levels::source_levels_json(&self.config));
         session_mgr.write_manifest()?;
-        let markers = session_mgr.load_markers();
+        let markers = session_mgr.markers().load();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
 
         // ── 8. Create broadcast channel ──
@@ -840,7 +840,7 @@ fn export_session(ctx: &ExportContext) -> Result<String, String> {
     let (export_markers, combined_file) = ctx
         .session_mgr
         .lock()
-        .map(|mgr| (mgr.load_markers(), mgr.combined_file()))
+        .map(|mgr| (mgr.markers().load(), mgr.combined_file()))
         .unwrap_or_default();
 
     let exporter = SessionExporter::new(
@@ -927,7 +927,7 @@ fn rotate_session(
             .session_mgr
             .lock()
             .map_err(|_| "session manager lock failed".to_string())?;
-        (manager.build_session_info(), manager.load_markers())
+        (manager.build_session_info(), manager.markers().clone())
     };
     let old_source_files = ctx.source_files.lock().unwrap().clone();
     let old_html_path = ctx.html_path.lock().unwrap().clone();
@@ -1048,6 +1048,11 @@ fn rotate_session(
             let old_export_merges = ctx.merges.clone();
             let old_export_source_levels = ctx.source_levels.clone();
             std::thread::spawn(move || {
+                // Wait for a marker save that was still running at rotation.
+                let old_markers = {
+                    let _saving = old_markers.lock();
+                    old_markers.load()
+                };
                 let exporter = SessionExporter::new(
                     old_html_path.clone(),
                     old_source_files,
