@@ -211,7 +211,7 @@ impl LogServer {
         )
         .with_source_levels(crate::levels::source_levels_json(&self.config));
         session_mgr.write_manifest()?;
-        let markers = session_mgr.load_markers();
+        let markers = session_mgr.markers().load();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
 
         // ── 8. Create broadcast channel ──
@@ -813,7 +813,7 @@ fn export_session(ctx: &ExportContext) -> Result<String, String> {
             mgr.first_log_at().map(str::to_string),
             mgr.html_path(),
             mgr.source_files().clone(),
-            mgr.load_markers(),
+            mgr.markers().load(),
             mgr.combined_file(),
         )
     };
@@ -895,7 +895,7 @@ fn rotate_session(
             .map_err(|_| "session manager lock failed".to_string())?;
         (
             manager.build_session_info(),
-            manager.load_markers(),
+            manager.markers().clone(),
             manager.source_files().clone(),
             manager.html_path(),
         )
@@ -975,8 +975,8 @@ fn rotate_session(
     });
     // Replay, config and the rotation event change under the replay lock, so a
     // client that connects now sees either the old session or the new one. The
-    // session manager is swapped before: marker creation reads the replay while
-    // holding the manager, so taking them in the other order could deadlock.
+    // session manager is swapped before, so that rotation never holds both locks
+    // and their order cannot matter.
     let mut replay = ctx.replay.lock().unwrap();
     replay.clear();
     *ctx.config_msg
@@ -1010,6 +1010,11 @@ fn rotate_session(
             let old_export_merges = ctx.merges.clone();
             let old_export_source_levels = ctx.source_levels.clone();
             std::thread::spawn(move || {
+                // Wait for a marker save that was still running at rotation.
+                let old_markers = {
+                    let _saving = old_markers.lock();
+                    old_markers.load()
+                };
                 let exporter = SessionExporter::new(
                     old_html_path.clone(),
                     old_source_files,

@@ -9,12 +9,15 @@ use chrono::{DateTime, Local};
 use serde_json::json;
 use tracing::{info, warn};
 
+use super::MarkerStore;
+
 static ARTIFACT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Manages a single session's artifacts: manifest, markers, and static HTML export.
 pub struct SessionManager {
     session_id: String,
     session_dir: PathBuf,
+    markers: MarkerStore,
     tabs: Vec<serde_json::Value>,
     source_files: HashMap<String, String>,
     combined_file: String,
@@ -62,8 +65,10 @@ impl SessionManager {
         first_log_at: Option<String>,
         merges: serde_json::Value,
     ) -> Self {
+        let session_id = session_id.into();
         Self {
-            session_id: session_id.into(),
+            markers: MarkerStore::new(session_id.clone(), session_dir.join("markers.json")),
+            session_id,
             session_dir,
             tabs: tabs.to_vec(),
             source_files,
@@ -188,23 +193,10 @@ impl SessionManager {
         }))
     }
 
-    /// Load existing markers from markers.json.
-    pub fn load_markers(&self) -> Vec<serde_json::Value> {
-        let path = self.session_dir.join("markers.json");
-        if !path.exists() {
-            return Vec::new();
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(serde_json::Value::Array(markers)) => markers,
-                Ok(serde_json::Value::Object(mut obj)) => obj
-                    .remove("markers")
-                    .and_then(|v| v.as_array().cloned())
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            },
-            Err(_) => Vec::new(),
-        }
+    /// The session's `markers.json`. Clone it out and release the manager lock
+    /// before saving: a save syncs to disk.
+    pub fn markers(&self) -> &MarkerStore {
+        &self.markers
     }
 
     /// Assign the next session-global sequence and append one combined record.
@@ -250,38 +242,6 @@ impl SessionManager {
             .with_context(|| format!("append combined entry to {}", self.combined_file))?;
         self.next_sequence = next_sequence;
         Ok(sequence)
-    }
-
-    /// Save markers to markers.json using the original-compatible wrapper shape.
-    pub fn save_markers(&self, markers: &[serde_json::Value]) -> Result<()> {
-        let path = self.session_dir.join("markers.json");
-        let body = json!({
-            "session_id": self.session_id,
-            "markers": markers,
-        });
-        atomic_write_file(&path, serde_json::to_string_pretty(&body)?.as_bytes())
-            .with_context(|| format!("save markers {}", path.display()))?;
-        Ok(())
-    }
-
-    /// Insert `new_marker`, replacing any existing marker at the same
-    /// `(paneId, lineIdx)`, and persist. Returns the full marker list so the
-    /// caller can broadcast a `markers_update`.
-    pub fn replace_marker(
-        &self,
-        pane_id: &str,
-        line_idx: u64,
-        new_marker: serde_json::Value,
-    ) -> Result<Vec<serde_json::Value>> {
-        let mut markers = self.load_markers();
-        markers.retain(|m| {
-            let same_pane = m.get("paneId").and_then(|v| v.as_str()) == Some(pane_id);
-            let same_idx = m.get("lineIdx").and_then(|v| v.as_u64()) == Some(line_idx);
-            !(same_pane && same_idx)
-        });
-        markers.push(new_marker);
-        self.save_markers(&markers)?;
-        Ok(markers)
     }
 
     /// Number of records appended to the current session.
@@ -482,23 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn replace_marker_overwrites_existing_marker_at_line() {
-        let dir = temp_session_dir("replace-marker-any");
-        let mgr = manager(dir);
-
-        let existing =
-            json!({ "paneId": "dut", "lineIdx": 5, "kind": "user", "description": "old" });
-        mgr.save_markers(&[existing]).unwrap();
-
-        let replacement =
-            json!({ "paneId": "dut", "lineIdx": 5, "kind": "user", "description": "new" });
-        let markers = mgr.replace_marker("dut", 5, replacement).unwrap();
-
-        assert_eq!(markers.len(), 1);
-        assert_eq!(markers[0]["description"], "new");
-    }
-
-    #[test]
     fn update_manifest_backs_up_corrupt_file_instead_of_wiping_it() {
         let dir = temp_session_dir("corrupt-manifest");
         let mgr = manager(dir.clone());
@@ -661,14 +604,14 @@ mod tests {
         let mgr = manager(dir.clone());
 
         let markers = vec![json!({ "pane": "dut", "line": 2, "label": "boot" })];
-        mgr.save_markers(&markers).unwrap();
+        mgr.markers().save(&markers).unwrap();
 
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("markers.json")).unwrap())
                 .unwrap();
         assert_eq!(raw["session_id"], "session-1");
         assert_eq!(raw["markers"], json!(markers));
-        assert_eq!(mgr.load_markers(), markers);
+        assert_eq!(mgr.markers().load(), markers);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

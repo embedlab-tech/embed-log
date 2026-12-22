@@ -9,6 +9,10 @@ use crate::config::models::ParserConfig;
 use crate::models::LogEntry;
 use crate::parsers::create_parser;
 
+/// Most bytes read from the file at once. A backlog of any size is read in
+/// pieces, so memory stays bounded when the file grows faster than it is logged.
+const MAX_READ_BYTES: u64 = 1024 * 1024;
+
 /// Watches a file for new content and emits lines as [`LogEntry`].
 ///
 /// Uses `notify` for filesystem events and reads new bytes on each change.
@@ -84,6 +88,7 @@ impl LogSource for FileSource {
         // Read from current end of file.
         let mut offset = std::fs::metadata(&path)?.len();
         let mut parser = create_parser(&self.parser);
+        let mut buf = Vec::new();
         let mut poll = tokio::time::interval(std::time::Duration::from_millis(250));
 
         loop {
@@ -115,18 +120,26 @@ impl LogSource for FileSource {
             use std::io::{Read, Seek, SeekFrom};
             file.seek(SeekFrom::Start(offset))?;
 
-            let mut buf = vec![0u8; (new_len - offset) as usize];
-            let n = file.read(&mut buf)?;
-            offset += n as u64;
-
-            for line in parser.feed(&buf[..n]) {
-                let trimmed = line.trim_end();
-                if trimmed.is_empty() {
-                    continue;
+            while offset < new_len {
+                buf.clear();
+                let n = (&mut file)
+                    .take((new_len - offset).min(MAX_READ_BYTES))
+                    .read_to_end(&mut buf)?;
+                if n == 0 {
+                    // Truncated since the length check; the next pass resets.
+                    break;
                 }
-                let entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
-                if tx.send(entry).await.is_err() {
-                    return Ok(());
+                offset += n as u64;
+
+                for line in parser.feed(&buf) {
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
+                    if tx.send(entry).await.is_err() {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -149,6 +162,44 @@ mod tests {
     use crate::sources::traits::LogSource;
     use std::io::Write;
     use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn backlog_larger_than_one_read_is_emitted_completely_in_order() {
+        let root =
+            std::env::temp_dir().join(format!("embed-log-file-backlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("watched.log");
+        std::fs::write(&path, "").unwrap();
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let source = FileSource::new("file", path.display().to_string());
+        let handle = tokio::spawn(async move {
+            let _ = Box::new(source).run(tx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // The line length does not divide the read size, so lines span reads.
+        let count = 2 * MAX_READ_BYTES as usize / 1000 + 10;
+        let line = |index: usize| format!("{index:06} {}", "x".repeat(1000));
+        let backlog: String = (0..count).map(|index| line(index) + "\n").collect();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(backlog.as_bytes()).unwrap();
+
+        for index in 0..count {
+            let entry = timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.message, line(index));
+        }
+
+        handle.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn file_source_emits_appended_lines() {

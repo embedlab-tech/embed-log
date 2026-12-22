@@ -442,7 +442,7 @@ async fn handle_client_command(text: &str, state: &ServerState) -> Option<String
             let _ = state.broadcast_tx.send(LiveEvent::new(status));
             Some(status_str)
         }
-        "save_markers" => Some(handle_save_markers(&cmd, state).to_string()),
+        "save_markers" => Some(handle_save_markers(&cmd, state).await.to_string()),
         "clear_logs" => Some(handle_clear_logs(&cmd, state).to_string()),
         "send_raw" => Some(handle_send_raw(&cmd, state).await.to_string()),
         _ => None,
@@ -500,8 +500,54 @@ fn do_export(state: &ServerState) -> serde_json::Value {
     }
 }
 
-fn handle_save_markers(cmd: &serde_json::Value, state: &ServerState) -> serde_json::Value {
-    let markers = cmd
+/// Result of [`update_markers`].
+pub(crate) struct MarkerUpdate<T, R> {
+    /// The session whose markers were saved.
+    pub session_id: String,
+    pub edited: T,
+    /// `None` if the session rotated during the save.
+    pub published: Option<R>,
+}
+
+/// Edit and save the current session's markers, then call `publish`.
+///
+/// The save syncs to disk, so it runs on a blocking thread and holds only the
+/// marker store's lock: capture continues meanwhile. Updates are published in
+/// the order they were saved. `edit` also receives the session's record count.
+///
+/// If the session rotates during the save, the markers stay with the session
+/// they were made in and `publish` is not called.
+pub(crate) async fn update_markers<T: Send + 'static, R: Send + 'static>(
+    session_manager: Arc<Mutex<SessionManager>>,
+    edit: impl FnOnce(&mut Vec<serde_json::Value>, u64) -> T + Send + 'static,
+    publish: impl FnOnce(&SessionManager, Vec<serde_json::Value>, &T) -> R + Send + 'static,
+) -> Result<MarkerUpdate<T, R>, String> {
+    let lock_failed = || "session manager lock failed".to_string();
+    tokio::task::spawn_blocking(move || {
+        let (store, record_count) = {
+            let manager = session_manager.lock().map_err(|_| lock_failed())?;
+            (manager.markers().clone(), manager.record_count())
+        };
+        let _saving = store.lock();
+        let mut markers = store.load();
+        let edited = edit(&mut markers, record_count);
+        store.save(&markers).map_err(|e| e.to_string())?;
+
+        let manager = session_manager.lock().map_err(|_| lock_failed())?;
+        let published = (manager.session_id() == store.session_id())
+            .then(|| publish(&manager, markers, &edited));
+        Ok(MarkerUpdate {
+            session_id: store.session_id().to_string(),
+            edited,
+            published,
+        })
+    })
+    .await
+    .map_err(|e| format!("marker save task failed: {e}"))?
+}
+
+async fn handle_save_markers(cmd: &serde_json::Value, state: &ServerState) -> serde_json::Value {
+    let new_markers = cmd
         .get("markers")
         .or_else(|| cmd.get("payload").and_then(|p| p.get("markers")))
         .and_then(|v| v.as_array())
@@ -509,30 +555,37 @@ fn handle_save_markers(cmd: &serde_json::Value, state: &ServerState) -> serde_js
         .unwrap_or_default();
 
     let result = if let Some(manager) = &state.session_manager {
-        manager
-            .lock()
-            .map_err(|_| "session manager lock failed".to_string())
-            .and_then(|mgr| mgr.save_markers(&markers).map_err(|e| e.to_string()))
+        let broadcast_tx = state.broadcast_tx.clone();
+        update_markers(
+            manager.clone(),
+            move |markers, _| *markers = new_markers,
+            move |manager, markers, _| {
+                let payload = serde_json::json!({
+                    "type": "markers_update",
+                    "markers": markers,
+                    "session": manager.build_session_info(),
+                });
+                let _ = broadcast_tx.send(LiveEvent::new(payload.clone()));
+                payload
+            },
+        )
+        .await
+        .and_then(|update| {
+            update
+                .published
+                .ok_or_else(|| "session rotated while saving markers".to_string())
+        })
     } else {
         Err("session manager unavailable".to_string())
     };
 
-    match result {
-        Ok(()) => {
-            let payload = serde_json::json!({
-                "type": "markers_update",
-                "markers": markers,
-                "session": current_session_value(state),
-            });
-            let _ = state.broadcast_tx.send(LiveEvent::new(payload.clone()));
-            payload
-        }
-        Err(error) => serde_json::json!({
+    result.unwrap_or_else(|error| {
+        serde_json::json!({
             "type": "markers_update",
             "ok": false,
             "error": error,
-        }),
-    }
+        })
+    })
 }
 
 fn handle_clear_logs(cmd: &serde_json::Value, state: &ServerState) -> serde_json::Value {
@@ -829,39 +882,40 @@ async fn api_marker_handler(
         )
             .into_response();
     };
-    let manager = match manager.lock() {
-        Ok(manager) => manager,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({"ok": false, "error": "session lock unavailable"})),
-            )
-                .into_response()
-        }
-    };
-    let mut markers = manager.load_markers();
-    let marker = serde_json::json!({
-        "type": "timeline",
-        "action": request.action.trim(),
-        "label": request.label,
-        "sequence": manager.record_count(),
-        "created_at_ms": unix_millis(),
-    });
-    markers.push(marker.clone());
-    if let Err(error) = manager.save_markers(&markers) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({"ok": false, "error": error.to_string()})),
-        )
-            .into_response();
-    }
-    let _ = state.broadcast_tx.send(LiveEvent::new(
-        serde_json::json!({"type": "timeline_marker", "marker": marker}),
-    ));
-    axum::Json(
-        serde_json::json!({"ok": true, "session_id": manager.session_id(), "marker": marker}),
+    let broadcast_tx = state.broadcast_tx.clone();
+    let update = update_markers(
+        manager.clone(),
+        move |markers, record_count| {
+            let marker = serde_json::json!({
+                "type": "timeline",
+                "action": request.action.trim(),
+                "label": request.label,
+                "sequence": record_count,
+                "created_at_ms": unix_millis(),
+            });
+            markers.push(marker.clone());
+            marker
+        },
+        move |_, _, marker| {
+            let _ = broadcast_tx.send(LiveEvent::new(
+                serde_json::json!({"type": "timeline_marker", "marker": marker}),
+            ));
+        },
     )
-    .into_response()
+    .await;
+    match update {
+        Ok(update) => axum::Json(serde_json::json!({
+            "ok": true,
+            "session_id": update.session_id,
+            "marker": update.edited,
+        }))
+        .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok": false, "error": error})),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1386,6 +1440,83 @@ mod tests {
         assert_eq!(raw["markers"][0]["line"], 7);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn marker_update_does_not_hold_the_session_manager_lock() {
+        let dir = temp_session_dir("markers-lock");
+        let (state, _rx) = test_state(dir.clone());
+        let manager = state.session_manager.clone().unwrap();
+
+        // Stands in for a save on a slow disk: another update owns the store.
+        let store = manager.lock().unwrap().markers().clone();
+        let saving = store.lock();
+        let probe = manager.clone();
+        let update = tokio::spawn(update_markers(
+            manager.clone(),
+            move |markers, _| {
+                markers.push(serde_json::json!({"paneId": "dut", "lineIdx": 1}));
+                probe.try_lock().is_ok()
+            },
+            |_, markers, _| markers.len(),
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!update.is_finished(), "updates are serialized");
+        assert!(manager.try_lock().is_ok(), "capture must not wait for it");
+        drop(saving);
+
+        let update = update.await.unwrap().unwrap();
+        assert!(update.edited, "manager lock must be free during the save");
+        assert_eq!(update.published, Some(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn markers_saved_during_rotation_are_not_published_to_the_new_session() {
+        let old_dir = temp_session_dir("markers-rotate-old");
+        let new_dir = temp_session_dir("markers-rotate-new");
+        let (state, _rx) = test_state(old_dir.clone());
+        let manager = state.session_manager.clone().unwrap();
+        let old_store = manager.lock().unwrap().markers().clone();
+
+        let rotating = manager.clone();
+        let next = SessionManager::new(
+            "session-2",
+            new_dir.clone(),
+            &[],
+            HashMap::new(),
+            new_dir.join("combined.jsonl").display().to_string(),
+            HashMap::new(),
+            HashMap::new(),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            "2026-01-01T00:00:00Z",
+            "embed-log",
+            None,
+            None,
+            "absolute",
+            None,
+            serde_json::json!([]),
+        );
+        let update = update_markers(
+            manager,
+            move |markers, _| {
+                markers.push(serde_json::json!({"paneId": "dut", "lineIdx": 1}));
+                *rotating.lock().unwrap() = next;
+            },
+            |_, _, _| (),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(update.session_id, "session-1");
+        assert!(update.published.is_none());
+        assert_eq!(old_store.load().len(), 1);
+        assert!(!new_dir.join("markers.json").exists());
+        std::fs::remove_dir_all(old_dir).unwrap();
+        std::fs::remove_dir_all(new_dir).unwrap();
     }
 
     #[tokio::test]
