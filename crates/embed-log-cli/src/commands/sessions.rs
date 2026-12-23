@@ -759,9 +759,13 @@ pub(crate) fn resolve_session(log_dir: &Path, session_id: &str) -> Result<Sessio
             .ok_or_else(|| anyhow::anyhow!("no sessions found under {}", log_dir.display()));
     }
 
+    if let Some(session) = sessions.iter().find(|session| session.id == session_id) {
+        return Ok(session.clone());
+    }
+
     let matches: Vec<_> = sessions
         .into_iter()
-        .filter(|session| session.id == session_id || session.id.starts_with(session_id))
+        .filter(|session| session.id.starts_with(session_id))
         .collect();
 
     match matches.len() {
@@ -2687,6 +2691,16 @@ mod tests {
         write_test_session(&root, "2026-06-13_01-00-00");
         let err = resolve_session(&root, "2026-06-13").unwrap_err();
         assert!(err.to_string().contains("ambiguous"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_session_prefers_exact_id_over_prefix_match() {
+        let root = temp_log_dir();
+        write_test_session(&root, "2026-06-13_00-00-00");
+        write_test_session(&root, "2026-06-13_00-00-00_1");
+        let session = resolve_session(&root, "2026-06-13_00-00-00").unwrap();
+        assert_eq!(session.id, "2026-06-13_00-00-00");
         std::fs::remove_dir_all(root).unwrap();
     }
 

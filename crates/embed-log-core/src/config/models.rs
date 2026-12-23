@@ -149,6 +149,12 @@ pub struct ParserConfig {
     /// decoder lost can be analysed offline.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw_capture: bool,
+    /// TSDL metadata file for `zephyr-trace`, resolved relative to the config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+    /// Link wrapping for `zephyr-trace`: `stream` (default) or `swo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 impl ParserConfig {
@@ -166,6 +172,8 @@ impl Default for ParserConfig {
             identity: None,
             watch: false,
             raw_capture: false,
+            metadata: None,
+            link: None,
         }
     }
 }
@@ -175,9 +183,9 @@ impl Default for ParserConfig {
 pub struct SourceConfig {
     pub name: String,
     #[serde(rename = "type")]
-    pub source_type: String, // "uart", "udp", "file"
+    pub source_type: String, // "uart", "udp", "file", "tcp"
     #[serde(default)]
-    pub port: serde_yaml::Value, // string for uart/file, int for udp
+    pub port: serde_yaml::Value, // string for uart/file, int for udp, {host, port} for tcp
     #[serde(default)]
     pub parser: ParserConfig,
     pub baudrate: Option<u32>,
@@ -186,6 +194,21 @@ pub struct SourceConfig {
     /// Log level detection; `None` means the built-in `zephyr` profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub levels: Option<SourceLevels>,
+}
+
+impl SourceConfig {
+    /// `(host, port)` of a `tcp` source, stored together in `port`.
+    pub fn tcp_endpoint(&self) -> Option<(String, u16)> {
+        let map = self.port.as_mapping()?;
+        let host = map
+            .get(serde_yaml::Value::String("host".to_string()))?
+            .as_str()?
+            .to_string();
+        let port = map
+            .get(serde_yaml::Value::String("port".to_string()))?
+            .as_u64()?;
+        u16::try_from(port).ok().map(|port| (host, port))
+    }
 }
 
 /// Frontend plugin definition.

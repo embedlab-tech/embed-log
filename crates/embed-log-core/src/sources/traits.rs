@@ -45,6 +45,12 @@ pub trait LogSource: Send + 'static {
 
     fn set_dictionary_runtime(&mut self, _runtime: super::dictionary::DictionaryRuntime) {}
 
+    fn set_trace_manager(
+        &mut self,
+        _runtime: std::sync::Arc<std::sync::Mutex<crate::trace_live::TraceManager>>,
+    ) {
+    }
+
     /// Attach a TX command receiver so this source can accept writes.
     /// Default implementation is a no-op for non-writable sources.
     fn set_tx_receiver(&mut self, _rx: mpsc::Receiver<TxCommand>) {}

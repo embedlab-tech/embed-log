@@ -67,6 +67,8 @@ struct V2SourceConfig {
     #[serde(default)]
     path: Option<String>,
     #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
     port: Option<serde_yaml::Value>,
     #[serde(default)]
     baud: Option<u32>,
@@ -153,13 +155,20 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
             .ok_or_else(|| ConfigError::validation("version 2 source names must be strings"))?;
         let source: V2SourceConfig = serde_yaml::from_value(raw_source)?;
         let has_path = source.path.is_some();
+        let has_host = source.host.is_some();
         let has_port = source.port.is_some();
-        if has_path && source.source_type == "udp" {
+        if has_path && matches!(source.source_type.as_str(), "udp" | "tcp") {
             return Err(ConfigError::validation(format!(
-                "sources.{name}.path is not valid for udp sources; use port"
+                "sources.{name}.path is not valid for {} sources",
+                source.source_type
             )));
         }
-        if has_port && source.source_type != "udp" {
+        if has_host && source.source_type != "tcp" {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.host is only valid for tcp sources"
+            )));
+        }
+        if has_port && !matches!(source.source_type.as_str(), "udp" | "tcp") {
             return Err(ConfigError::validation(format!(
                 "sources.{name}.port is only valid for udp sources; use path"
             )));
@@ -188,6 +197,38 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
                     )));
                 }
                 serde_yaml::to_value(udp_port)?
+            }
+            "tcp" => {
+                let host = source
+                    .host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|host| !host.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "sources.{name}.host is required for tcp sources"
+                        ))
+                    })?;
+                let tcp_port = source.port.as_ref().and_then(yaml_u64).ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{name}.port must be an integer from 0 to 65535 for tcp sources"
+                    ))
+                })?;
+                if tcp_port > u16::MAX as u64 {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.port must be an integer from 0 to 65535 for tcp sources"
+                    )));
+                }
+                let mut endpoint = serde_yaml::Mapping::new();
+                endpoint.insert(
+                    serde_yaml::Value::String("host".to_string()),
+                    serde_yaml::Value::String(host.to_string()),
+                );
+                endpoint.insert(
+                    serde_yaml::Value::String("port".to_string()),
+                    serde_yaml::Value::Number(tcp_port.into()),
+                );
+                serde_yaml::Value::Mapping(endpoint)
             }
             _ => serde_yaml::Value::Null,
         };
@@ -245,6 +286,12 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
                     "port".to_string(),
                     serde_json::json!(yaml_u64(&source.port).unwrap_or_default()),
                 );
+            }
+            "tcp" => {
+                if let Some((host, port)) = source.tcp_endpoint() {
+                    value.insert("host".to_string(), serde_json::json!(host));
+                    value.insert("port".to_string(), serde_json::json!(port));
+                }
             }
             _ => {
                 value.insert(
@@ -496,9 +543,39 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                     )));
                 }
             }
+            "tcp" => {
+                let map = src.port.as_mapping().ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{}.host and sources.{}.port are required for tcp sources",
+                        src.name, src.name
+                    ))
+                })?;
+                let host = map
+                    .get(serde_yaml::Value::String("host".to_string()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|host| !host.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "sources.{}.host is required for tcp sources",
+                            src.name
+                        ))
+                    })?;
+                let port = map
+                    .get(serde_yaml::Value::String("port".to_string()))
+                    .and_then(yaml_u64)
+                    .filter(|port| *port <= u16::MAX as u64)
+                    .ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "sources.{}.port must be an integer from 0 to 65535 for tcp sources",
+                            src.name
+                        ))
+                    })?;
+                let _ = (host, port);
+            }
             other => {
                 return Err(ConfigError::validation(format!(
-                    "{}.type unsupported: {other:?} (use 'uart', 'udp', or 'file')",
+                    "{}.type unsupported: {other:?} (use 'uart', 'udp', 'file', or 'tcp')",
                     ctx()
                 )));
             }
@@ -508,12 +585,67 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
         let parser_type = &src.parser.parser_type;
         if !matches!(
             parser_type.as_str(),
-            "text" | "hex-coap" | "slip-coap" | "zephyr-dict" | "zephyr-dict-hex"
+            "text" | "hex-coap" | "slip-coap" | "zephyr-dict" | "zephyr-dict-hex" | "zephyr-trace"
         ) {
             return Err(ConfigError::validation(format!(
-                "{}.parser.type unsupported: {parser_type:?} (use 'text', 'hex-coap', 'slip-coap', 'zephyr-dict', or 'zephyr-dict-hex')",
+                "{}.parser.type unsupported: {parser_type:?} (use 'text', 'hex-coap', 'slip-coap', 'zephyr-dict', 'zephyr-dict-hex', or 'zephyr-trace')",
                 ctx()
             )));
+        }
+        if parser_type == "zephyr-trace" {
+            if stype == "udp" {
+                return Err(ConfigError::validation(format!(
+                    "sources.{}.parser.type 'zephyr-trace' is not valid for udp sources",
+                    src.name
+                )));
+            }
+            if let Some(link) = src.parser.link.as_deref() {
+                if !matches!(link, "stream" | "swo") {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{}.parser.link unknown: {:?} (use 'stream' or 'swo')",
+                        src.name, link
+                    )));
+                }
+            }
+            let metadata = src
+                .parser
+                .metadata
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{}.parser.metadata is required for parser.type 'zephyr-trace'",
+                        src.name
+                    ))
+                })?;
+            let resolved = super::paths::resolve_relative_to_config(config_path, metadata);
+            let text = std::fs::read_to_string(&resolved).map_err(|e| {
+                ConfigError::validation(format!(
+                    "sources.{}.parser.metadata cannot be read from {}: {e}",
+                    src.name,
+                    resolved.display()
+                ))
+            })?;
+            crate::trace_lib::Metadata::parse(&text).map_err(|e| {
+                ConfigError::validation(format!(
+                    "sources.{}.parser.metadata cannot be parsed: {e}",
+                    src.name
+                ))
+            })?;
+            src.parser.metadata = Some(resolved.display().to_string());
+        } else {
+            if src.parser.metadata.is_some() {
+                return Err(ConfigError::validation(format!(
+                    "sources.{}.parser.metadata is only valid for parser.type 'zephyr-trace'",
+                    src.name
+                )));
+            }
+            if src.parser.link.is_some() {
+                return Err(ConfigError::validation(format!(
+                    "sources.{}.parser.link is only valid for parser.type 'zephyr-trace'",
+                    src.name
+                )));
+            }
         }
         if src.parser.watch && !matches!(parser_type.as_str(), "zephyr-dict" | "zephyr-dict-hex") {
             return Err(ConfigError::validation(format!(

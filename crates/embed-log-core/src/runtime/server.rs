@@ -22,9 +22,27 @@ use crate::net::ws_server::{
 };
 use crate::session::manager::atomic_write_file;
 use crate::session::{SessionExporter, SessionManager};
-use crate::sources::{FileSource, LogSource, TxCommand, UartSource, UdpSource};
+use crate::sources::{FileSource, LogSource, TcpSource, TxCommand, UartSource, UdpSource};
+use crate::trace_live::{TraceManager, TraceSpec};
 
 const REPLAY_BUFFER_SIZE: usize = 5000;
+
+/// Resolves on Ctrl-C, or on SIGTERM where the platform has it (`kill`, systemd, containers).
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
 
 /// The main server orchestrator.
 pub struct LogServer {
@@ -89,6 +107,38 @@ impl LogServer {
 
         // ── 2. Resolve sources ──
         let sources = self.resolve_sources()?;
+
+        let mut trace_specs = Vec::new();
+        for src_cfg in &self.config.sources {
+            if src_cfg.parser.parser_type == "zephyr-trace" {
+                let path = src_cfg.parser.metadata.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "sources.{}.parser.metadata is required for zephyr-trace",
+                        src_cfg.name
+                    )
+                })?;
+                let metadata_bytes = std::fs::read(path)
+                    .with_context(|| format!("read metadata snapshot {path}"))?;
+                trace_specs.push(TraceSpec {
+                    source: src_cfg.name.clone(),
+                    metadata_bytes,
+                    link: src_cfg
+                        .parser
+                        .link
+                        .clone()
+                        .unwrap_or_else(|| "stream".to_string()),
+                });
+            }
+        }
+        let trace_manager = if trace_specs.is_empty() {
+            None
+        } else {
+            Some(TraceManager::new(&session_dir, trace_specs)?)
+        };
+        let trace_entries = trace_manager
+            .as_ref()
+            .map(TraceManager::manifest_entries)
+            .unwrap_or_default();
 
         // ── 3. Build labels, kinds, and source_files ──
         let mut pane_labels: HashMap<String, String> = HashMap::new();
@@ -219,10 +269,12 @@ impl LogServer {
             None,
             serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
         )
-        .with_source_levels(crate::levels::source_levels_json(&self.config));
+        .with_source_levels(crate::levels::source_levels_json(&self.config))
+        .with_traces(trace_entries);
         session_mgr.write_manifest()?;
         let markers = session_mgr.load_markers();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
+        let trace_manager = trace_manager.map(|manager| Arc::new(Mutex::new(manager)));
 
         // ── 8. Create broadcast channel ──
         let (broadcast_tx, _rx) = broadcast::channel::<String>(4096);
@@ -310,6 +362,12 @@ impl LogServer {
                             src.name, config.database
                         ),
                     }
+                }
+            }
+
+            if let Some(manager) = &trace_manager {
+                if manager.lock().unwrap().has_source(&src.name) {
+                    src.source.set_trace_manager(Arc::clone(manager));
                 }
             }
 
@@ -407,9 +465,11 @@ impl LogServer {
             default_dark_theme: self.config.server.default_dark_theme.clone(),
             export_on_rotate: self.export_on_shutdown,
             merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            trace_manager: trace_manager.clone(),
         };
         let on_rotate: RotateCallback = Arc::new(move |title| rotate_session(&rotation_ctx, title));
         let shutdown_export = on_export.clone();
+        let shutdown_txs = source_txs.clone();
 
         // ── 12. Start HTTP + WS server ──
         let state = ServerState {
@@ -449,13 +509,27 @@ impl LogServer {
 
         // ── 13. Wait for shutdown or propagate an HTTP bind/server failure. ──
         tokio::select! {
-            signal = tokio::signal::ctrl_c() => signal?,
+            signal = shutdown_signal() => signal?,
             result = &mut server_handle => {
                 return match result {
                     Ok(Ok(())) => Err(anyhow::anyhow!("HTTP/WebSocket server stopped unexpectedly")),
                     Ok(Err(error)) => Err(error.context("HTTP/WebSocket server failed")),
                     Err(error) => Err(anyhow::anyhow!("HTTP/WebSocket server task failed: {error}")),
                 };
+            }
+        }
+        if let Some(manager) = &trace_manager {
+            let warnings = manager
+                .lock()
+                .map(|mut manager| manager.flush_all())
+                .unwrap_or_default();
+            for (source, message) in warnings {
+                if let Some(tx) = shutdown_txs.get(&source) {
+                    let _ = tx.send(LogEntry::new(Local::now(), source, message)).await;
+                }
+            }
+            if !shutdown_txs.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }
         server_handle.abort();
@@ -632,6 +706,19 @@ impl LogServer {
                     };
                     Box::new(
                         FileSource::new_with_parser(&src_cfg.name, file_path, &parser.parser_type)
+                            .with_parser(parser),
+                    )
+                }
+                "tcp" => {
+                    let Some((host, port)) = src_cfg.tcp_endpoint() else {
+                        error!(
+                            "source {}: tcp host and port must be configured, skipping",
+                            src_cfg.name
+                        );
+                        continue;
+                    };
+                    Box::new(
+                        TcpSource::new_with_parser(&src_cfg.name, host, port, &parser.parser_type)
                             .with_parser(parser),
                     )
                 }
@@ -909,6 +996,7 @@ struct RotationContext {
     default_dark_theme: Option<String>,
     export_on_rotate: bool,
     merges: serde_json::Value,
+    trace_manager: Option<Arc<Mutex<TraceManager>>>,
 }
 
 /// Roll over to a fresh session without restarting source tasks or releasing
@@ -938,6 +1026,17 @@ fn rotate_session(
             .map_err(|err| err.to_string())?;
     let new_session_dir = ctx.logs_root.join(&new_session_id);
     std::fs::create_dir_all(&new_session_dir).map_err(|err| err.to_string())?;
+    let mut trace_guard = ctx
+        .trace_manager
+        .as_ref()
+        .map(|manager| manager.lock().unwrap());
+    let (trace_entries, trace_warnings, new_trace_warnings) = match trace_guard.as_deref_mut() {
+        Some(manager) => manager
+            .rotate(&new_session_dir)
+            .map_err(|err| err.to_string())?,
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    log_old_trace_warnings(ctx, &trace_warnings);
 
     let mut new_source_files = HashMap::new();
     for source_name in &ctx.source_names {
@@ -976,7 +1075,8 @@ fn rotate_session(
         ctx.merges.clone(),
     )
     .with_title(title)
-    .with_source_levels(ctx.source_levels.clone());
+    .with_source_levels(ctx.source_levels.clone())
+    .with_traces(trace_entries);
     new_manager
         .write_manifest()
         .map_err(|err| err.to_string())?;
@@ -996,6 +1096,8 @@ fn rotate_session(
     *ctx.session_mgr
         .lock()
         .map_err(|_| "session manager lock failed".to_string())? = new_manager;
+    drop(trace_guard);
+    log_old_trace_warnings(ctx, &new_trace_warnings);
 
     let new_config_msg = build_ws_config_message(WsConfigParts {
         app_name: &ctx.app_name,
@@ -1099,6 +1201,47 @@ fn rotate_session(
     }
 
     Ok((old_session, new_session))
+}
+
+/// Log warning lines produced while closing the old session's traces into that
+/// old session, before writers and the session manager switch to the new one.
+fn log_old_trace_warnings(ctx: &RotationContext, warnings: &[(String, String)]) {
+    use std::io::Write;
+    for (source, message) in warnings {
+        let timestamp = Local::now();
+        if let Some(path) = ctx.writer_paths.get(source) {
+            if let Ok(path) = path.lock() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&*path)
+                {
+                    let line = format!(
+                        "[{}] {}\n",
+                        timestamp.format("%Y-%m-%d %H:%M:%S%.3f"),
+                        message
+                    );
+                    let _ = file.write_all(line.as_bytes());
+                }
+            }
+        }
+        if let Ok(mut manager) = ctx.session_mgr.lock() {
+            let mut payload = json!({
+                "type": "rx",
+                "data": message,
+                "message": message,
+                "timestamp": timestamp.format("%m-%d %H:%M:%S%.3f").to_string(),
+                "timestamp_iso": timestamp.to_rfc3339(),
+                "timestamp_num": timestamp.timestamp_millis() as f64,
+                "source_id": source,
+                "origin": "SERIAL",
+            });
+            let _ = manager.append_combined_entry(&mut payload);
+        }
+    }
 }
 
 fn update_manifest_file(path: &Path, updates: &serde_json::Value) -> Result<()> {
@@ -1987,6 +2130,7 @@ mod tests {
             default_dark_theme: None,
             export_on_rotate: false,
             merges: json!([]),
+            trace_manager: None,
         };
 
         let title = "EDHOC reconnect attempt 3".to_string();

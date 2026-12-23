@@ -38,6 +38,7 @@ pub struct SessionManager {
     next_sequence: u64,
     merges: serde_json::Value,
     source_levels: serde_json::Value,
+    traces: Vec<serde_json::Value>,
 }
 
 impl SessionManager {
@@ -88,7 +89,13 @@ impl SessionManager {
             next_sequence: 1,
             merges,
             source_levels: serde_json::Value::Null,
+            traces: Vec::new(),
         }
+    }
+
+    pub fn with_traces(mut self, traces: Vec<serde_json::Value>) -> Self {
+        self.traces = traces;
+        self
     }
 
     /// Level profile summaries per source (`levels::source_levels_json`), kept
@@ -106,6 +113,11 @@ impl SessionManager {
 
     /// Write the initial manifest.json.
     pub fn write_manifest(&self) -> Result<()> {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.combined_file)
+            .with_context(|| format!("create combined.jsonl {}", self.combined_file))?;
         let manifest = self.build_manifest();
         let path = self.manifest_path();
         atomic_write_file(&path, serde_json::to_string_pretty(&manifest)?.as_bytes())
@@ -340,6 +352,7 @@ impl SessionManager {
             "source_files": self.source_files,
             "combined_file": self.combined_file,
             "merges": self.merges,
+            "traces": self.traces,
             "source_levels": self.source_levels,
             "session_html": html_path.display().to_string(),
             "last_export_reason": serde_json::Value::Null,
