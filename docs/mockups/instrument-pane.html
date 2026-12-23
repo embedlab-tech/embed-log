@@ -277,7 +277,7 @@ $('thr').onclick=()=>{thr=!thr;$('thr').setAttribute('aria-pressed',thr);paint()
 $('cancel').onclick=()=>{arm=null;$('v').value=(S.mv/1000).toFixed(2);ui();$('v').focus()};
 $('delay').onchange=e=>{delay=+e.target.value;yml();paint()};$('unit').onchange=e=>{unit=e.target.value;yml();paint()};
 const TL='    - id: power_view\n@@      tracks:\n        - { source: power, channels: [current, D0] }\n        - { source: dut, lanes: [threads] }\n';
-const Y={side:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      sources: [dut, power_view]',dock:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      timeline: power_view\n      sources: [dut]',tab:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      sources: [dut]\n    - title: Power\n      timeline: power_view'};
+const Y={side:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      rows:\n        - { views: [dut, power_view], widths: [2, 3] }',dock:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      rows:\n        - { views: [power_view], height: 60 }\n        - { views: [dut] }',tab:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      sources: [dut]\n    - title: Power\n      rows:\n        - { views: [power_view] }'};
 const place=v=>{document.body.dataset.layout=v;const b=$('tabs').children;b[1].hidden=v!=='tab';tab(v==='tab'?'power':'debug');yml()};
 const yml=()=>{$('yml').textContent=Y[document.body.dataset.layout].replace('@@',`      delay: ${delay}ms\n      charge_unit: ${unit}\n`)};
 const tab=v=>{document.body.dataset.tab=v;for(const b of $('tabs').children)b.setAttribute('aria-pressed',b.dataset.v===v)};

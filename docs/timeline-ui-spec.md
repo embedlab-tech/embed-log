@@ -1,11 +1,12 @@
 # Timeline views: current, supply control and traces (UI spec)
 
 **Status:** proposal, not implemented. It adds the user interface to [instrument sources](instrument-sources-design.md).
+**Exact formats:** [instrument contract](instrument-contract.md).
 **Mockup:** [mockups/instrument-pane.html](mockups/instrument-pane.html). Open it in a browser; it runs on simulated data.
 
 ## Summary
 
-A **timeline** is a view that draws one or more tracks over a shared time axis. A track can be current from a PPK2, a digital input or the thread lanes of a Zephyr trace. YAML decides which tracks a timeline has and where it appears: beside the logs, above them or in its own tab.
+A **timeline** is a view that draws one or more tracks over a shared time axis. A track can be current from a PPK2, a digital input or the thread lanes of a Zephyr trace. YAML decides which tracks a timeline has and where it appears first: beside the logs, above them or in its own tab. It can then be moved in the browser.
 
 For an instrument, the view also shows the present reading and, if the policy allows it, controls for output and voltage.
 
@@ -35,31 +36,30 @@ ui:
           lanes: [threads, isr, spans]
   tabs:
     - title: Debug
-      sources: [dut]
-      timeline: power_view
+      rows:
+        - { views: [power_view], height: 40 }
+        - { views: [dut] }
 ```
 
-A timeline is placed in one of three ways:
+A timeline is an ordinary view in the [window space](window-space-spec.md). Its place is only a matter of layout:
 
 | Placement | YAML in a tab | Best for |
 | --- | --- | --- |
-| Above the logs | `timeline: power_view` with `sources` | Wide timelines, many lanes |
-| Beside the logs | `power_view` listed in `sources` | Reading a few logs next to a graph |
-| Own tab | `timeline: power_view` without `sources` | Detailed measurement |
+| Above the logs | Its own row before the logs | Wide timelines, many lanes |
+| Beside the logs | In the same row: `views: [dut, power_view]` | Reading a few logs next to a graph |
+| Own tab | The only view in a tab | Detailed measurement |
 
 Rules:
 
-- A timeline may appear in several tabs. All its appearances share the time range, cursor and selection.
+- A timeline appears in one place at a time and can be moved, resized, removed and added back like a log.
 - An id must not match a source or merge. Unknown sources, channels and lanes are refused when the configuration is loaded, with the location in the file.
 - `channels` and `lanes` default to everything the source offers.
-- As a pane, a timeline follows the existing rules: up to three panes in a tab, and it can be swapped, removed and added back.
 - `delay` and `charge_unit` set the starting values. The user can change both in the view, and the browser remembers it.
-- The user can resize and collapse a timeline above the logs. The browser remembers this.
 
 Without `ui.timelines`, defaults apply:
 
 - An instrument source gets a timeline with all its channels, in the place where its source is listed or, without `ui`, in its own tab.
-- A session with a trace gets the timeline above the logs, as already planned for traces.
+- A session with a trace gets a timeline above the logs with a height of 40, as already planned for traces.
 
 ## Tracks
 
@@ -195,8 +195,10 @@ The Trigkey machine should be the server reference. A slower laptop must be meas
 
 The API follows the trace viewer: ask for a range and a width, get at most that many columns.
 
+The exact answers are in the [instrument contract](instrument-contract.md).
+
 - `GET /api/v1/instrument/<session>/<source>/info`: channels, controls, policy and state.
-- `GET .../window?channel&from&to&px`: columns of minimum, maximum and average, plus gaps and settling periods.
+- `GET .../window?channel&from&to&px`: columns of average, minimum and maximum, plus gaps and settling periods.
 - `GET .../stats?channel&from&to`: the statistics, and whether they are complete.
 - `/ws` sends `{"type": "instrument", "source", "end", "state"}` when there is new data, at the interval the browser asked for: 10 times a second by default and at most 30.
 - Commands use the control operations from the instrument design.
@@ -223,13 +225,13 @@ To avoid disturbing the trace work in progress:
 1. The trace dock is finished as specified, with its own tests and element ids.
 2. Axis, navigation, cursor, selection and drawing loop are then moved into a shared timeline module. The trace tests must keep passing.
 3. The current track is built on that module.
-4. `ui.timelines` and the other placements are added for both.
+4. The dock becomes a view in the window space, and `ui.timelines` is added for both kinds of tracks.
 
 The current view can start before step 2 with a prototype, but it must not become a second, separate timeline.
 
 ## Acceptance criteria
 
-- The same timeline works in all three placements by changing only YAML.
+- The same timeline works in all three placements by changing only YAML, and keeps its range and selection when it is moved.
 - A timeline with a current track and thread lanes keeps one cursor and one range across both.
 - A refused voltage sends nothing to the device, also when the browser's check is bypassed.
 - With the output on, one press of **Apply** sends nothing; **Confirm** sends the voltage once.
@@ -253,7 +255,7 @@ First tests with one PPK2 on 2026-12-23, with a potentiometer as the load:
 
 ## Decisions
 
-1. The trace timeline is no longer limited to a dock above the logs (D8). That stays the default; beside the logs and an own tab are added.
+1. The trace timeline is no longer limited to a dock above the logs (D8). That stays the default; it becomes the first row of a tab, and can be moved like any other view.
 2. Changing the voltage while the output is on needs a confirmation in the browser.
 3. The live view may run 150 ms behind. The delay is configurable, down to 50 ms.
 4. Charge and energy can be shown in Ah and Wh with a chosen prefix, or in C and J.

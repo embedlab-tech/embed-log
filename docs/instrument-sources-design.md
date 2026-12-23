@@ -1,6 +1,6 @@
 # Instrument sources: power measurement and control (design proposal)
 
-**Status:** proposal, not implemented. Names, commands and file formats below are provisional. First PPK2 tests are summarised in the [timeline UI spec](timeline-ui-spec.md#hardware-findings-that-affect-this-view).
+**Status:** proposal, not implemented. Exact names, formats and answers are in the [instrument contract](instrument-contract.md). First PPK2 tests are summarised in the [timeline UI spec](timeline-ui-spec.md#hardware-findings-that-affect-this-view).
 
 ## Summary
 
@@ -114,12 +114,12 @@ The PPK2 always sends 100,000 samples/s. Stored at 4 bytes each, that is about 1
 | --- | --- | --- |
 | Log line | One summary per second | Small |
 | Always recorded | Average, minimum and maximum per 1 ms | about 43 MB/hour |
-| Full detail | Every sample, for short periods only | 0.4 MB/s |
+| Full detail | Every sample with its digital inputs, for short periods only | 0.5 MB/s |
 
 - Every sample contributes to the average, so total charge is preserved. Minimum and maximum keep short spikes visible. Only the shape inside each millisecond is lost.
 - A device slower than the interval is stored at its own rate.
 - Digital inputs are stored as changes, not as samples.
-- The last 60 s of full detail stay in memory, about 24 MB for the PPK2. A period can therefore be saved **after** something interesting has happened.
+- The last 60 s of full detail stay in memory, about 30 MB for the PPK2. A period can therefore be saved **after** something interesting has happened.
 - A capture always has a duration, so it cannot be left running by mistake.
 - When `max_session_size` is reached, sample recording stops with a visible warning. Log lines and controls continue.
 
@@ -127,7 +127,8 @@ Samples do not go into `combined.jsonl` or the live log stream. They are stored 
 
 ```text
 power.samples           # always-recorded level
-power.samples.json      # channels, rates, calibration, gaps and setting changes
+power.levels            # changes of the digital inputs
+power.samples.json      # channels, rates, clock, gaps and setting changes
 power.capture-001.bin   # full detail, one file per capture
 ```
 
@@ -182,7 +183,7 @@ Where it matters, firmware can toggle a pin connected to a PPK2 digital input wh
 ## Display
 
 1. **First version:** summary lines in a normal pane, plus current value, voltage and an output switch in the pane header.
-2. **Later:** a live chart sharing the time axis with the logs. #108 proposes charts for values extracted from logs. Both should use one chart component.
+2. **Then:** a [timeline view](timeline-ui-spec.md) sharing the time axis with the logs. #108 proposes charts for values extracted from logs. Both should use one chart component.
 
 ## PPK2 driver
 
