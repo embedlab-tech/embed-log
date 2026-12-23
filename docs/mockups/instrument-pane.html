@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Instrument pane mockup</title>
+<meta name="claude:search" content="Interactive mockup of a power supply and current measurement pane for the embed-log viewer. A live current graph with thread lanes sits beside a firmware log, above it, or in its own tab. Switch the output, set a voltage, select a time range to read average and charge, and try the measure-only and disconnected states. Runs on simulated data in a compact monospaced log viewer style.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#fbf6ee,#282c34);--panel:light-dark(#f4ede1,#21252b);--header:light-dark(#efe6d8,#21252b);
+--text:light-dark(#3f3a33,#c3c9d4);--dim:light-dark(#6b6257,#959dab);--accent:light-dark(#2f7bbd,#61afef);
+--border:light-dark(#d7cbb8,#3e4451);--sel:light-dark(#e6dac6,#3e4451);
+--red:light-dark(#b6404b,#e06c75);--green:light-dark(#2f7f4f,#98c379);--amber:light-dark(#8a5b00,#e5c07b);--onfill:light-dark(#fff,#1d2025)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.5 'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}
+button,input{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:4px 10px}
+button{cursor:pointer;white-space:nowrap}
+button:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+button:disabled{opacity:.5;cursor:not-allowed}
+button[aria-pressed=true]{background:var(--sel);border-color:var(--accent);color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.mock{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;padding:8px 12px;border-bottom:1px dashed var(--border)}
+.mock h1{font-size:14px;margin:0}.mock p{margin:0;color:var(--dim);flex:1 1 220px}
+.seg{display:inline-flex}.seg button{border-radius:0;margin-left:-1px}.seg button:first-child{border-radius:4px 0 0 4px;margin:0}.seg button:last-child{border-radius:0 4px 4px 0}
+.seg button[aria-pressed=true]{position:relative;z-index:1}
+.top{display:flex;align-items:center;gap:10px;height:44px;padding:0 12px;background:var(--header);border-bottom:1px solid var(--border);flex:none}
+.top b{color:var(--accent);font-size:14px}.top span:last-child{margin-left:auto;color:var(--green);border:1px solid;border-radius:3px;padding:1px 8px;white-space:nowrap}
+.panes{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr)}
+body[data-layout=dock] .panes{grid-template:minmax(0,3fr) minmax(0,2fr)/minmax(0,1fr)}body[data-layout=dock] .pw{order:-1;border:0;border-bottom:2px solid var(--border)}
+body[data-layout=tab] .panes{grid-template-columns:minmax(0,1fr)}body[data-layout=tab] .pw{border:0}body[data-layout=tab][data-tab=debug] .pw,body[data-layout=tab][data-tab=power] .dut{display:none}
+details{flex:1 0 100%}summary{cursor:pointer;color:var(--accent)}pre{margin:6px 0 0;overflow-x:auto}
+.pane{display:flex;flex-direction:column;min-height:0}
+.pane+.pane{border-left:1px solid var(--border)}
+.head{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;padding:5px 10px;background:var(--header);border-bottom:1px solid var(--border);min-height:39px}
+.head b{flex:none}.head span{color:var(--dim);flex:1}
+.log{flex:1;min-height:0;overflow:auto;padding:6px 0}
+.log button{display:flex;gap:10px;width:100%;text-align:left;background:none;border:0;border-radius:0;padding:1px 10px;white-space:pre-wrap;overflow-wrap:anywhere}
+.log button:hover{background:var(--sel);color:inherit}
+.log time{color:var(--dim);flex:none}.log .hit{background:var(--sel);box-shadow:inset 3px 0 var(--accent)}
+.log .cmd{color:var(--amber)}.log .err{color:var(--red)}
+.supply{display:grid;grid-template-columns:minmax(150px,1fr) auto minmax(290px,1.6fr);gap:12px 28px;padding:12px;border-bottom:1px solid var(--border);align-items:start}
+.lab{color:var(--dim);display:block;margin-bottom:4px}
+.big{font-size:30px;line-height:1.15;font-weight:700;white-space:nowrap}
+.sw{display:flex;align-items:center;gap:10px;padding:5px 12px 5px 6px;border-radius:20px;font-weight:700;min-width:104px}
+.sw i{width:40px;height:22px;border-radius:11px;background:var(--border);position:relative;flex:none}
+.sw i::after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:var(--bg);left:3px;top:3px;transition:left .12s}
+.sw[aria-checked=true]{border-color:var(--green);color:var(--green)}.sw[aria-checked=true] i{background:var(--green)}.sw[aria-checked=true] i::after{left:21px}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.step{display:inline-flex}.step button{width:32px;padding:4px 0}.step input{width:68px;text-align:right;border-radius:0;border-inline:0;background:var(--bg)}
+.step button:first-child{border-radius:4px 0 0 4px}.step button:last-child{border-radius:0 4px 4px 0}
+.step input[aria-invalid=true]{box-shadow:inset 0 0 0 2px var(--red)}
+#apply:not(:disabled){background:var(--accent);border-color:var(--accent);color:var(--onfill);font-weight:700}
+#msg{padding:6px 12px;border-bottom:1px solid var(--border);color:var(--dim);min-height:33px}
+#msg.warn{color:var(--amber)}#msg.bad{color:var(--red)}
+.tools{display:flex;flex-wrap:wrap;gap:6px 10px;padding:8px 12px 0;align-items:center}.tools .end{margin-left:auto;display:flex;gap:6px}
+#live[aria-pressed=true]{background:var(--accent);color:var(--onfill)}
+.plot{flex:1;min-height:210px;position:relative;margin:6px 12px 0}
+canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:pan-y}
+.stats{border-top:1px solid var(--border);padding:8px 12px 10px}
+.stats p{margin:0 0 4px;display:flex;flex-wrap:wrap;gap:2px 12px;align-items:center}.stats em{font-style:normal;color:var(--amber)}
+.stats p button{padding:0 8px}
+dl{margin:0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px 12px}
+dt{color:var(--dim)}dd{margin:0;font-weight:700;font-size:15px;white-space:nowrap}
+@media(min-width:900px){body[data-layout=dock] .pw{display:grid;grid-template:auto auto minmax(0,1fr) auto/330px minmax(0,1fr)}
+body[data-layout=dock] .pw .head{grid-column:1/-1}body[data-layout=dock] .supply{grid-area:2/1/4/2;display:flex;flex-direction:column;border:0;border-right:1px solid var(--border);overflow:auto;gap:10px}
+body[data-layout=dock] #msg{grid-area:4/1;border:0;border-right:1px solid var(--border)}body[data-layout=dock] .tools{grid-area:2/2}body[data-layout=dock] .plot{grid-area:3/2;min-height:0}body[data-layout=dock] .stats{grid-area:4/2}body[data-layout=dock] #plog{grid-area:2/2/5/3}}
+@media(max-width:1050px){.supply{grid-template-columns:minmax(0,1fr) auto}.supply .volt{grid-column:1/-1}}
+@media(max-width:760px){html,body{height:auto}.panes,body[data-layout=dock] .panes{grid-template-rows:none;grid-template-columns:minmax(0,1fr)}.pane+.pane{border:0}.pane.pw{order:-1}.log{max-height:300px}.pw .log{max-height:420px}.plot{flex:none;height:260px}
+button{min-height:40px}.log button{min-height:0}.step input{font-size:16px}dl{grid-template-columns:repeat(2,minmax(0,1fr))}.tools .end{margin:0}}
+@media(prefers-reduced-motion:reduce){.sw i::after{transition:none}}
+</style>
+</head>
+<body>
+<div class="mock">
+  <h1>Instrument pane mockup</h1>
+  <p>Simulated board and measurements. No device is connected. <span id="fps"></span></p>
+  <div class="seg" id="lay" role="group" aria-label="Layout to show">
+    <button data-v="side" aria-pressed="true">Beside logs</button><button data-v="dock" aria-pressed="false">Above logs</button><button data-v="tab" aria-pressed="false">Own tab</button>
+  </div>
+  <div class="seg" id="scene" role="group" aria-label="State to show">
+    <button data-v="ok" aria-pressed="true">Normal</button><button data-v="ro" aria-pressed="false">Measure only</button><button data-v="gone" aria-pressed="false">Disconnected</button>
+  </div>
+  <details><summary>YAML for this layout</summary><pre id="yml"></pre></details>
+</div>
+<div class="top"><b>embed-log</b><div class="seg" id="tabs" role="group" aria-label="Tabs"><button data-v="debug" aria-pressed="true">Debug</button><button data-v="power" aria-pressed="false" hidden>Power</button></div><span>WS: connected</span></div>
+<main class="panes">
+  <section class="pane dut" aria-label="DUT_UART">
+    <div class="head"><b>DUT_UART</b><span id="lcount"></span></div>
+    <div class="log" id="dut"></div>
+  </section>
+  <section class="pane pw" aria-label="power">
+    <div class="head"><b>power</b><span id="info"></span>
+      <div class="seg" id="view" role="group" aria-label="View"><button data-v="graph" aria-pressed="true">Graph</button><button data-v="log" aria-pressed="false">Text</button></div>
+    </div>
+    <div class="supply">
+      <div><span class="lab">Current, last 1 s</span><div class="big" id="now">-</div></div>
+      <div id="outbox"><span class="lab" id="outl">Output</span><button class="sw" id="out" role="switch" aria-checked="false" aria-labelledby="outl outt"><i></i><span id="outt">Off</span></button></div>
+      <div class="volt"><span class="lab" id="vl"></span>
+        <form class="row" id="vf">
+          <span class="step"><button type="button" id="dn" aria-label="Lower by 0.1 V">−</button><input id="v" inputmode="decimal" autocomplete="off" aria-label="New voltage in volts" aria-describedby="msg"><button type="button" id="up" aria-label="Raise by 0.1 V">+</button></span>
+          <span class="seg" id="pre" role="group" aria-label="Voltage presets"></span>
+          <button id="apply">Apply</button>
+        </form>
+      </div>
+    </div>
+    <div id="msg" role="status"></div>
+    <div id="graph" style="display:contents">
+      <div class="tools">
+        <div class="seg" id="span" role="group" aria-label="Time shown"><button data-v="10" aria-pressed="false">10 s</button><button data-v="30" aria-pressed="true">30 s</button><button data-v="60" aria-pressed="false">60 s</button></div>
+        <div class="seg" id="scale" role="group" aria-label="Current scale"><button data-v="log" aria-pressed="true">Log scale</button><button data-v="lin" aria-pressed="false">Linear</button></div>
+        <button id="thr" aria-pressed="true">Threads</button>
+        <button id="live" aria-pressed="true">Live</button>
+        <div class="end"><button id="cap">Capture 5 s</button><button id="save">Save last 10 s</button></div>
+      </div>
+      <div class="plot"><canvas id="c" role="img" aria-label="Current over time, with output and voltage changes marked"></canvas></div>
+      <div class="stats"><p><b id="sname"></b><button id="clr" hidden>Clear selection</button><em id="snote"></em></p><dl id="dl"></dl></div>
+    </div>
+    <div class="log" id="plog" hidden></div>
+  </section>
+</main>
+<script>
+{
+const $=i=>document.getElementById(i),DT=20,MIN=1800,MAX=3300,SETTLE=500;
+const S={on:false,mv:1800,by:'config',scene:'ok',settle:0,boot:0,tick:0,phase:0},H=[],E=[],L=[],P=[],K=[];
+let thr=true,T0=Math.floor(Date.now()/DT)*DT-45000,t=T0,live=true,end=0,span=30000,log=true,sel=null,cur=null,capTo=0,capFrom=0,flash=null,seed=7;
+const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+const V=m=>(m/1000).toFixed(2)+' V';
+const si=(x,u)=>{if(x==null||!isFinite(x))return'-';const a=Math.abs(x);const[f,p]=a>=1?[1,'']:a>=1e-3?[1e3,'m']:a>=1e-6?[1e6,'µ']:[1e9,'n'];const y=x*f;return(Math.abs(y)>=100?y.toFixed(0):y.toFixed(Math.abs(y)>=10?1:2))+' '+p+u};
+const clock=x=>{const d=new Date(x);return[d.getHours(),d.getMinutes(),d.getSeconds()].map(n=>String(n).padStart(2,'0')).join(':')+'.'+String(d.getMilliseconds()).padStart(3,'0')};
+const dut=(m,c='')=>L.push({t,m,c}),pw=(m,c='')=>P.push({t,m,c});
+function setOut(on,by){S.on=on;S.settle=0;S.boot=0;if(on)S.settle=t+SETTLE;E.push({t,l:on?'On':'Off'});pw(`output=${on?'on':'off'} voltage=${S.mv}mV requested_by=${by}`,'cmd')}
+function setV(mv,by){S.mv=mv;S.by=by;if(S.on){S.settle=t+SETTLE;S.boot=0}E.push({t,l:V(mv)});pw(`voltage=${mv}mV output=${S.on?'on':'off'} requested_by=${by}`,'cmd')}
+function step(){
+  let a=1.6e-7*(.8+rnd()*.4),lo=a*.6,hi=a*1.5,f=0,d=0,k=0;
+  if(S.scene==='gone'){f=2}
+  else if(S.on){
+    if(t<S.settle)f=1;
+    else{
+      if(!S.boot){S.boot=t;S.tick=0;dut('*** Booting Zephyr OS ***');dut('<inf> app: reset cause: power-on')}
+      const p=t-S.boot;
+      if(p<400){a=(6.4+rnd()*1.6)*1e-3;lo=a*.7;hi=a*1.5;k=1}
+      else{
+        const q=(p-400)%2500;
+        if(q===0){if(!S.tick)dut('<inf> power: entering low power');else dut(`<inf> sensor: temperature ${(21.2+rnd()*.6).toFixed(1)} C`);S.tick++}
+        if(q===40&&S.tick>1)dut('<dbg> radio: sent 24 bytes');
+        if(q<80&&S.tick>1){a=(4.6+rnd())*1e-3;lo=1.8e-3;hi=(11+rnd()*4)*1e-3;d=1;k=q<40?2:4}
+        else{a=2.4e-6*(.95+rnd()*.1);lo=1.9e-6;hi=3.3e-6}
+      }
+    }
+  }
+  if(t-T0>=34000&&t-T0<34300)f=2;
+  if(t-T0===34300)pw('300 ms of samples lost','err');
+  H.push({a,lo,hi,f,d,k,mv:S.mv,on:S.on});
+  if((t-T0)%1000===980&&!f){const r=stat(t-1000,t);if(r.n)pw(`avg=${si(r.avg,'A')} min=${si(r.min,'A')} max=${si(r.max,'A')}`.replace(/ (?=[mµn]?A)/g,''))}
+  if(capTo&&t>=capTo){K.push([capFrom,capTo]);pw('capture saved duration=5s file=power.capture-00'+K.length+'.bin','cmd');note('Saved 5 s in full detail.');capTo=0}
+  t+=DT;
+}
+function stat(x0,x1){let n=0,s=0,e=0,min=1/0,max=0,g=0,u=0;const i0=Math.max(0,Math.floor((x0-T0)/DT)),i1=Math.min(H.length,Math.ceil((x1-T0)/DT));
+  for(let i=i0;i<i1;i++){const h=H[i];if(h.f===2){g++;continue}if(h.f===1){u++;continue}n++;s+=h.a;if(h.on)e+=h.a*h.mv/1000;min=Math.min(min,h.lo);max=Math.max(max,h.hi)}
+  return{n,avg:n?s/n:null,min:n?min:null,max:n?max:null,q:s*DT/1000,e:e*DT/1000,gap:g*DT/1000,un:u*DT/1000}}
+let nt=0;function note(m){flash=m;clearTimeout(nt);nt=setTimeout(()=>{flash=null;ui()},4000);ui()}
+// Opening history: the session is already running.
+for(;t<T0+45000;){if(t===T0+1000)setOut(true,'ui');if(t===T0+20000)setV(3000,'cli');step()}
+$('v').value=(S.mv/1000).toFixed(2);
+$('pre').innerHTML=[1800,2500,3000,3300].map(m=>`<button type="button" data-v="${m}">${(m/1000).toFixed(1)}</button>`).join('');
+const draft=()=>{const s=$('v').value.trim().replace(',','.');return/^\d+(\.\d+)?$/.test(s)?Math.round(+s*1000):NaN};
+function ui(){
+  const d=draft(),gone=S.scene==='gone',ro=S.scene==='ro',lock=gone||ro,over=d>MAX,under=d<MIN,bad=isNaN(d)||over||under,set=t<S.settle&&S.on;
+  $('info').textContent=gone?'PPK2, not connected':`PPK2, ${ro?'ampere':'source'} mode, 100,000 samples/s`;
+  const r=stat(t-1000,t);$('now').textContent=gone?'No data':set?'Settling':si(r.avg,'A');
+  $('out').setAttribute('aria-checked',S.on);$('outt').textContent=gone?'Off':S.on?'On':'Off';$('out').disabled=lock;
+  $('outbox').hidden=ro;$('vl').textContent=ro?`External supply, ${V(S.mv)} in the configuration`:`Voltage set to ${V(S.mv)}, allowed ${V(MIN)} to ${V(MAX)}`;
+  $('vf').hidden=ro;for(const x of $('vf').querySelectorAll('button,input'))x.disabled=gone;
+  $('dn').disabled=gone||isNaN(d)||d<=MIN;$('up').disabled=gone||isNaN(d)||d>=MAX;
+  $('v').setAttribute('aria-invalid',bad);$('apply').disabled=gone||bad||d===S.mv;
+  $('apply').textContent=bad||d===S.mv?'Apply':'Apply '+V(d);
+  for(const b of $('pre').children)b.setAttribute('aria-pressed',+b.dataset.v===d);
+  $('cap').disabled=lock||!!capTo;$('save').disabled=lock;$('cap').textContent=capTo?`Capturing, ${Math.ceil((capTo-t)/1000)} s left`:'Capture 5 s';
+  let m='',c='';
+  if(gone){m='PPK2 disconnected. Trying to reconnect. Output will stay off until you switch it on.';c='bad'}
+  else if(ro)m='Measure only. The board has its own supply, and the configuration has no policy that allows control.';
+  else if(isNaN(d)){m='Enter a voltage in volts, such as 3.00.';c='bad'}
+  else if(over){m=`${V(d)} is above the policy maximum of ${V(MAX)}. Nothing was sent.`;c='bad'}
+  else if(under){m=`${V(d)} is below the policy minimum of ${V(MIN)}. Nothing was sent.`;c='bad'}
+  else if(d!==S.mv&&S.on){m='The output is on. Changing the voltage may interrupt power and restart the board.';c='warn'}
+  else if(d!==S.mv)m=`Not applied yet. The output would still use ${V(S.mv)}.`;
+  else if(flash)m=flash;
+  else if(set)m='Waiting for the reading to settle.';
+  else m=S.on?`Output is on at ${V(S.mv)}. Voltage last set by ${S.by}.`:`Output is off. It will switch on at ${V(S.mv)}.`;
+  if($('msg').textContent!==m)$('msg').textContent=m;$('msg').className=c;
+  $('live').setAttribute('aria-pressed',live);
+}
+function lines(el,A,key){
+  if(el._n===A.length&&el._c===cur)return;const stick=el.scrollHeight-el.scrollTop-el.clientHeight<30||!el._n;el._n=A.length;el._c=cur;
+  let hit=-1;if(cur!=null)A.forEach((l,i)=>{if(l.t<=cur)hit=i});
+  const f=Math.max(0,A.length-300);el.innerHTML=A.slice(f).map((l,i)=>`<button data-t="${l.t}" class="${l.c}${i+f===hit?' hit':''}"><time>${clock(l.t)}</time><span>${l.m.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</span></button>`).join('');
+  if(cur!=null&&hit>=f){const h=el.querySelector('.hit');if(h)el.scrollTop=h.offsetTop-el.offsetTop-el.clientHeight/2}else if(stick&&live)el.scrollTop=el.scrollHeight}
+let pal=null,palAt=0;
+const probe=document.createElement('i');probe.hidden=true;document.body.append(probe);
+const col=n=>{probe.style.color=`var(--${n})`;return getComputedStyle(probe).color};
+const cv=$('c'),g=cv.getContext('2d');let G=null;
+function draw(){
+  const W=cv.clientWidth,Hh=cv.clientHeight;if(!W)return;const dpr=devicePixelRatio||1;
+  if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(Hh*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(Hh*dpr)}
+  g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,Hh);g.font="12px 'JetBrains Mono',ui-monospace,monospace";
+  if(!pal||performance.now()-palAt>500){pal={t:col('text'),d:col('dim'),a:col('accent'),b:col('border'),m:col('amber'),r:col('red'),gr:col('green'),p:col('panel')};palAt=performance.now()}const C=pal;
+  const l=62,r=W-6,top=34,bot=Hh-50-(thr?56:0),x1=live?Math.min(t,Date.now()-60):end,x0=x1-span,X=q=>l+(q-x0)/(x1-x0)*(r-l);
+  G={l,r,x0,x1};
+  let mx=1e-3;for(let i=Math.max(0,Math.floor((x0-T0)/DT));i<Math.min(H.length,(x1-T0)/DT);i++)if(!H[i].f)mx=Math.max(mx,H[i].hi);
+  const u=[1,2,5,10,20,50,100].map(v=>v*1e-3).find(v=>v>=mx)||.2;
+  const Y=v=>log?bot-(Math.log10(Math.max(v,1e-7))+7)/6*(bot-top):bot-v/u*(bot-top);
+  const tk=log?[1e-7,1e-6,1e-5,1e-4,1e-3,1e-2,1e-1]:[0,.25,.5,.75,1].map(k=>k*u);
+  g.textBaseline='middle';g.lineWidth=1;
+  for(const v of tk){const y=Math.round(Y(v))+.5;g.strokeStyle=C.b;g.beginPath();g.moveTo(l,y);g.lineTo(r,y);g.stroke();g.fillStyle=C.d;g.textAlign='right';g.fillText(v?si(v,'A').replace(/\.0+(?= )/,''):'0 A',l-6,y)}
+  const st=span/(r-l>420?6:3);g.textAlign='center';for(let q=Math.ceil(x0/st)*st;q<=x1;q+=st){const x=X(q);if(x>l+28&&x<r-28){g.fillStyle=C.d;g.fillText(clock(q).slice(0,8),x,Hh-8)}}
+  g.save();g.beginPath();g.rect(l,0,r-l,Hh);g.clip();
+  if(sel){g.fillStyle=C.a;g.globalAlpha=.16;g.fillRect(X(sel[0]),top,X(sel[1])-X(sel[0]),bot-top);g.globalAlpha=1}
+  const avg=new Path2D;let pen=false;const bad=[];g.fillStyle=C.a;
+  const cw=span/(r-l);for(let c0=Math.floor((x0-T0)/cw),q=c0;q<=c0+(r-l);q++){const x=X(T0+q*cw),a=Math.floor(q*cw/DT),b=Math.max(a+1,Math.floor((q+1)*cw/DT));let n=0,s=0,lo=1/0,hi=0,f=0,dg=0,has=0,k=0;
+    for(let i=Math.max(0,a);i<Math.min(b,H.length);i++){const h=H[i];has=1;dg|=h.d;k|=h.k;if(h.f){f=Math.max(f,h.f);continue}n++;s+=h.a;lo=Math.min(lo,h.lo);hi=Math.max(hi,h.hi)}
+    if(f&&!n)bad.push([x,f]);if(thr&&k)for(let z=0;z<3;z++)if(k>>z&1){g.fillStyle=C.gr;g.fillRect(x,bot+36+z*17,1.4,12);g.fillStyle=C.a}
+    if(n){g.globalAlpha=.35;const y=Y(hi);g.fillRect(x,y,1.05,Math.max(1,Y(lo)-y));g.globalAlpha=1;pen?avg.lineTo(x,Y(s/n)):avg.moveTo(x,Y(s/n));pen=true}else pen=false;
+    if(has&&!f){g.fillStyle=C.gr;g.fillRect(x,dg?bot+13:bot+25,1.05,dg?14:2);g.fillStyle=C.a}}
+  g.strokeStyle=C.a;g.lineWidth=1.6;g.stroke(avg);
+  for(let i=0;i<bad.length;){let j=i;while(j+1<bad.length&&bad[j+1][0]<bad[j][0]+1.5&&bad[j+1][1]===bad[i][1])j++;const x=bad[i][0],w=bad[j][0]-x+1,k=bad[i][1]===2?C.r:C.m;
+    g.save();g.beginPath();g.rect(x,top,w,bot-top);g.clip();g.globalAlpha=.14;g.fillStyle=k;g.fillRect(x,top,w,bot-top);g.globalAlpha=.7;g.strokeStyle=k;g.lineWidth=1;g.beginPath();for(let z=x-(bot-top);z<x+w;z+=8){g.moveTo(z,bot);g.lineTo(z+bot-top,top)}g.stroke();g.restore();
+    const tx=bad[i][1]===2?'Lost':'Settling';if(w>g.measureText(tx).width+8){g.fillStyle=k;g.textAlign='center';g.fillText(tx,x+w/2,top+12)}i=j+1}
+  let le=-99,row=0;for(const e of E){const x=X(e.t);if(x<l-60||x>r)continue;g.strokeStyle=C.m;g.lineWidth=1;g.setLineDash([3,3]);g.beginPath();g.moveTo(x,top);g.lineTo(x,bot);g.stroke();g.setLineDash([]);const w=g.measureText(e.l).width;row=x<le+6?1-row:0;le=x+w;g.fillStyle=C.m;const right=x+w>r;g.textAlign=right?'right':'left';g.fillText(e.l,x,row?24:9)}
+  for(const[a,b]of K.concat(capTo?[[capFrom,t]]:[])){g.fillStyle=C.m;g.fillRect(X(a),bot-4,X(b)-X(a),4)}
+  if(cur!=null){const x=X(cur);g.strokeStyle=C.t;g.lineWidth=1;g.beginPath();g.moveTo(x,top);g.lineTo(x,bot);g.stroke();const h=H[Math.floor((cur-T0)/DT)];if(h&&x>=l&&x<=r){const s=h.f?(h.f===2?'lost':'settling'):si(h.a,'A'),w=g.measureText(s).width+10,bx=Math.min(x+4,r-w);g.fillStyle=C.p;g.fillRect(bx,bot-26,w,18);g.strokeStyle=C.b;g.strokeRect(bx+.5,bot-25.5,w,18);g.fillStyle=C.t;g.textAlign='left';g.fillText(s,bx+5,bot-16)}}
+  g.restore();g.fillStyle=C.d;g.textAlign='right';g.fillText('D0',l-6,bot+21);if(thr)['main','sensor','radio'].forEach((n,z)=>g.fillText(n,l-6,bot+42+z*17));
+}
+function stats(){
+  const x1=live?t:end,x0=x1-span;
+  const a=sel?sel[0]:Math.max(x0,T0),b=sel?sel[1]:x1,z=stat(a,b);
+  $('sname').textContent=(sel?'Selection, ':'Shown, ')+((b-a)/1000).toFixed(sel?2:0)+' s';$('clr').hidden=!sel;
+  $('snote').textContent=[z.gap?`Incomplete: ${z.gap.toFixed(2)} s lost`:'',z.un?`${z.un.toFixed(2)} s settling left out`:''].filter(Boolean).join('. ');
+  $('dl').innerHTML=[['Average',si(z.avg,'A')],['Minimum',si(z.min,'A')],['Maximum',si(z.max,'A')],['Charge',si(z.q,'C')],['Energy, calculated',si(z.e,'J')]].map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('');
+}
+function paint(){ui();stats();lines($('dut'),L);$('lcount').textContent=L.length+' lines';if($('plog').hidden)draw();else lines($('plog'),P)}
+const pick=(id,fn)=>$(id).addEventListener('click',e=>{const b=e.target.closest('button');if(!b||b.disabled)return;for(const o of $(id).children)o.setAttribute('aria-pressed',o===b);fn(b.dataset.v);paint()});
+pick('scene',v=>{flash=null;if(v==='ro'&&!S.on)setOut(true,'external');if(v==='gone'&&S.scene!=='gone'){if(S.on){S.on=false;S.settle=0;S.boot=0}capTo=0;E.push({t,l:'Disconnected'});pw('PPK2 disconnected','err')}if(S.scene==='gone'&&v!=='gone'){E.push({t,l:'Connected'});pw(`PPK2 connected output=off voltage=${S.mv}mV`,'cmd')}S.scene=v});
+pick('span',v=>{span=v*1000});pick('scale',v=>{log=v==='log'});
+pick('view',v=>{const G=v==='graph';$('graph').style.display=G?'contents':'none';$('graph').hidden=!G;$('plog').hidden=G});
+$('pre').addEventListener('click',e=>{const b=e.target.closest('button');if(b){$('v').value=(b.dataset.v/1000).toFixed(2);ui()}});
+$('v').addEventListener('input',ui);$('v').addEventListener('keydown',e=>{if(e.key==='Escape'){$('v').value=(S.mv/1000).toFixed(2);ui()}});
+const bump=k=>{const d=draft();if(!isNaN(d)){$('v').value=(Math.min(MAX,Math.max(MIN,d+k))/1000).toFixed(2);ui()}};
+$('dn').onclick=()=>bump(-100);$('up').onclick=()=>bump(100);
+$('vf').addEventListener('submit',e=>{e.preventDefault();const d=draft();if(!$('apply').disabled){setV(d,'ui');$('v').value=(d/1000).toFixed(2);paint()}});
+$('out').onclick=()=>{setOut(!S.on,'ui');paint()};
+$('cap').onclick=()=>{capFrom=t;capTo=t+5000;ui()};
+$('save').onclick=()=>{K.push([t-10000,t]);pw('capture saved last=10s file=power.capture-00'+K.length+'.bin','cmd');note('Saved the last 10 s in full detail.');paint()};
+const freeze=()=>{if(live){live=false;end=t}};
+$('live').onclick=()=>{live=!live;if(live){sel=null;cur=null}else end=t;paint()};
+$('clr').onclick=()=>{sel=null;paint()};
+const at=e=>{const x=e.clientX-cv.getBoundingClientRect().left;return Math.min(G.x1,Math.max(G.x0,G.x0+(x-G.l)/(G.r-G.l)*(G.x1-G.x0)))};let drag=null;
+cv.addEventListener('pointerdown',e=>{if(!G)return;freeze();draw();drag=at(e);sel=null;cur=drag;cv.setPointerCapture(e.pointerId);paint()});
+cv.addEventListener('pointermove',e=>{if(drag==null)return;const x=at(e);sel=Math.abs(x-drag)>G.x1/G.x1*span/200?[Math.min(x,drag),Math.max(x,drag)]:null;cur=sel?null:x;paint()});
+for(const n of['pointerup','pointercancel'])cv.addEventListener(n,()=>{drag=null});
+for(const i of['dut','plog'])$(i).addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const q=+b.dataset.t;freeze();cur=q;sel=null;if(q<end-span||q>end)end=Math.min(t,q+span/2);paint()});
+$('thr').onclick=()=>{thr=!thr;$('thr').setAttribute('aria-pressed',thr);paint()};
+const TL='    - id: power_view\n      tracks:\n        - { source: power, channels: [current, D0] }\n        - { source: dut, lanes: [threads] }\n';
+const Y={side:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      sources: [dut, power_view]',dock:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      timeline: power_view\n      sources: [dut]',tab:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      sources: [dut]\n    - title: Power\n      timeline: power_view'};
+const place=v=>{document.body.dataset.layout=v;const b=$('tabs').children;b[1].hidden=v!=='tab';tab(v==='tab'?'power':'debug');$('yml').textContent=Y[v]};
+const tab=v=>{document.body.dataset.tab=v;for(const b of $('tabs').children)b.setAttribute('aria-pressed',b.dataset.v===v)};
+pick('lay',place);pick('tabs',tab);place('side');
+const ro=new ResizeObserver(()=>{if(G)draw()});ro.observe(cv);
+paint();document.fonts?.ready.then(paint);
+const calm=matchMedia('(prefers-reduced-motion:reduce)');let slow=0,frames=0,since=performance.now(),cost=0;
+const loop=()=>{requestAnimationFrame(loop);const w=performance.now(),n=Math.min(500,Math.floor((Date.now()-t)/DT));for(let i=0;i<n;i++)step();
+  if(w-slow>250){slow=w;paint()}else if(live&&!calm.matches&&$('plog').hidden)draw();
+  frames++;cost+=performance.now()-w;if(w-since>1000){$('fps').textContent=`${Math.round(frames*1000/(w-since))} frames/s, ${(cost/frames).toFixed(1)} ms each.`;frames=0;cost=0;since=w}};
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>

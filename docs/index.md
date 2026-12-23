@@ -9,6 +9,7 @@
 - [Runtime dictionaries](runtime-dictionaries.md) — explicit per-UART staging, activation and FWU limitations.
 - [Architecture](architecture.md) — runtime and session design.
 - [Instrument sources design](instrument-sources-design.md) — proposal for power measurement and control, starting with the PPK2.
+- [Timeline UI spec](timeline-ui-spec.md) — proposal for current, supply control and trace views, with a [mockup](mockups/instrument-pane.html).
 - [Development](development.md) — local build and test workflow.
 - [Releasing](releasing.md) — release artifacts and installers.
 - [STM hardware CI](hardware-ci.md) — dedicated lab-runner setup.

@@ -1,6 +1,6 @@
 # Instrument sources: power measurement and control (design proposal)
 
-**Status:** proposal, not implemented. Names, commands and file formats below are provisional. Nothing here has been tested on hardware yet.
+**Status:** proposal, not implemented. Names, commands and file formats below are provisional. First PPK2 tests are summarised in the [timeline UI spec](timeline-ui-spec.md#hardware-findings-that-affect-this-view).
 
 ## Summary
 
@@ -54,7 +54,7 @@ trait InstrumentDriver {
 | Detect lost samples, if the device allows it | Recent-samples buffer and captures |
 | Encode commands | Commands, confirmation and logging of changes |
 
-`Applied` says whether the device confirmed the value or it was only sent. The PPK2 does not answer these commands, and the user must be able to see that difference.
+`Applied` says whether the device confirmed the value or it was only sent. The PPK2 does not answer these commands. Its voltage setting can be read back; no readback of the output switch is known yet. The user must be able to see that difference.
 
 ### Checked against two devices
 
@@ -165,6 +165,7 @@ A wrong voltage can permanently damage a board.
 - Voltage can only be changed within the range set in the policy, which has no default.
 - Values outside the range are rejected, never adjusted to fit.
 - Output is off when embed-log starts, until something switches it on.
+- The voltage is always set before the output is first switched on. The tested PPK2 had kept a setting of 5000 mV.
 - Output is switched off when embed-log exits normally, unless `on_exit: keep` is set.
 - After a reconnect, output stays off and the log says so.
 - Starting a new session does not change output or voltage. The new session begins with a line showing the current state.

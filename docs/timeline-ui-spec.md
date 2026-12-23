@@ -1,0 +1,234 @@
+# Timeline views: current, supply control and traces (UI spec)
+
+**Status:** proposal, not implemented. It adds the user interface to [instrument sources](instrument-sources-design.md).
+**Mockup:** [mockups/instrument-pane.html](mockups/instrument-pane.html). Open it in a browser; it runs on simulated data.
+
+## Summary
+
+A **timeline** is a view that draws one or more tracks over a shared time axis. A track can be current from a PPK2, a digital input or the thread lanes of a Zephyr trace. YAML decides which tracks a timeline has and where it appears: beside the logs, above them or in its own tab.
+
+For an instrument, the view also shows the present reading and, if the policy allows it, controls for output and voltage.
+
+## Goals
+
+- See current, firmware logs and thread activity at the same moment.
+- Switch output and set voltage without a wrong value being sent by accident.
+- Draw at the display's refresh rate, live and while panning, without slowing capture.
+- Add another kind of track without changing layout, navigation or configuration rules.
+
+## Configuration
+
+```yaml
+ui:
+  timelines:
+    - id: power_view
+      title: Power and threads      # default: the id
+      span: 30s                     # time shown at start
+      tracks:
+        - source: power             # an instrument source
+          channels: [current, D0]
+          scale: log                # log or linear
+          height: 3                 # relative to the other tracks
+        - source: dut               # a source with parser zephyr-trace
+          lanes: [threads, isr, spans]
+  tabs:
+    - title: Debug
+      sources: [dut]
+      timeline: power_view
+```
+
+A timeline is placed in one of three ways:
+
+| Placement | YAML in a tab | Best for |
+| --- | --- | --- |
+| Above the logs | `timeline: power_view` with `sources` | Wide timelines, many lanes |
+| Beside the logs | `power_view` listed in `sources` | Reading a few logs next to a graph |
+| Own tab | `timeline: power_view` without `sources` | Detailed measurement |
+
+Rules:
+
+- A timeline may appear in several tabs. All its appearances share the time range, cursor and selection.
+- An id must not match a source or merge. Unknown sources, channels and lanes are refused when the configuration is loaded, with the location in the file.
+- `channels` and `lanes` default to everything the source offers.
+- As a pane, a timeline follows the existing rules: up to three panes in a tab, and it can be swapped, removed and added back.
+- The user can resize and collapse a timeline above the logs. The browser remembers this.
+
+Without `ui.timelines`, defaults apply:
+
+- An instrument source gets a timeline with all its channels, in the place where its source is listed or, without `ui`, in its own tab.
+- A session with a trace gets the timeline above the logs, as already planned for traces.
+
+## Tracks
+
+| Track | Drawn as | Source |
+| --- | --- | --- |
+| Analog | Average line over a minimum-maximum band | Instrument channel |
+| Digital | High and low levels | Instrument channel |
+| Lanes | One bar row per thread, interrupts and spans | Zephyr trace |
+| Events | Marked vertical lines | Setting changes, markers |
+
+The timeline provides the axis, zoom, pan, cursor, selection, gaps and events. A track only answers three questions: what to draw for a range and width, what is at a point, and what the statistics are for a range.
+
+Values extracted from logs (#108) can later become another analog track.
+
+### Shared time
+
+Sources have different clocks: logs are stamped on arrival, traces use the device clock, and PPK2 time comes from counting samples. The axis uses host time as nanoseconds since the start of the session, which stays exact in JavaScript for about 104 days.
+
+Each track converts its own time and reports its uncertainty. When the uncertainty is wider than one pixel, the cursor shows it as a band. Two events closer than the combined uncertainty must not be presented as ordered.
+
+## Supply view
+
+### Reading and controls
+
+- **Current** is the average of the last second, updated four times a second. While there is no valid reading it says `Settling` or `No data`, never zero.
+- **Output** is a switch. Switching off acts immediately.
+- **Voltage** has a field, 0.1 V steps and presets. Typing or choosing a preset changes nothing on the device. **Apply 2.50 V** sends it. Enter applies and Escape restores the active value.
+- The label always shows the active voltage and the allowed range.
+- Presets come from the policy range: 1.8, 2.5, 3.0 and 3.3 V where allowed.
+- The PPK2 does not measure output voltage, so the view says "set to", and energy is marked as calculated.
+
+### Sending a command
+
+1. The browser sends the request. The control shows that it is waiting, and does not change yet.
+2. The server checks the policy and sends it to the device.
+3. The view changes when the server reports the new state. A refusal is shown with its reason.
+
+The server's state is the only truth. A change made by the CLI, an agent or another browser appears everywhere, with who made it. A typed voltage that has not been applied is kept, but the active value above it changes.
+
+If the device cannot confirm a setting, the view says "sent, not confirmed".
+
+### States
+
+| State | What the user sees |
+| --- | --- |
+| Output off | The voltage it will switch on at |
+| Output on | Active voltage and who set it |
+| New voltage typed, output on | Warning that power may be interrupted and the board may restart |
+| Settling | `Settling` and a hatched area in the graph |
+| Outside the policy | The limit that was crossed; **Apply** is disabled |
+| No policy | Reading and graph only; no controls |
+| Disconnected | Controls disabled, automatic reconnect, output stays off |
+| Samples lost | A hatched `Lost` area, and statistics marked as incomplete |
+
+In source mode without a policy, the output can never be switched on. Loading such a configuration gives a warning.
+
+## Working with the timeline
+
+| Action | Result |
+| --- | --- |
+| Wheel | Zoom at the pointer |
+| Drag | Pan |
+| Shift-drag | Select a range |
+| Click | Set the cursor and scroll the logs to the nearest line |
+| Click a log line | Move the cursor there, and the view if needed |
+| `+` `-`, arrow keys, `0` | Zoom, pan, show everything |
+| **Live** | Follow the newest data. Panning, zooming and selecting turn it off |
+
+These match the trace viewer. The mockup simplifies them: dragging selects, and there is no zoom or pan.
+
+Statistics cover the selection, or the visible range without one: average, minimum, maximum, charge and calculated energy. Lost samples and settling time are left out and stated. The numbers come from the server and equal `embed-log instrument stats` for the same range.
+
+**Capture 5 s** and **Save last 10 s** keep full detail. Saved periods are marked on the axis. Zooming past 1 ms shows single samples there; elsewhere the band stays at 1 ms and the view says that no more detail exists.
+
+**Text** shows the instrument's log lines instead of the graph.
+
+## Performance
+
+### What was measured
+
+On an Apple M4 in headless Chromium, 2026-12-23:
+
+| Case | Drawing time |
+| --- | --- |
+| Mockup, 30 s, with thread lanes | 60 frames/s, about 1 ms per frame |
+| 30 s of 1 ms data at 1500 px | 1.3 ms median, 1.9 ms p95 |
+| 10 minutes of 1 ms data | 2.6 ms median |
+| 1 hour of 1 ms data, no zoom levels | 12.9 ms median |
+
+A frame at 60 frames/s has 16.7 ms. Canvas 2D is therefore enough and WebGL is not needed. Long ranges need zoom levels, mainly to avoid sending and storing millions of points in the browser.
+
+### Design
+
+- **Drawing is separate from data.** Data arrives up to 10 times a second. The view moves on every display frame, drawn about 150 ms behind the newest data, so scrolling is smooth instead of jumping.
+- **Zoom levels.** The server keeps minimum, maximum and average for 1, 16, 256 and 4096 ms. This adds about 7% to the 1 ms data. A request reads the level that fits the width, so its cost depends on pixels and not on the length of the session.
+- **Fixed columns.** Samples are grouped by absolute time, not by screen position. Otherwise short peaks flicker while scrolling.
+- **Binary data.** Windows are sent as 32-bit floats, about 18 KB for 1500 columns.
+- **Tail only.** While live, the browser asks for what is new since its last answer.
+- **Only when needed.** Nothing is drawn when nothing changed or the tab is hidden. Numbers and text update four times a second. With reduced motion, the graph also moves four times a second.
+- **Capture first.** Samples never go through the log stream or its commit lock. A slow browser skips updates; it cannot delay capture or make memory grow.
+
+### Targets
+
+| Target | Limit |
+| --- | --- |
+| Frame rate, live and while panning, with one current track and 20 lanes | 60 frames/s on the reference machine |
+| Script time per frame | 8 ms at p95 |
+| Answer for any range of a 24-hour session | 50 ms at p95 on the server |
+| New data visible | within 300 ms |
+| Browser memory for timeline data | 32 MB |
+
+The Trigkey machine should be the server reference. A slower laptop must be measured before the browser targets are final.
+
+## Interface
+
+The API follows the trace viewer: ask for a range and a width, get at most that many columns.
+
+- `GET /api/v1/instrument/<session>/<source>/info`: channels, controls, policy and state.
+- `GET .../window?channel&from&to&px`: columns of minimum, maximum and average, plus gaps and settling periods.
+- `GET .../stats?channel&from&to`: the statistics, and whether they are complete.
+- `/ws` sends `{"type": "instrument", "source", "end", "state"}` at most 10 times a second. The browser then asks for data.
+- Commands use the control operations from the instrument design.
+
+## Exported report
+
+The report contains the timeline with zoom, pan, selection and log links, but no controls. It embeds the finest level that fits a size limit and says which one. Statistics in the report are calculated from that level.
+
+## Accessibility
+
+- Everything works by keyboard. State is never shown by colour alone.
+- The output is a real switch with a name, and messages are announced to screen readers.
+- Colours come from the active theme, light or dark.
+- Below 760 px, the panes stack, with the timeline first.
+
+The terminal UI shows the text lines and the present state. It has no graph in the first version.
+
+## Relation to the trace viewer
+
+The trace feature decided that its timeline is a dock above the logs, not a pane (decision D8). This spec keeps that as the default and adds the other two placements.
+
+To avoid disturbing the trace work in progress:
+
+1. The trace dock is finished as specified, with its own tests and element ids.
+2. Axis, navigation, cursor, selection and drawing loop are then moved into a shared timeline module. The trace tests must keep passing.
+3. The current track is built on that module.
+4. `ui.timelines` and the other placements are added for both.
+
+The current view can start before step 2 with a prototype, but it must not become a second, separate timeline.
+
+## Acceptance criteria
+
+- The same timeline works in all three placements by changing only YAML.
+- A timeline with a current track and thread lanes keeps one cursor and one range across both.
+- A refused voltage sends nothing to the device, also when the browser's check is bypassed.
+- A change made by the CLI appears in the browser within 300 ms, with its origin.
+- Losing the connection never leaves the output shown as on.
+- A peak of one sample is visible at every zoom level.
+- The performance targets are met by an automated test with a simulated instrument.
+- UART capture loses nothing while a timeline is open in three browsers, one of which does not read.
+- The report opens without a server and shows the same statistics as its embedded level.
+
+## Hardware findings that affect this view
+
+First tests with one PPK2 on 2026-12-23, with a potentiometer as the load:
+
+- The PPK2 kept 5000 mV as its voltage setting. embed-log must set the voltage before it first switches the output on.
+- After each voltage change the current read zero for 0.3 to 0.65 s. Whether the output really drops is not known yet, so the view warns that the board may restart.
+- The voltage setting can be read back, but once still showed the old value just after a change.
+- At 3.3 V the current was about 20% higher than expected from the lower voltages. Accuracy must be checked with a multimeter before readings are presented as reliable.
+
+## Open questions
+
+1. Should the voltage warning become a confirmation when the output is on?
+2. Is it acceptable that the timeline is about 150 ms behind, in exchange for smooth movement?
+3. Should several instruments be able to share one analog track, for example to compare two boards?
