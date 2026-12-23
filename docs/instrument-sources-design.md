@@ -85,7 +85,7 @@ sources:
     on_exit: off              # default; keep leaves the output as it is
     policy:                   # what clients, including agents, may do
       output: allow
-      voltage_mv: { min: 1800, max: 3300 }
+      voltage_mv: { min: 1800, max: 5000 }  # 5 V only if the board can take it
       capture: { max_duration: 30s }
     record:
       interval: 1ms           # always-recorded level

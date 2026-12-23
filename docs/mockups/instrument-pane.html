@@ -115,19 +115,20 @@ button,select{min-height:40px}.log button{min-height:0}.step input{font-size:16p
         <div class="seg" id="span" role="group" aria-label="Time shown"><button data-v="10" aria-pressed="false">10 s</button><button data-v="30" aria-pressed="true">30 s</button><button data-v="60" aria-pressed="false">60 s</button></div>
         <div class="seg" id="scale" role="group" aria-label="Current scale"><button data-v="log" aria-pressed="true">Log scale</button><button data-v="lin" aria-pressed="false">Linear</button></div>
         <button id="thr" aria-pressed="true">Threads</button>
+        <span class="seg" role="group" aria-label="Zoom"><button id="zout" aria-label="Zoom out">−</button><button id="zin" aria-label="Zoom in">+</button><button id="fit">Fit</button></span>
         <button id="live" aria-pressed="true">Live</button>
         <label class="pickl">Delay <select id="delay"><option value="50">0.05 s</option><option value="150" selected>0.15 s</option><option value="500">0.5 s</option></select></label>
         <div class="end"><button id="cap">Capture 5 s</button><button id="save">Save last 10 s</button></div>
       </div>
-      <div class="plot"><canvas id="c" role="img" aria-label="Current over time, with output and voltage changes marked"></canvas></div>
-      <div class="stats"><p><b id="sname"></b><button id="clr" hidden>Clear selection</button><em id="snote"></em><label class="pickl">Units <select id="unit"><option value="auto">Ah, Wh (auto)</option><option value="uAh">µAh, µWh</option><option value="mAh">mAh, mWh</option><option value="Ah">Ah, Wh</option><option value="C">C, J</option></select></label></p><dl id="dl"></dl></div>
+      <div class="plot"><canvas id="c" tabindex="0" role="application" aria-label="Current over time. Plus and minus zoom, arrows move, 0 shows everything."></canvas></div>
+      <div class="stats"><p><b id="sname"></b><button id="zsel" hidden>Zoom to selection</button><button id="clr" hidden>Clear selection</button><em id="snote"></em><label class="pickl">Units <select id="unit"><option value="auto">Ah, Wh (auto)</option><option value="uAh">µAh, µWh</option><option value="mAh">mAh, mWh</option><option value="Ah">Ah, Wh</option><option value="C">C, J</option></select></label></p><dl id="dl"></dl></div>
     </div>
     <div class="log" id="plog" hidden></div>
   </section>
 </main>
 <script>
 {
-const $=i=>document.getElementById(i),DT=20,MIN=1800,MAX=3300,SETTLE=500;
+const $=i=>document.getElementById(i),DT=20,MIN=1800,MAX=5000,SETTLE=500;
 const S={on:false,mv:1800,by:'config',scene:'ok',settle:0,boot:0,tick:0,phase:0},H=[],E=[],L=[],P=[],K=[];
 let arm=null,delay=150,unit='auto',thr=true,T0=Math.floor(Date.now()/DT)*DT-45000,t=T0,live=true,end=0,span=30000,log=true,sel=null,cur=null,capTo=0,capFrom=0,flash=null,seed=7;
 const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
@@ -172,7 +173,7 @@ let nt=0;function note(m){flash=m;clearTimeout(nt);nt=setTimeout(()=>{flash=null
 // Opening history: the session is already running.
 for(;t<T0+45000;){if(t===T0+1000)setOut(true,'ui');if(t===T0+20000)setV(3000,'cli');step()}
 $('v').value=(S.mv/1000).toFixed(2);
-$('pre').innerHTML=[1800,2500,3000,3300].map(m=>`<button type="button" data-v="${m}">${(m/1000).toFixed(1)}</button>`).join('');
+$('pre').innerHTML=[1800,2500,3000,3300,5000].map(m=>`<button type="button" data-v="${m}">${(m/1000).toFixed(1)}</button>`).join('');
 const draft=()=>{const s=$('v').value.trim().replace(',','.');return/^\d+(\.\d+)?$/.test(s)?Math.round(+s*1000):NaN};
 function ui(){
   const d=draft(),gone=S.scene==='gone',ro=S.scene==='ro',lock=gone||ro,over=d>MAX,under=d<MIN,bad=isNaN(d)||over||under,set=t<S.settle&&S.on;
@@ -224,7 +225,7 @@ function draw(){
   const tk=log?[1e-7,1e-6,1e-5,1e-4,1e-3,1e-2,1e-1]:[0,.25,.5,.75,1].map(k=>k*u);
   g.textBaseline='middle';g.lineWidth=1;
   for(const v of tk){const y=Math.round(Y(v))+.5;g.strokeStyle=C.b;g.beginPath();g.moveTo(l,y);g.lineTo(r,y);g.stroke();g.fillStyle=C.d;g.textAlign='right';g.fillText(v?si(v,'A').replace(/\.0+(?= )/,''):'0 A',l-6,y)}
-  const st=span/(r-l>420?6:3);g.textAlign='center';for(let q=Math.ceil(x0/st)*st;q<=x1;q+=st){const x=X(q);if(x>l+28&&x<r-28){g.fillStyle=C.d;g.fillText(clock(q).slice(0,8),x,Hh-8)}}
+  const st=span/(r-l>420?6:3);g.textAlign='center';for(let q=Math.ceil(x0/st)*st;q<=x1;q+=st){const x=X(q);if(x>l+28&&x<r-28){g.fillStyle=C.d;g.fillText(clock(q).slice(span<8000?3:0,span<8000?(span<800?12:10):8),x,Hh-8)}}
   g.save();g.beginPath();g.rect(l,0,r-l,Hh);g.clip();
   if(sel){g.fillStyle=C.a;g.globalAlpha=.16;g.fillRect(X(sel[0]),top,X(sel[1])-X(sel[0]),bot-top);g.globalAlpha=1}
   const avg=new Path2D;let pen=false;const bad=[];g.fillStyle=C.a;
@@ -245,14 +246,14 @@ function draw(){
 function stats(){
   const x1=viewEnd(),x0=x1-span;
   const a=sel?sel[0]:Math.max(x0,T0),b=sel?sel[1]:x1,z=stat(a,b);
-  $('sname').textContent=(sel?'Selection, ':'Shown, ')+((b-a)/1000).toFixed(sel?2:0)+' s';$('clr').hidden=!sel;
+  $('sname').textContent=(sel?'Selection, ':'Shown, ')+((b-a)/1000).toFixed(sel||span<10000?2:0)+' s';$('clr').hidden=$('zsel').hidden=!sel;
   $('snote').textContent=[z.gap?`Incomplete: ${z.gap.toFixed(2)} s lost`:'',z.un?`${z.un.toFixed(2)} s settling left out`:''].filter(Boolean).join('. ');
   $('dl').innerHTML=[['Average',si(z.avg,'A')],['Minimum',si(z.min,'A')],['Maximum',si(z.max,'A')],['Charge',qty(z.q,'C','Ah')],['Energy, calculated',qty(z.e,'J','Wh')]].map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('');
 }
 function paint(){ui();stats();lines($('dut'),L);$('lcount').textContent=L.length+' lines';if($('plog').hidden)draw();else lines($('plog'),P)}
 const pick=(id,fn)=>$(id).addEventListener('click',e=>{const b=e.target.closest('button');if(!b||b.disabled)return;for(const o of $(id).children)o.setAttribute('aria-pressed',o===b);fn(b.dataset.v);paint()});
 pick('scene',v=>{flash=null;if(v==='ro'&&!S.on)setOut(true,'external');if(v==='gone'&&S.scene!=='gone'){if(S.on){S.on=false;S.settle=0;S.boot=0}capTo=0;E.push({t,l:'Disconnected'});pw('PPK2 disconnected','err')}if(S.scene==='gone'&&v!=='gone'){E.push({t,l:'Connected'});pw(`PPK2 connected output=off voltage=${S.mv}mV`,'cmd')}S.scene=v});
-pick('span',v=>{span=v*1000});pick('scale',v=>{log=v==='log'});
+pick('span',v=>{zoom(v*1000/span)});pick('scale',v=>{log=v==='log'});
 pick('view',v=>{const G=v==='graph';$('graph').style.display=G?'contents':'none';$('graph').hidden=!G;$('plog').hidden=G});
 $('pre').addEventListener('click',e=>{const b=e.target.closest('button');if(b){$('v').value=(b.dataset.v/1000).toFixed(2);ui()}});
 $('v').addEventListener('input',ui);$('v').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.repeat)e.preventDefault();if(e.key==='Escape'){arm=null;$('v').value=(S.mv/1000).toFixed(2);ui()}});
@@ -269,9 +270,17 @@ const freeze=()=>{if(live){end=viewEnd();live=false}};
 $('live').onclick=()=>{if(live)freeze();else{live=true;sel=null;cur=null}paint()};
 $('clr').onclick=()=>{sel=null;paint()};
 const at=e=>{const x=e.clientX-cv.getBoundingClientRect().left;return Math.min(G.x1,Math.max(G.x0,G.x0+(x-G.l)/(G.r-G.l)*(G.x1-G.x0)))};let drag=null;
-cv.addEventListener('pointerdown',e=>{if(!G)return;freeze();draw();drag=at(e);sel=null;cur=drag;cv.setPointerCapture(e.pointerId);paint()});
-cv.addEventListener('pointermove',e=>{if(drag==null)return;const x=at(e);sel=Math.abs(x-drag)>G.x1/G.x1*span/200?[Math.min(x,drag),Math.max(x,drag)]:null;cur=sel?null:x;paint()});
-for(const n of['pointerup','pointercancel'])cv.addEventListener(n,()=>{drag=null});
+// Zoom around a moment; without one, around the middle, or at the newest data while following.
+const inside=()=>{span=Math.min(Math.max(span,200),Math.max(60000,t-T0));end=Math.min(t,Math.max(end,T0+span));for(const b of $('span').children)b.setAttribute('aria-pressed',Math.abs(span-b.dataset.v*1000)<1)};
+function zoom(f,m){if(m!=null&&live&&viewEnd()-m>span*.05)freeze();if(live){span*=f;inside();return}const q=m??end-span/2,old=span;span*=f;span=Math.min(Math.max(span,200),Math.max(60000,t-T0));end=q+(end-q)*span/old;inside()}
+$('zin').onclick=()=>{zoom(.5);paint()};$('zout').onclick=()=>{zoom(2);paint()};$('fit').onclick=()=>{freeze();span=t-T0;end=t;inside();paint()};
+$('zsel').onclick=()=>{if(!sel)return;freeze();span=sel[1]-sel[0];end=sel[1];inside();paint()};
+cv.addEventListener('wheel',e=>{if(!G)return;e.preventDefault();if(Math.abs(e.deltaX)>Math.abs(e.deltaY)){freeze();end+=e.deltaX*span/(G.r-G.l);inside()}else zoom(Math.exp(Math.max(-300,Math.min(300,e.deltaY))*.004),at(e));draw()},{passive:false});
+// Drag moves the view, Shift-drag selects, a click sets the cursor.
+cv.addEventListener('pointerdown',e=>{if(!G)return;drag={x:e.clientX,m:at(e),end:viewEnd(),pick:e.shiftKey,moved:false};cv.setPointerCapture(e.pointerId)});
+cv.addEventListener('pointermove',e=>{if(!drag)return;const d=e.clientX-drag.x;if(!drag.moved&&Math.abs(d)<4)return;freeze();drag.moved=true;if(drag.pick){const x=at(e);sel=[Math.min(x,drag.m),Math.max(x,drag.m)];cur=null}else{end=drag.end-d*span/(G.r-G.l);inside()}paint()});
+cv.addEventListener('pointerup',()=>{if(drag&&!drag.moved){freeze();cur=drag.m;sel=null;paint()}drag=null});cv.addEventListener('pointercancel',()=>{drag=null});
+cv.addEventListener('keydown',e=>{const k={'+':()=>zoom(.5),'=':()=>zoom(.5),'-':()=>zoom(2),'0':()=>$('fit').click(),ArrowLeft:()=>{freeze();end-=span/10;inside()},ArrowRight:()=>{freeze();end+=span/10;inside()}}[e.key];if(k){e.preventDefault();k();paint()}});
 for(const i of['dut','plog'])$(i).addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const q=+b.dataset.t;freeze();cur=q;sel=null;if(q<end-span||q>end)end=Math.min(t,q+span/2);paint()});
 $('thr').onclick=()=>{thr=!thr;$('thr').setAttribute('aria-pressed',thr);paint()};
 $('cancel').onclick=()=>{arm=null;$('v').value=(S.mv/1000).toFixed(2);ui();$('v').focus()};

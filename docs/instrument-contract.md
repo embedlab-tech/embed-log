@@ -17,7 +17,7 @@ sources:
     on_exit: off              # off or keep
     policy:
       output: allow
-      voltage_mv: { min: 1800, max: 3300 }
+      voltage_mv: { min: 1800, max: 5000 }
       capture: { max_duration: 30s }
     record: { interval: 1ms, recent: 60s, max_session_size: 500MB }
 ```
@@ -69,15 +69,17 @@ All commands need `--instance`, `EMBED_LOG_INSTANCE` or `--url`, like `tx`; `sta
 | --- | --- |
 | `instrument list` | `{"ok", "instruments": [{"source", "driver", "model", "connected", "output", "voltage_mv"}]}` |
 | `instrument describe SOURCE` | `{"ok", "source", "driver", "model", "mode", "connected", "channels", "controls": [{"id", "type", "unit", "min", "max", "allowed": null or {"min", "max"} or true}], "policy", "state"}` |
-| `instrument set SOURCE voltage 3000mV` | `{"ok", "source", "control", "value", "applied", "state"}`; also `3.0V` |
+| `instrument set SOURCE voltage 5V` | `{"ok", "source", "control", "value", "applied", "state"}`; also `5000mV`, `5` or `5000` |
 | `instrument set SOURCE output on` or `off` | the same |
 | `instrument capture SOURCE 5s` | returns when it is saved: `{"ok", "source", "file", "from", "to", "samples", "lost"}` |
 | `instrument save SOURCE --last 10s` | the same |
 | `instrument stats SESSION --source S` with `--from-seq --to-seq` or `--from --to` | section 6 |
 
-- `state`: `{"connected", "output", "voltage_mv", "settling", "requested_by", "confirmed", "current"}`. `current` is the average of the last second in amperes, or `null` while settling or without data.
+- `state`: `{"connected", "output", "voltage_mv", "settling", "requested_by", "confirmed", "current"}`. `current` is the average in amperes of the last second, but never of samples from before the last settling; `null` while settling or without data.
 - `applied` is `confirmed` when the device reported the value back, otherwise `sent`.
+- A voltage without a unit is in volts up to 5 and in millivolts from 800; anything between is `INVALID_VALUE`. `value` is always in millivolts.
 - Setting the value it already has is a success and sends nothing.
+- Error messages say what would be right: the allowed range, the known instruments, how much is kept.
 - Error codes: `POLICY_DENIED` (`details`: `{"rule", "value", "min", "max"}`), `INVALID_VALUE`, `NOT_CONNECTED`, `UNKNOWN_INSTRUMENT`, `CAPTURE_BUSY`, `NOT_AVAILABLE` (asked for longer than what is kept).
 - A refused request sends nothing to the device.
 
@@ -114,7 +116,7 @@ avg=12.4uA min=2.1uA max=8.3mA
 **`window?channel=current&from=F&to=T&px=P`**: P from 16 to 4096. Answers `application/octet-stream`: `u32` length of a JSON header, the header padded with spaces to a multiple of 4, then one `f32 average, minimum, maximum` per column.
 
 - Header: `{"from", "columns", "column_ns", "detail", "gaps", "settling", "settings"}` with the entries that touch the range.
-- `column_ns` is the smallest multiple of the interval that gives at most P columns. Column edges are multiples of `column_ns`, so the same moment always falls in the same column. The first column contains F.
+- `column_ns` is the smallest multiple of the interval that is at least `(T - F) / (P - 1)`. It depends only on the length of the range, so columns do not change their width while the view scrolls, and there are at most P. Column edges are multiples of `column_ns`, so the same moment always falls in the same column. The first column contains F.
 - Where captures cover the whole range and `column_ns` would be below the interval, columns come from single samples and `detail` is true.
 - For a digital channel, average is the last level, and minimum and maximum are the levels seen, 0 or 1.
 - A column without data holds NaN. The cost depends on P and not on the length of the session.
@@ -142,4 +144,4 @@ Current is voltage divided by `load_ohm`, or `amps` during a pulse, and 0 while 
 - With `x = (value * 4 - O[r]) * (1.8 / 163840 / R[r])` and set voltage `v` in volts: `amps = UG[r] * (x * (GS[r] * x + GI[r]) + S[r] * v + I[r])`. The constants come from the metadata.
 - A jump of the counter by n means n - 1 lost samples. Losses of 64 or more are recognised by comparing with the host clock.
 - Short spikes when the range changes come from the device. They are not filtered in the first version; the documentation says so.
-- **Open:** one PPK2 read about 20% high at 3.3 V. The formula and constants must be confirmed with a multimeter before this section is final.
+- **Known limit:** the accuracy has not been compared with another instrument. In a first test one PPK2, whose metadata says `Calibrated: 0`, read about 20% more at 3.3 V than its own readings at lower voltages suggest.

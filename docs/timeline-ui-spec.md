@@ -90,7 +90,7 @@ Each track converts its own time and reports its uncertainty. When the uncertain
 - **With the output on, a new voltage must be confirmed.** The first press shows the old and new voltage and changes the button to **Confirm 2.50 V**, with **Cancel** beside it. Editing the value, switching the output or a change made by someone else ends the confirmation. A double click or a held Enter key does not confirm.
 - The confirmation belongs to the browser. The CLI and agents are not asked; for them the policy decides.
 - The label always shows the active voltage and the allowed range.
-- Presets come from the policy range: 1.8, 2.5, 3.0 and 3.3 V where allowed.
+- Presets come from the policy range: 1.8, 2.5, 3.0, 3.3 and 5.0 V where allowed.
 - The PPK2 does not measure output voltage, so the view says "set to", and energy is marked as calculated.
 
 ### Sending a command
@@ -129,9 +129,13 @@ In source mode without a policy, the output can never be switched on. Loading su
 | Click | Set the cursor and scroll the logs to the nearest line |
 | Click a log line | Move the cursor there, and the view if needed |
 | `+` `-`, arrow keys, `0` | Zoom, pan, show everything |
+| Buttons **−** **+** **Fit** | The same without wheel or keyboard; on a touch screen also with two fingers |
+| **Zoom to selection** | The selected range fills the view |
 | **Live** | Follow the newest data. Panning, zooming and selecting turn it off |
 
-These match the trace viewer. The mockup simplifies them: dragging selects, and there is no zoom or pan.
+These match the trace viewer; **Zoom to selection** is new for both.
+
+Zoom goes from the whole session down to 1 ms, and down to 20 µs where full detail was saved. The moment under the pointer stays where it is. While following, zooming with the buttons keeps the newest data at the right edge and **Live** stays on; zooming with the wheel at an older moment turns it off. The vertical scale fits what is visible, so a small current becomes readable when zoomed in. It never changes while a drag is going on.
 
 Statistics cover the selection, or the visible range without one: average, minimum, maximum, charge and calculated energy. Lost samples and settling time are left out and stated. The numbers come from the server and equal `embed-log instrument stats` for the same range.
 
@@ -203,6 +207,18 @@ The exact answers are in the [instrument contract](instrument-contract.md).
 - `/ws` sends `{"type": "instrument", "source", "end", "state"}` when there is new data, at the interval the browser asked for: 10 times a second by default and at most 30.
 - Commands use the control operations from the instrument design.
 
+## Interface for tests
+
+Inside `.view[data-view=ID]`, parts have `data-part`: `canvas`, `current`, `output` (a switch with `aria-checked`), `voltage`, `apply`, `cancel`, `message`, `live`, `zoom-in`, `zoom-out`, `fit`, `zoom-selection`, `delay`, `unit`, `text`, `capture`, `save`, and `avg`, `min`, `max`, `charge`, `energy`, whose `data-value` holds the exact number in A, C or J. A part that does not apply is not in the page.
+
+`window.__embedLogTimeline(ID)`, times in nanoseconds since the start of the session:
+
+- `view()`: `{"from", "to", "following", "delay_ms", "cursor", "selection": [from, to] or null}`.
+- `show(from, to)`, `select(from, to)`, and `idle()`, a promise for when the view is drawn.
+- `marks()`: what is drawn, `[{"track", "kind", "start", "end", "min", "max", "avg", "x", "y", "w", "h"}]`. `kind`: `column`, `level`, `lost`, `settling`, `event`, `capture` or a kind of the trace viewer.
+
+The trace viewer keeps its own ids and `window.__embedLogTrace`.
+
 ## Exported report
 
 The report contains the timeline with zoom, pan, selection and log links, but no controls. It embeds the finest level that fits a size limit and says which one. Statistics in the report are calculated from that level.
@@ -251,7 +267,7 @@ First tests with one PPK2 on 2026-12-23, with a potentiometer as the load:
 - The PPK2 kept 5000 mV as its voltage setting. embed-log must set the voltage before it first switches the output on.
 - After each voltage change the current read zero for 0.3 to 0.65 s. Whether the output really drops is not known yet, so the view warns that the board may restart.
 - The voltage setting can be read back, but once still showed the old value just after a change.
-- At 3.3 V the current was about 20% higher than expected from the lower voltages. Accuracy must be checked with a multimeter before readings are presented as reliable.
+- At 3.3 V the current was about 20% higher than expected from the lower voltages. The accuracy has not been compared with another instrument; the documentation must say so.
 
 ## Decisions
 
