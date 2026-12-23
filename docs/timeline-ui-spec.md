@@ -24,6 +24,8 @@ ui:
     - id: power_view
       title: Power and threads      # default: the id
       span: 30s                     # time shown at start
+      delay: 150ms                  # how far the live view runs behind; 50ms to 2s
+      charge_unit: auto             # auto, uAh, mAh, Ah or C; energy follows
       tracks:
         - source: power             # an instrument source
           channels: [current, D0]
@@ -51,6 +53,7 @@ Rules:
 - An id must not match a source or merge. Unknown sources, channels and lanes are refused when the configuration is loaded, with the location in the file.
 - `channels` and `lanes` default to everything the source offers.
 - As a pane, a timeline follows the existing rules: up to three panes in a tab, and it can be swapped, removed and added back.
+- `delay` and `charge_unit` set the starting values. The user can change both in the view, and the browser remembers it.
 - The user can resize and collapse a timeline above the logs. The browser remembers this.
 
 Without `ui.timelines`, defaults apply:
@@ -84,6 +87,8 @@ Each track converts its own time and reports its uncertainty. When the uncertain
 - **Current** is the average of the last second, updated four times a second. While there is no valid reading it says `Settling` or `No data`, never zero.
 - **Output** is a switch. Switching off acts immediately.
 - **Voltage** has a field, 0.1 V steps and presets. Typing or choosing a preset changes nothing on the device. **Apply 2.50 V** sends it. Enter applies and Escape restores the active value.
+- **With the output on, a new voltage must be confirmed.** The first press shows the old and new voltage and changes the button to **Confirm 2.50 V**, with **Cancel** beside it. Editing the value, switching the output or a change made by someone else ends the confirmation. A double click or a held Enter key does not confirm.
+- The confirmation belongs to the browser. The CLI and agents are not asked; for them the policy decides.
 - The label always shows the active voltage and the allowed range.
 - Presets come from the policy range: 1.8, 2.5, 3.0 and 3.3 V where allowed.
 - The PPK2 does not measure output voltage, so the view says "set to", and energy is marked as calculated.
@@ -105,6 +110,7 @@ If the device cannot confirm a setting, the view says "sent, not confirmed".
 | Output off | The voltage it will switch on at |
 | Output on | Active voltage and who set it |
 | New voltage typed, output on | Warning that power may be interrupted and the board may restart |
+| Waiting for confirmation | Old and new voltage, **Confirm** and **Cancel** |
 | Settling | `Settling` and a hatched area in the graph |
 | Outside the policy | The limit that was crossed; **Apply** is disabled |
 | No policy | Reading and graph only; no controls |
@@ -129,6 +135,20 @@ These match the trace viewer. The mockup simplifies them: dragging selects, and 
 
 Statistics cover the selection, or the visible range without one: average, minimum, maximum, charge and calculated energy. Lost samples and settling time are left out and stated. The numbers come from the server and equal `embed-log instrument stats` for the same range.
 
+### Units for charge and energy
+
+One setting switches both values, because Ah measures charge and Wh measures energy:
+
+| `charge_unit` | Charge | Energy |
+| --- | --- | --- |
+| `auto` (default) | nAh, µAh, mAh or Ah, whichever fits | nWh, µWh, mWh or Wh |
+| `uAh` | µAh | µWh |
+| `mAh` | mAh | mWh |
+| `Ah` | Ah | Wh |
+| `C` | C with a fitting prefix | J with a fitting prefix |
+
+A fixed unit makes several measurements easy to compare. The setting only changes what is shown: recordings and the API always use coulombs and joules. 1 mAh is 3.6 C.
+
 **Capture 5 s** and **Save last 10 s** keep full detail. Saved periods are marked on the axis. Zooming past 1 ms shows single samples there; elsewhere the band stays at 1 ms and the view says that no more detail exists.
 
 **Text** shows the instrument's log lines instead of the graph.
@@ -150,7 +170,8 @@ A frame at 60 frames/s has 16.7 ms. Canvas 2D is therefore enough and WebGL is n
 
 ### Design
 
-- **Drawing is separate from data.** Data arrives up to 10 times a second. The view moves on every display frame, drawn about 150 ms behind the newest data, so scrolling is smooth instead of jumping.
+- **Drawing is separate from data.** Data arrives in steps. The view moves on every display frame, drawn slightly behind the newest data, so scrolling is smooth instead of jumping.
+- **Configurable delay.** The view runs 150 ms behind by default. For more direct feedback, set `delay: 50ms`. The browser asks for data every two thirds of the delay: 10 times a second at 150 ms, 30 times at 50 ms. If data comes late, the view waits at the newest sample instead of drawing a gap. The delay only affects the picture, never the recorded times or the statistics of a selection.
 - **Zoom levels.** The server keeps minimum, maximum and average for 1, 16, 256 and 4096 ms. This adds about 7% to the 1 ms data. A request reads the level that fits the width, so its cost depends on pixels and not on the length of the session.
 - **Fixed columns.** Samples are grouped by absolute time, not by screen position. Otherwise short peaks flicker while scrolling.
 - **Binary data.** Windows are sent as 32-bit floats, about 18 KB for 1500 columns.
@@ -165,7 +186,7 @@ A frame at 60 frames/s has 16.7 ms. Canvas 2D is therefore enough and WebGL is n
 | Frame rate, live and while panning, with one current track and 20 lanes | 60 frames/s on the reference machine |
 | Script time per frame | 8 ms at p95 |
 | Answer for any range of a 24-hour session | 50 ms at p95 on the server |
-| New data visible | within 300 ms |
+| New data visible | within the configured delay plus 150 ms |
 | Browser memory for timeline data | 32 MB |
 
 The Trigkey machine should be the server reference. A slower laptop must be measured before the browser targets are final.
@@ -177,7 +198,7 @@ The API follows the trace viewer: ask for a range and a width, get at most that 
 - `GET /api/v1/instrument/<session>/<source>/info`: channels, controls, policy and state.
 - `GET .../window?channel&from&to&px`: columns of minimum, maximum and average, plus gaps and settling periods.
 - `GET .../stats?channel&from&to`: the statistics, and whether they are complete.
-- `/ws` sends `{"type": "instrument", "source", "end", "state"}` at most 10 times a second. The browser then asks for data.
+- `/ws` sends `{"type": "instrument", "source", "end", "state"}` when there is new data, at the interval the browser asked for: 10 times a second by default and at most 30.
 - Commands use the control operations from the instrument design.
 
 ## Exported report
@@ -195,7 +216,7 @@ The terminal UI shows the text lines and the present state. It has no graph in t
 
 ## Relation to the trace viewer
 
-The trace feature decided that its timeline is a dock above the logs, not a pane (decision D8). This spec keeps that as the default and adds the other two placements.
+The trace feature decided that its timeline is a dock above the logs, not a pane (decision D8). This spec keeps that as the default and adds the other two placements. Extending D8 this way was approved on 2026-12-23; the trace documents should be updated after the trace work is finished.
 
 To avoid disturbing the trace work in progress:
 
@@ -211,7 +232,10 @@ The current view can start before step 2 with a prototype, but it must not becom
 - The same timeline works in all three placements by changing only YAML.
 - A timeline with a current track and thread lanes keeps one cursor and one range across both.
 - A refused voltage sends nothing to the device, also when the browser's check is bypassed.
+- With the output on, one press of **Apply** sends nothing; **Confirm** sends the voltage once.
 - A change made by the CLI appears in the browser within 300 ms, with its origin.
+- Changing `charge_unit` changes the shown numbers but not the recording or API values.
+- With `delay: 50ms` the view stays smooth and the frame rate target still holds.
 - Losing the connection never leaves the output shown as on.
 - A peak of one sample is visible at every zoom level.
 - The performance targets are met by an automated test with a simulated instrument.
@@ -227,8 +251,13 @@ First tests with one PPK2 on 2026-12-23, with a potentiometer as the load:
 - The voltage setting can be read back, but once still showed the old value just after a change.
 - At 3.3 V the current was about 20% higher than expected from the lower voltages. Accuracy must be checked with a multimeter before readings are presented as reliable.
 
-## Open questions
+## Decisions
 
-1. Should the voltage warning become a confirmation when the output is on?
-2. Is it acceptable that the timeline is about 150 ms behind, in exchange for smooth movement?
-3. Should several instruments be able to share one analog track, for example to compare two boards?
+1. The trace timeline is no longer limited to a dock above the logs (D8). That stays the default; beside the logs and an own tab are added.
+2. Changing the voltage while the output is on needs a confirmation in the browser.
+3. The live view may run 150 ms behind. The delay is configurable, down to 50 ms.
+4. Charge and energy can be shown in Ah and Wh with a chosen prefix, or in C and J.
+
+## Open question
+
+Should several instruments be able to share one analog track, for example to compare two boards?

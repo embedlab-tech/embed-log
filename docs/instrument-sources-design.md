@@ -147,7 +147,7 @@ embed-log instrument save power --last 10s
 embed-log instrument stats SESSION --source power --from-seq 120 --to-seq 480
 ```
 
-`stats` returns average, minimum, maximum, charge, calculated energy and any gaps between two log records. This gives an agent a short answer instead of raw samples.
+`stats` returns average, minimum, maximum, charge, calculated energy and any gaps between two log records. This gives an agent a short answer instead of raw samples. Text output shows charge in Ah and energy in Wh; `--charge-unit uAh|mAh|Ah|C` changes that. JSON always uses coulombs and joules, with the unit in the field name (`charge_c`, `energy_j`).
 
 These are separate from `embed-log tx`, which sends text to a UART. Instrument commands have typed values, limits and a real result. The control WebSocket gets matching operations, which the browser and CLI both use.
 

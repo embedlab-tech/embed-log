@@ -50,6 +50,8 @@ details{flex:1 0 100%}summary{cursor:pointer;color:var(--accent)}pre{margin:6px 
 .sw i::after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:var(--bg);left:3px;top:3px;transition:left .12s}
 .sw[aria-checked=true]{border-color:var(--green);color:var(--green)}.sw[aria-checked=true] i{background:var(--green)}.sw[aria-checked=true] i::after{left:21px}
 .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:3px 6px}
+.pickl{display:inline-flex;gap:6px;align-items:center;color:var(--dim)}.pickl select{color:var(--text)}.stats .pickl{margin-left:auto}
 .step{display:inline-flex}.step button{width:32px;padding:4px 0}.step input{width:68px;text-align:right;border-radius:0;border-inline:0;background:var(--bg)}
 .step button:first-child{border-radius:4px 0 0 4px}.step button:last-child{border-radius:0 4px 4px 0}
 .step input[aria-invalid=true]{box-shadow:inset 0 0 0 2px var(--red)}
@@ -70,7 +72,7 @@ body[data-layout=dock] .pw .head{grid-column:1/-1}body[data-layout=dock] .supply
 body[data-layout=dock] #msg{grid-area:4/1;border:0;border-right:1px solid var(--border)}body[data-layout=dock] .tools{grid-area:2/2}body[data-layout=dock] .plot{grid-area:3/2;min-height:0}body[data-layout=dock] .stats{grid-area:4/2}body[data-layout=dock] #plog{grid-area:2/2/5/3}}
 @media(max-width:1050px){.supply{grid-template-columns:minmax(0,1fr) auto}.supply .volt{grid-column:1/-1}}
 @media(max-width:760px){html,body{height:auto}.panes,body[data-layout=dock] .panes{grid-template-rows:none;grid-template-columns:minmax(0,1fr)}.pane+.pane{border:0}.pane.pw{order:-1}.log{max-height:300px}.pw .log{max-height:420px}.plot{flex:none;height:260px}
-button{min-height:40px}.log button{min-height:0}.step input{font-size:16px}dl{grid-template-columns:repeat(2,minmax(0,1fr))}.tools .end{margin:0}}
+button,select{min-height:40px}.log button{min-height:0}.step input{font-size:16px}dl{grid-template-columns:repeat(2,minmax(0,1fr))}.tools .end{margin:0}}
 @media(prefers-reduced-motion:reduce){.sw i::after{transition:none}}
 </style>
 </head>
@@ -103,7 +105,7 @@ button{min-height:40px}.log button{min-height:0}.step input{font-size:16px}dl{gr
         <form class="row" id="vf">
           <span class="step"><button type="button" id="dn" aria-label="Lower by 0.1 V">−</button><input id="v" inputmode="decimal" autocomplete="off" aria-label="New voltage in volts" aria-describedby="msg"><button type="button" id="up" aria-label="Raise by 0.1 V">+</button></span>
           <span class="seg" id="pre" role="group" aria-label="Voltage presets"></span>
-          <button id="apply">Apply</button>
+          <button id="apply">Apply</button><button type="button" id="cancel" hidden>Cancel</button>
         </form>
       </div>
     </div>
@@ -114,10 +116,11 @@ button{min-height:40px}.log button{min-height:0}.step input{font-size:16px}dl{gr
         <div class="seg" id="scale" role="group" aria-label="Current scale"><button data-v="log" aria-pressed="true">Log scale</button><button data-v="lin" aria-pressed="false">Linear</button></div>
         <button id="thr" aria-pressed="true">Threads</button>
         <button id="live" aria-pressed="true">Live</button>
+        <label class="pickl">Delay <select id="delay"><option value="50">0.05 s</option><option value="150" selected>0.15 s</option><option value="500">0.5 s</option></select></label>
         <div class="end"><button id="cap">Capture 5 s</button><button id="save">Save last 10 s</button></div>
       </div>
       <div class="plot"><canvas id="c" role="img" aria-label="Current over time, with output and voltage changes marked"></canvas></div>
-      <div class="stats"><p><b id="sname"></b><button id="clr" hidden>Clear selection</button><em id="snote"></em></p><dl id="dl"></dl></div>
+      <div class="stats"><p><b id="sname"></b><button id="clr" hidden>Clear selection</button><em id="snote"></em><label class="pickl">Units <select id="unit"><option value="auto">Ah, Wh (auto)</option><option value="uAh">µAh, µWh</option><option value="mAh">mAh, mWh</option><option value="Ah">Ah, Wh</option><option value="C">C, J</option></select></label></p><dl id="dl"></dl></div>
     </div>
     <div class="log" id="plog" hidden></div>
   </section>
@@ -126,10 +129,13 @@ button{min-height:40px}.log button{min-height:0}.step input{font-size:16px}dl{gr
 {
 const $=i=>document.getElementById(i),DT=20,MIN=1800,MAX=3300,SETTLE=500;
 const S={on:false,mv:1800,by:'config',scene:'ok',settle:0,boot:0,tick:0,phase:0},H=[],E=[],L=[],P=[],K=[];
-let thr=true,T0=Math.floor(Date.now()/DT)*DT-45000,t=T0,live=true,end=0,span=30000,log=true,sel=null,cur=null,capTo=0,capFrom=0,flash=null,seed=7;
+let arm=null,delay=150,unit='auto',thr=true,T0=Math.floor(Date.now()/DT)*DT-45000,t=T0,live=true,end=0,span=30000,log=true,sel=null,cur=null,capTo=0,capFrom=0,flash=null,seed=7;
 const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
 const V=m=>(m/1000).toFixed(2)+' V';
 const si=(x,u)=>{if(x==null||!isFinite(x))return'-';const a=Math.abs(x);const[f,p]=a>=1?[1,'']:a>=1e-3?[1e3,'m']:a>=1e-6?[1e6,'µ']:[1e9,'n'];const y=x*f;return(Math.abs(y)>=100?y.toFixed(0):y.toFixed(Math.abs(y)>=10?1:2))+' '+p+u};
+// Charge in coulombs or energy in joules, shown in the chosen unit.
+const qty=(x,si0,h)=>{if(unit==='C')return si(x,si0);const y=x/3600;if(unit==='auto')return si(y,h);const[f,p]={uAh:[1e6,'µ'],mAh:[1e3,'m'],Ah:[1,'']}[unit],z=y*f;return(z>=100?z.toFixed(0):z?z.toPrecision(3):'0')+' '+p+h};
+const viewEnd=()=>live?Math.min(t,Date.now()-delay):end;
 const clock=x=>{const d=new Date(x);return[d.getHours(),d.getMinutes(),d.getSeconds()].map(n=>String(n).padStart(2,'0')).join(':')+'.'+String(d.getMilliseconds()).padStart(3,'0')};
 const dut=(m,c='')=>L.push({t,m,c}),pw=(m,c='')=>P.push({t,m,c});
 function setOut(on,by){S.on=on;S.settle=0;S.boot=0;if(on)S.settle=t+SETTLE;E.push({t,l:on?'On':'Off'});pw(`output=${on?'on':'off'} voltage=${S.mv}mV requested_by=${by}`,'cmd')}
@@ -177,7 +183,8 @@ function ui(){
   $('vf').hidden=ro;for(const x of $('vf').querySelectorAll('button,input'))x.disabled=gone;
   $('dn').disabled=gone||isNaN(d)||d<=MIN;$('up').disabled=gone||isNaN(d)||d>=MAX;
   $('v').setAttribute('aria-invalid',bad);$('apply').disabled=gone||bad||d===S.mv;
-  $('apply').textContent=bad||d===S.mv?'Apply':'Apply '+V(d);
+  if(arm&&(lock||!S.on||d!==arm.to||S.mv!==arm.from))arm=null;
+  $('apply').textContent=bad||d===S.mv?'Apply':(arm?'Confirm ':'Apply ')+V(d);$('cancel').hidden=!arm;
   for(const b of $('pre').children)b.setAttribute('aria-pressed',+b.dataset.v===d);
   $('cap').disabled=lock||!!capTo;$('save').disabled=lock;$('cap').textContent=capTo?`Capturing, ${Math.ceil((capTo-t)/1000)} s left`:'Capture 5 s';
   let m='',c='';
@@ -186,6 +193,7 @@ function ui(){
   else if(isNaN(d)){m='Enter a voltage in volts, such as 3.00.';c='bad'}
   else if(over){m=`${V(d)} is above the policy maximum of ${V(MAX)}. Nothing was sent.`;c='bad'}
   else if(under){m=`${V(d)} is below the policy minimum of ${V(MIN)}. Nothing was sent.`;c='bad'}
+  else if(arm){m=`Change ${V(arm.from)} to ${V(arm.to)} while the output is on? Power may be interrupted and the board may restart.`;c='warn'}
   else if(d!==S.mv&&S.on){m='The output is on. Changing the voltage may interrupt power and restart the board.';c='warn'}
   else if(d!==S.mv)m=`Not applied yet. The output would still use ${V(S.mv)}.`;
   else if(flash)m=flash;
@@ -208,7 +216,7 @@ function draw(){
   if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(Hh*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(Hh*dpr)}
   g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,Hh);g.font="12px 'JetBrains Mono',ui-monospace,monospace";
   if(!pal||performance.now()-palAt>500){pal={t:col('text'),d:col('dim'),a:col('accent'),b:col('border'),m:col('amber'),r:col('red'),gr:col('green'),p:col('panel')};palAt=performance.now()}const C=pal;
-  const l=62,r=W-6,top=34,bot=Hh-50-(thr?56:0),x1=live?Math.min(t,Date.now()-60):end,x0=x1-span,X=q=>l+(q-x0)/(x1-x0)*(r-l);
+  const l=62,r=W-6,top=34,bot=Hh-50-(thr?56:0),x1=viewEnd(),x0=x1-span,X=q=>l+(q-x0)/(x1-x0)*(r-l);
   G={l,r,x0,x1};
   let mx=1e-3;for(let i=Math.max(0,Math.floor((x0-T0)/DT));i<Math.min(H.length,(x1-T0)/DT);i++)if(!H[i].f)mx=Math.max(mx,H[i].hi);
   const u=[1,2,5,10,20,50,100].map(v=>v*1e-3).find(v=>v>=mx)||.2;
@@ -235,11 +243,11 @@ function draw(){
   g.restore();g.fillStyle=C.d;g.textAlign='right';g.fillText('D0',l-6,bot+21);if(thr)['main','sensor','radio'].forEach((n,z)=>g.fillText(n,l-6,bot+42+z*17));
 }
 function stats(){
-  const x1=live?t:end,x0=x1-span;
+  const x1=viewEnd(),x0=x1-span;
   const a=sel?sel[0]:Math.max(x0,T0),b=sel?sel[1]:x1,z=stat(a,b);
   $('sname').textContent=(sel?'Selection, ':'Shown, ')+((b-a)/1000).toFixed(sel?2:0)+' s';$('clr').hidden=!sel;
   $('snote').textContent=[z.gap?`Incomplete: ${z.gap.toFixed(2)} s lost`:'',z.un?`${z.un.toFixed(2)} s settling left out`:''].filter(Boolean).join('. ');
-  $('dl').innerHTML=[['Average',si(z.avg,'A')],['Minimum',si(z.min,'A')],['Maximum',si(z.max,'A')],['Charge',si(z.q,'C')],['Energy, calculated',si(z.e,'J')]].map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('');
+  $('dl').innerHTML=[['Average',si(z.avg,'A')],['Minimum',si(z.min,'A')],['Maximum',si(z.max,'A')],['Charge',qty(z.q,'C','Ah')],['Energy, calculated',qty(z.e,'J','Wh')]].map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('');
 }
 function paint(){ui();stats();lines($('dut'),L);$('lcount').textContent=L.length+' lines';if($('plog').hidden)draw();else lines($('plog'),P)}
 const pick=(id,fn)=>$(id).addEventListener('click',e=>{const b=e.target.closest('button');if(!b||b.disabled)return;for(const o of $(id).children)o.setAttribute('aria-pressed',o===b);fn(b.dataset.v);paint()});
@@ -247,15 +255,18 @@ pick('scene',v=>{flash=null;if(v==='ro'&&!S.on)setOut(true,'external');if(v==='g
 pick('span',v=>{span=v*1000});pick('scale',v=>{log=v==='log'});
 pick('view',v=>{const G=v==='graph';$('graph').style.display=G?'contents':'none';$('graph').hidden=!G;$('plog').hidden=G});
 $('pre').addEventListener('click',e=>{const b=e.target.closest('button');if(b){$('v').value=(b.dataset.v/1000).toFixed(2);ui()}});
-$('v').addEventListener('input',ui);$('v').addEventListener('keydown',e=>{if(e.key==='Escape'){$('v').value=(S.mv/1000).toFixed(2);ui()}});
+$('v').addEventListener('input',ui);$('v').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.repeat)e.preventDefault();if(e.key==='Escape'){arm=null;$('v').value=(S.mv/1000).toFixed(2);ui()}});
 const bump=k=>{const d=draft();if(!isNaN(d)){$('v').value=(Math.min(MAX,Math.max(MIN,d+k))/1000).toFixed(2);ui()}};
 $('dn').onclick=()=>bump(-100);$('up').onclick=()=>bump(100);
-$('vf').addEventListener('submit',e=>{e.preventDefault();const d=draft();if(!$('apply').disabled){setV(d,'ui');$('v').value=(d/1000).toFixed(2);paint()}});
+$('vf').addEventListener('submit',e=>{e.preventDefault();const d=draft();if($('apply').disabled)return;
+  if(S.on&&!arm){arm={from:S.mv,to:d,at:performance.now()};ui();return}
+  if(arm&&performance.now()-arm.at<400)return; // the second click of a double click
+  arm=null;{setV(d,'ui');$('v').value=(d/1000).toFixed(2);paint()}});
 $('out').onclick=()=>{setOut(!S.on,'ui');paint()};
 $('cap').onclick=()=>{capFrom=t;capTo=t+5000;ui()};
 $('save').onclick=()=>{K.push([t-10000,t]);pw('capture saved last=10s file=power.capture-00'+K.length+'.bin','cmd');note('Saved the last 10 s in full detail.');paint()};
-const freeze=()=>{if(live){live=false;end=t}};
-$('live').onclick=()=>{live=!live;if(live){sel=null;cur=null}else end=t;paint()};
+const freeze=()=>{if(live){end=viewEnd();live=false}};
+$('live').onclick=()=>{if(live)freeze();else{live=true;sel=null;cur=null}paint()};
 $('clr').onclick=()=>{sel=null;paint()};
 const at=e=>{const x=e.clientX-cv.getBoundingClientRect().left;return Math.min(G.x1,Math.max(G.x0,G.x0+(x-G.l)/(G.r-G.l)*(G.x1-G.x0)))};let drag=null;
 cv.addEventListener('pointerdown',e=>{if(!G)return;freeze();draw();drag=at(e);sel=null;cur=drag;cv.setPointerCapture(e.pointerId);paint()});
@@ -263,9 +274,12 @@ cv.addEventListener('pointermove',e=>{if(drag==null)return;const x=at(e);sel=Mat
 for(const n of['pointerup','pointercancel'])cv.addEventListener(n,()=>{drag=null});
 for(const i of['dut','plog'])$(i).addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const q=+b.dataset.t;freeze();cur=q;sel=null;if(q<end-span||q>end)end=Math.min(t,q+span/2);paint()});
 $('thr').onclick=()=>{thr=!thr;$('thr').setAttribute('aria-pressed',thr);paint()};
-const TL='    - id: power_view\n      tracks:\n        - { source: power, channels: [current, D0] }\n        - { source: dut, lanes: [threads] }\n';
+$('cancel').onclick=()=>{arm=null;$('v').value=(S.mv/1000).toFixed(2);ui();$('v').focus()};
+$('delay').onchange=e=>{delay=+e.target.value;yml();paint()};$('unit').onchange=e=>{unit=e.target.value;yml();paint()};
+const TL='    - id: power_view\n@@      tracks:\n        - { source: power, channels: [current, D0] }\n        - { source: dut, lanes: [threads] }\n';
 const Y={side:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      sources: [dut, power_view]',dock:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      timeline: power_view\n      sources: [dut]',tab:'ui:\n  timelines:\n'+TL+'  tabs:\n    - title: Debug\n      sources: [dut]\n    - title: Power\n      timeline: power_view'};
-const place=v=>{document.body.dataset.layout=v;const b=$('tabs').children;b[1].hidden=v!=='tab';tab(v==='tab'?'power':'debug');$('yml').textContent=Y[v]};
+const place=v=>{document.body.dataset.layout=v;const b=$('tabs').children;b[1].hidden=v!=='tab';tab(v==='tab'?'power':'debug');yml()};
+const yml=()=>{$('yml').textContent=Y[document.body.dataset.layout].replace('@@',`      delay: ${delay}ms\n      charge_unit: ${unit}\n`)};
 const tab=v=>{document.body.dataset.tab=v;for(const b of $('tabs').children)b.setAttribute('aria-pressed',b.dataset.v===v)};
 pick('lay',place);pick('tabs',tab);place('side');
 const ro=new ResizeObserver(()=>{if(G)draw()});ro.observe(cv);
