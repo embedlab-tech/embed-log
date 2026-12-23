@@ -56,19 +56,15 @@ trait InstrumentDriver {
 
 `Applied` says whether the device confirmed the value or it was only sent. The PPK2 does not answer these commands. Its voltage setting can be read back; no readback of the output switch is known yet. The user must be able to see that difference.
 
-### Checked against two devices
+### Rules for other devices
 
-One device is not enough to show that an interface is generic, so it is compared with a second:
+The PPK2 is the only real device so far. To keep the interface open for others:
 
-| | PPK2 | insight-profiler v0.1 |
-| --- | --- | --- |
-| Rate | 100,000 samples/s | about 1,000 samples/s |
-| Measures | current, 8 digital inputs | current, voltage, power |
-| Voltage control | 0.8-5.0 V in source mode | none yet |
-| Output switch | yes | none yet |
-| Device timestamp | none | 32-bit microseconds, wraps after about 71 minutes |
+- Controls are optional. A device may only measure.
+- The sample rate belongs to a channel, and may be much lower than the PPK2's 100,000 samples/s.
+- The driver produces continuous sample time, whether or not the device sends timestamps.
 
-This leads to three rules: controls are optional, the rate belongs to a channel, and the driver produces continuous sample time whether or not the device sends timestamps.
+The simulated instrument tests the shared parts without the PPK2.
 
 The PPK2 does not report measured output voltage. Energy is therefore calculated from the configured voltage and is labelled as calculated.
 
@@ -208,10 +204,9 @@ Calibration needs care: the results must be compared with Nordic's application o
 1. **Hardware check:** a throwaway test with a PPK2. Read samples while changing voltage and power, compare accuracy with Nordic's application, and check behaviour on disconnect.
 2. **Interface and PPK2:** driver, simulated instrument for tests, summary lines, `list`, `describe`, `set` and the policy.
 3. **Recording:** 1 ms level, recent-samples buffer, `capture`, `save` and `stats`.
-4. **Second device:** insight-profiler. The interface is considered stable only after this.
-5. **Chart**, together with #108.
+4. **Chart**, together with #108.
 
-Later: changing the interval during a session, compression, and captures triggered by a log line, a current threshold or a digital input.
+Later: a second real device, after which the interface can be called stable; changing the interval during a session, compression, and captures triggered by a log line, a current threshold or a digital input.
 
 ## Acceptance criteria for milestones 2 and 3
 
