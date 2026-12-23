@@ -325,12 +325,15 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let logs = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    // The TUI holds log output back while it owns the screen.
+    #[cfg(feature = "tui")]
+    logs.with_writer(embed_log_tui::terminal::LogWriter).init();
+    #[cfg(not(feature = "tui"))]
+    logs.init();
 
     let args = std::env::args_os().collect::<Vec<_>>();
     let json_hint =

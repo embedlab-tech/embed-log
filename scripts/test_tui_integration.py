@@ -10,6 +10,7 @@ verify that the expected records were persisted by the TUI-hosted server.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import pty
 import re
@@ -17,7 +18,9 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import tempfile
+import termios
 import time
 from pathlib import Path
 
@@ -78,9 +81,15 @@ def start_tui(binary: Path, config: Path) -> tuple[int, int, bytearray]:
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
         os.execv(str(binary), [str(binary), "run", "--tui", "--config", str(config), "--no-open-browser"])
+    # A new pseudo-terminal can report 0x0, which would leave nothing to draw.
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
     output = bytearray()
     try:
-        wait_for_marker(fd, output, b"TUI WS connected", timeout=10)
+        # The pane title shows the source type once the TUI has connected and
+        # received its configuration.
+        wait_for_marker(fd, output, b"[uart]", timeout=10)
+        if b" INFO " in output[output.index(b"\x1b[?1049h"):]:
+            raise RuntimeError("log output was written over the TUI")
     except Exception:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
