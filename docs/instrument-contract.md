@@ -144,4 +144,4 @@ Current is voltage divided by `load_ohm`, or `amps` during a pulse, and 0 while 
 - With `x = (value * 4 - O[r]) * (1.8 / 163840 / R[r])` and set voltage `v` in volts: `amps = UG[r] * (x * (GS[r] * x + GI[r]) + S[r] * v + I[r])`. The constants come from the metadata.
 - A jump of the counter by n means n - 1 lost samples. Losses of 64 or more are recognised by comparing with the host clock.
 - Short spikes when the range changes come from the device. They are not filtered in the first version; the documentation says so.
-- **Known limit:** the accuracy has not been compared with another instrument. In a first test one PPK2, whose metadata says `Calibrated: 0`, read about 20% more at 3.3 V than its own readings at lower voltages suggest.
+- **Known limit:** the accuracy has not been compared with another instrument. The tested PPK2 reports `Calibrated: 0` in its metadata; what that means for its accuracy is not known.

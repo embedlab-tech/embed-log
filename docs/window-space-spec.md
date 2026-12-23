@@ -62,7 +62,7 @@ ui:
   shown(visible) }          // a hidden view does no drawing work
 ```
 
-The window space creates the frame, the title bar and the move menu. It never checks what kind of view it holds. Everything inside the frame, including buttons a view adds to its title bar, belongs to the view and is written for that view.
+The window space creates the frame, the title bar and the move menu. It never checks what kind of view it holds: a power view follows the same rules as a log. Everything inside the frame, including buttons a view adds to its title bar, belongs to the view and is written for that view.
 
 Not included: floating windows, free nesting of rows and columns, and describing the inside of a view in YAML.
 
@@ -75,7 +75,7 @@ Not included: floating windows, free nesting of rows and columns, and describing
 
 ## Interface for tests
 
-- Frame: `.view[data-view=ID]` with `.view-title` and `.view-move`. A log keeps its `#pane-ID`.
+- Frame: `.view[data-view=ID]` with `.view-title`, `.view-move` and `.view-close`. A log keeps its `#pane-ID`. The entry that adds a closed view to the present tab: `[data-add-view=ID]`.
 - Row: `.layout-row[data-row=N]`. Handles: `.splitter` between views, `.row-splitter` between rows; both can be focused and moved with arrow keys.
 - Drop marker: `.drop-marker[data-place=left|right|above|below|tab]`.
 - `#layout-reset`, `#layout-copy`.

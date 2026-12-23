@@ -49,9 +49,22 @@ A timeline is an ordinary view in the [window space](window-space-spec.md). Its 
 | Beside the logs | In the same row: `views: [dut, power_view]` | Reading a few logs next to a graph |
 | Own tab | The only view in a tab | Detailed measurement |
 
+### A window of its own
+
+The power view is a standalone window in the window space, with exactly the same rules as a log window:
+
+- It has the same frame, title bar, move menu and close button.
+- It can be placed, moved, resized, closed and added back in the same ways, and counts the same towards the limits of a row.
+- It is saved, reset and copied as YAML in the same way.
+- It does not belong to a log. It works beside logs, alone in a tab, and in a configuration without any log source.
+- Closing it only hides it: measuring and recording go on, and the output does not change.
+- Supply controls, chart and statistics are inside this one window and move with it.
+
+Only the inside is written specially for it. The window space has no rule for power views.
+
 Rules:
 
-- A timeline appears in one place at a time and can be moved, resized, removed and added back like a log.
+- A timeline appears in one place at a time.
 - An id must not match a source or merge. Unknown sources, channels and lanes are refused when the configuration is loaded, with the location in the file.
 - `channels` and `lanes` default to everything the source offers.
 - `delay` and `charge_unit` set the starting values. The user can change both in the view, and the browser remembers it.
@@ -262,12 +275,14 @@ The current view can start before step 2 with a prototype, but it must not becom
 
 ## Hardware findings that affect this view
 
-First tests with one PPK2 on 2026-12-23, with a potentiometer as the load:
+First tests with one PPK2 on 2026-12-23. The latest one had a real board as the load, at 5 V for 6 s:
 
+- The board drew 7.4 mA on average, between 6.4 and 13.3 mA, with no lost samples.
+- Current started about 0.11 s after switching to 5 V. The board drew nothing measurable at 0.8 V.
 - The PPK2 kept 5000 mV as its voltage setting. embed-log must set the voltage before it first switches the output on.
-- After each voltage change the current read zero for 0.3 to 0.65 s. Whether the output really drops is not known yet, so the view warns that the board may restart.
+- Whether the output drops during a voltage change on a running board has not been tested, so the view warns that the board may restart.
 - The voltage setting can be read back, but once still showed the old value just after a change.
-- At 3.3 V the current was about 20% higher than expected from the lower voltages. The accuracy has not been compared with another instrument; the documentation must say so.
+- The accuracy has not been compared with another instrument; the documentation must say so.
 
 ## Decisions
 
