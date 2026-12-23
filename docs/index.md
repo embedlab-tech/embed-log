@@ -8,6 +8,7 @@
 - [Status API](api-status.md) — readiness and source discovery.
 - [Runtime dictionaries](runtime-dictionaries.md) — explicit per-UART staging, activation and FWU limitations.
 - [Architecture](architecture.md) — runtime and session design.
+- [Live share design](live-share-design.md) — proposal for read-only session links on a local network.
 - [Development](development.md) — local build and test workflow.
 - [Releasing](releasing.md) — release artifacts and installers.
 - [STM hardware CI](hardware-ci.md) — dedicated lab-runner setup.
