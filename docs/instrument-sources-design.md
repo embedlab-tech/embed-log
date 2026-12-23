@@ -49,7 +49,7 @@ trait InstrumentDriver {
 
 | Driver | Shared by all instruments |
 | --- | --- |
-| Find and open the device | Configuration and limits |
+| Find and open the device | Configuration and policy |
 | Decode and calibrate samples | Averaging, recording and session files |
 | Detect lost samples, if the device allows it | Recent-samples buffer and captures |
 | Encode commands | Commands, confirmation and logging of changes |
@@ -82,13 +82,29 @@ sources:
     path: auto                # or a serial port; auto fails if several are found
     mode: source              # source: PPK2 powers the board; ampere: external supply
     voltage_mv: 3000
-    limits:
-      max_voltage_mv: 3300    # required when the voltage can be controlled
+    on_exit: off              # default; keep leaves the output as it is
+    policy:                   # what clients, including agents, may do
+      output: allow
+      voltage_mv: { min: 1800, max: 3300 }
+      capture: { max_duration: 30s }
     record:
       interval: 1ms           # always-recorded level
       recent: 60s             # full detail kept in memory
       max_session_size: 500MB
 ```
+
+### Policy
+
+The policy is the single place that says what may be done with an instrument. An agent may use everything the policy allows, without asking for each action.
+
+- A control that is not listed is denied. Without a `policy`, the instrument only measures.
+- `voltage_mv` needs both `min` and `max`. The configured start voltage must be inside that range, otherwise the configuration is refused.
+- `capture` covers both `capture` and `save`. Without it, neither is available.
+- The server checks every request, whichever client sent it. A refusal names the rule, so an agent can correct its request.
+- `describe` shows the policy, so an agent can see its options before trying.
+- The policy is read at start. No command changes it, and editing the file has no effect until embed-log restarts.
+
+The same policy applies to people and agents. embed-log has no user accounts, and a client only states its own name, so a separate rule for agents could be bypassed. For the same reason the policy prevents mistakes, not deliberate misuse: an agent that can edit the configuration and restart embed-log can change it.
 
 ## Recording
 
@@ -146,12 +162,13 @@ avg=12.4uA min=2.1uA max=8.3mA
 
 A wrong voltage can permanently damage a board.
 
-- `max_voltage_mv` is required, has no default, and can only be changed in the configuration file.
-- Values above the limit are rejected, never reduced to the limit. All clients use the same check on the server.
+- Voltage can only be changed within the range set in the policy, which has no default.
+- Values outside the range are rejected, never adjusted to fit.
 - Output is off when embed-log starts, until something switches it on.
+- Output is switched off when embed-log exits normally, unless `on_exit: keep` is set.
 - After a reconnect, output stays off and the log says so.
 - Starting a new session does not change output or voltage. The new session begins with a line showing the current state.
-- Anyone who can reach the server can use the controls, as with UART writes today. Read-only sharing (#142) must not expose them.
+- Anyone who can reach the server can use what the policy allows, as with UART writes today. Read-only sharing (#142) must not expose them.
 
 What the PPK2 does when embed-log crashes or USB is disconnected must be tested before this is documented as safe.
 
@@ -187,7 +204,7 @@ Calibration needs care: the results must be compared with Nordic's application o
 ## Milestones
 
 1. **Hardware check:** a throwaway test with a PPK2. Read samples while changing voltage and power, compare accuracy with Nordic's application, and check behaviour on disconnect.
-2. **Interface and PPK2:** driver, simulated instrument for tests, summary lines, `list`, `describe`, `set` and safety limits.
+2. **Interface and PPK2:** driver, simulated instrument for tests, summary lines, `list`, `describe`, `set` and the policy.
 3. **Recording:** 1 ms level, recent-samples buffer, `capture`, `save` and `stats`.
 4. **Second device:** insight-profiler. The interface is considered stable only after this.
 5. **Chart**, together with #108.
@@ -196,8 +213,9 @@ Later: changing the interval during a session, compression, and captures trigger
 
 ## Acceptance criteria for milestones 2 and 3
 
-- A voltage above the limit is rejected from the CLI, browser and control API, and nothing is sent to the device.
-- Output is off after start and after a reconnect.
+- A request the policy does not allow is rejected from the CLI, browser and control API, and nothing is sent to the device.
+- Without a policy, no control can be used.
+- Output is off after start, after a reconnect and, by default, after a normal exit.
 - Voltage and output can be changed without stopping the measurement.
 - A one-hour PPK2 recording stays below 50 MB without captures, and does not delay UART capture.
 - Charge calculated from the 1 ms level matches full detail for the same period, within rounding.
@@ -205,9 +223,9 @@ Later: changing the interval during a session, compression, and captures trigger
 - Lost samples appear as a gap in `stats`.
 - All shared behaviour is tested in CI with the simulated instrument.
 
-## Open questions
+## Decisions
 
-1. Should output be switched off when embed-log exits normally? Off is safer; staying on suits long tests that restart embed-log.
-2. Is 1 ms the right default? 0.1 ms would take about 430 MB per hour.
-3. Should agents be able to change voltage by default, or should the configuration have to allow it?
-4. Is `instrument` the right name for users, or is `device` clearer?
+1. Output is switched off on normal exit by default, with a setting to keep it on.
+2. The default recording interval is 1 ms.
+3. Agents may use everything the YAML policy allows.
+4. The user-facing name is `instrument`.
