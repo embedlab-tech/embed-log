@@ -21,6 +21,7 @@ pub mod lines;
 pub mod protocol;
 pub mod selection;
 pub mod state;
+pub mod terminal;
 
 use anyhow::Result;
 
