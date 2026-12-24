@@ -9,12 +9,15 @@ use chrono::{DateTime, Local};
 use serde_json::json;
 use tracing::{info, warn};
 
+use super::MarkerStore;
+
 static ARTIFACT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Manages a single session's artifacts: manifest, markers, and static HTML export.
 pub struct SessionManager {
     session_id: String,
     session_dir: PathBuf,
+    markers: MarkerStore,
     tabs: Vec<serde_json::Value>,
     source_files: HashMap<String, String>,
     combined_file: String,
@@ -64,8 +67,10 @@ impl SessionManager {
         first_log_at: Option<String>,
         merges: serde_json::Value,
     ) -> Self {
+        let session_id = session_id.into();
         Self {
-            session_id: session_id.into(),
+            markers: MarkerStore::new(session_id.clone(), session_dir.join("markers.json")),
+            session_id,
             session_dir,
             tabs: tabs.to_vec(),
             source_files,
@@ -207,37 +212,37 @@ impl SessionManager {
         }))
     }
 
-    /// Load existing markers from markers.json.
-    pub fn load_markers(&self) -> Vec<serde_json::Value> {
-        let path = self.session_dir.join("markers.json");
-        if !path.exists() {
-            return Vec::new();
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(serde_json::Value::Array(markers)) => markers,
-                Ok(serde_json::Value::Object(mut obj)) => obj
-                    .remove("markers")
-                    .and_then(|v| v.as_array().cloned())
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            },
-            Err(_) => Vec::new(),
-        }
+    /// The session's `markers.json`. Clone it out and release the manager lock
+    /// before saving: a save syncs to disk.
+    pub fn markers(&self) -> &MarkerStore {
+        &self.markers
     }
 
     /// Assign the next session-global sequence and append one combined record.
     /// Callers serialize this with live replay/broadcast publication.
     pub fn append_combined_entry(&mut self, entry: &mut serde_json::Value) -> Result<u64> {
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("sequence".to_string(), json!(self.next_sequence));
+            object.insert("session_id".to_string(), json!(self.session_id));
+        }
+        self.append_combined_line(serde_json::to_vec(entry)?)
+    }
+
+    /// Sequence number the next appended combined record receives.
+    pub fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    /// Append one already-serialized combined record (a JSON object without the
+    /// trailing newline) and return its sequence, which must be the
+    /// [`next_sequence`](Self::next_sequence) the caller put into the record.
+    /// The sequence is consumed only when the write succeeds.
+    pub fn append_combined_line(&mut self, mut line: Vec<u8>) -> Result<u64> {
         let sequence = self.next_sequence;
         let next_sequence = self
             .next_sequence
             .checked_add(1)
             .context("session sequence exhausted")?;
-        if let Some(object) = entry.as_object_mut() {
-            object.insert("sequence".to_string(), json!(sequence));
-            object.insert("session_id".to_string(), json!(self.session_id));
-        }
         if self.combined_writer.is_none() {
             self.combined_writer = Some(
                 OpenOptions::new()
@@ -248,7 +253,6 @@ impl SessionManager {
             );
         }
         // Keep records visible before publication without separate JSON/newline writes.
-        let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
         self.combined_writer
             .as_mut()
@@ -257,38 +261,6 @@ impl SessionManager {
             .with_context(|| format!("append combined entry to {}", self.combined_file))?;
         self.next_sequence = next_sequence;
         Ok(sequence)
-    }
-
-    /// Save markers to markers.json using the original-compatible wrapper shape.
-    pub fn save_markers(&self, markers: &[serde_json::Value]) -> Result<()> {
-        let path = self.session_dir.join("markers.json");
-        let body = json!({
-            "session_id": self.session_id,
-            "markers": markers,
-        });
-        atomic_write_file(&path, serde_json::to_string_pretty(&body)?.as_bytes())
-            .with_context(|| format!("save markers {}", path.display()))?;
-        Ok(())
-    }
-
-    /// Insert `new_marker`, replacing any existing marker at the same
-    /// `(paneId, lineIdx)`, and persist. Returns the full marker list so the
-    /// caller can broadcast a `markers_update`.
-    pub fn replace_marker(
-        &self,
-        pane_id: &str,
-        line_idx: u64,
-        new_marker: serde_json::Value,
-    ) -> Result<Vec<serde_json::Value>> {
-        let mut markers = self.load_markers();
-        markers.retain(|m| {
-            let same_pane = m.get("paneId").and_then(|v| v.as_str()) == Some(pane_id);
-            let same_idx = m.get("lineIdx").and_then(|v| v.as_u64()) == Some(line_idx);
-            !(same_pane && same_idx)
-        });
-        markers.push(new_marker);
-        self.save_markers(&markers)?;
-        Ok(markers)
     }
 
     /// Number of records appended to the current session.
@@ -345,6 +317,7 @@ impl SessionManager {
             "session_dir": self.session_dir.display().to_string(),
             "started_at": self.started_at,
             "system_timezone": Local::now().offset().to_string(),
+            "app_name": self.app_name,
             "job_id": self.job_id,
             "title": self.title,
             "config_path": self.config_path,
@@ -387,7 +360,17 @@ impl SessionManager {
         self.session_dir.join("manifest.json")
     }
 
-    fn html_path(&self) -> PathBuf {
+    /// Session log file per source id.
+    pub fn source_files(&self) -> &HashMap<String, String> {
+        &self.source_files
+    }
+
+    /// Time of the session's first record (RFC 3339), once one was received.
+    pub fn first_log_at(&self) -> Option<&str> {
+        self.first_log_at.as_deref()
+    }
+
+    pub fn html_path(&self) -> PathBuf {
         self.session_dir.join("session.html")
     }
 }
@@ -464,20 +447,20 @@ mod tests {
     }
 
     #[test]
-    fn replace_marker_overwrites_existing_marker_at_line() {
-        let dir = temp_session_dir("replace-marker-any");
-        let mgr = manager(dir);
-
-        let existing =
-            json!({ "paneId": "dut", "lineIdx": 5, "kind": "user", "description": "old" });
-        mgr.save_markers(&[existing]).unwrap();
-
-        let replacement =
-            json!({ "paneId": "dut", "lineIdx": 5, "kind": "user", "description": "new" });
-        let markers = mgr.replace_marker("dut", 5, replacement).unwrap();
-
-        assert_eq!(markers.len(), 1);
-        assert_eq!(markers[0]["description"], "new");
+    fn manifest_holds_the_session_and_source_constants() {
+        let dir = temp_session_dir("manifest-constants");
+        let mgr = manager(dir.clone());
+        mgr.write_manifest().unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                .unwrap();
+        // combined.jsonl records do not repeat these; readers take them from here.
+        assert_eq!(manifest["app_name"], "embed-log");
+        assert_eq!(manifest["job_id"], "job-1");
+        assert_eq!(manifest["pane_labels"]["dut"], "DUT");
+        assert_eq!(manifest["pane_kinds"]["dut"], "udp");
+        assert_eq!(manifest["tabs"][0]["panes"][0], "dut");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -643,14 +626,14 @@ mod tests {
         let mgr = manager(dir.clone());
 
         let markers = vec![json!({ "pane": "dut", "line": 2, "label": "boot" })];
-        mgr.save_markers(&markers).unwrap();
+        mgr.markers().save(&markers).unwrap();
 
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("markers.json")).unwrap())
                 .unwrap();
         assert_eq!(raw["session_id"], "session-1");
         assert_eq!(raw["markers"], json!(markers));
-        assert_eq!(mgr.load_markers(), markers);
+        assert_eq!(mgr.markers().load(), markers);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

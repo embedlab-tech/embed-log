@@ -10,6 +10,10 @@ use crate::models::LogEntry;
 use crate::parsers::create_parser;
 use crate::trace_live::TraceLine;
 
+/// Most bytes read from the file at once. A backlog of any size is read in
+/// pieces, so memory stays bounded when the file grows faster than it is logged.
+const MAX_READ_BYTES: u64 = 1024 * 1024;
+
 /// Watches a file for new content and emits lines as [`LogEntry`].
 ///
 /// Uses `notify` for filesystem events and reads new bytes on each change.
@@ -65,6 +69,28 @@ fn watch_dir(path: &std::path::Path) -> &std::path::Path {
     }
 }
 
+/// Send the lines that are not empty. False once nobody receives them.
+async fn emit(
+    tx: &mpsc::Sender<LogEntry>,
+    name: &str,
+    lines: impl IntoIterator<Item = TraceLine>,
+) -> bool {
+    for line in lines {
+        let trimmed = line.message.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut entry = LogEntry::new(Local::now(), name.to_string(), trimmed.to_string());
+        if let Some(meta) = line.meta {
+            entry = entry.with_meta(meta);
+        }
+        if tx.send(entry).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 #[async_trait::async_trait]
 impl LogSource for FileSource {
     async fn run(self: Box<Self>, tx: mpsc::Sender<LogEntry>) -> Result<()> {
@@ -99,6 +125,7 @@ impl LogSource for FileSource {
         // Read from current end of file.
         let mut offset = std::fs::metadata(&path)?.len();
         let mut parser = create_parser(&self.parser);
+        let mut buf = Vec::new();
         let mut poll = tokio::time::interval(std::time::Duration::from_millis(250));
 
         loop {
@@ -111,50 +138,51 @@ impl LogSource for FileSource {
                 _ = poll.tick() => {}
             }
 
-            let mut lines: Vec<TraceLine> = if let Some(trace) = &self.trace {
-                trace
-                    .lock()
-                    .unwrap()
-                    .tick_async(&self.name)
-                    .into_iter()
-                    .map(TraceLine::plain)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            // Read new bytes.
-            if let Ok(metadata) = std::fs::metadata(&path) {
-                let new_len = metadata.len();
-                if new_len > offset {
-                    let mut file = std::fs::File::open(&path)?;
-                    use std::io::{Read, Seek, SeekFrom};
-                    file.seek(SeekFrom::Start(offset))?;
-
-                    let mut buf = vec![0u8; (new_len - offset) as usize];
-                    let n = file.read(&mut buf)?;
-                    offset += n as u64;
-
-                    if let Some(trace) = &self.trace {
-                        lines.extend(trace.lock().unwrap().feed_lines(&self.name, &buf[..n]));
-                    } else {
-                        lines.extend(parser.feed(&buf[..n]).into_iter().map(TraceLine::plain));
-                    }
-                } else if new_len < offset {
-                    // File was truncated — reset.
-                    offset = 0;
-                    parser = create_parser(&self.parser);
+            if let Some(trace) = &self.trace {
+                let lines = trace.lock().unwrap().tick_async(&self.name);
+                if !emit(&tx, &self.name, lines.into_iter().map(TraceLine::plain)).await {
+                    return Ok(());
                 }
             }
-            for line in lines {
-                let trimmed = line.message.trim_end();
-                if trimmed.is_empty() {
-                    continue;
+            // Read new bytes.
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let new_len = metadata.len();
+            if new_len < offset {
+                // File was truncated — reset.
+                offset = 0;
+                parser = create_parser(&self.parser);
+            }
+            if new_len <= offset {
+                continue;
+            }
+
+            let mut file = std::fs::File::open(&path)?;
+            use std::io::{Read, Seek, SeekFrom};
+            file.seek(SeekFrom::Start(offset))?;
+
+            while offset < new_len {
+                buf.clear();
+                let n = (&mut file)
+                    .take((new_len - offset).min(MAX_READ_BYTES))
+                    .read_to_end(&mut buf)?;
+                if n == 0 {
+                    // Truncated since the length check; the next pass resets.
+                    break;
                 }
-                let mut entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
-                if let Some(meta) = line.meta {
-                    entry = entry.with_meta(meta);
-                }
-                if tx.send(entry).await.is_err() {
+                offset += n as u64;
+
+                let lines: Vec<TraceLine> = if let Some(trace) = &self.trace {
+                    trace.lock().unwrap().feed_lines(&self.name, &buf)
+                } else {
+                    parser
+                        .feed(&buf)
+                        .into_iter()
+                        .map(TraceLine::plain)
+                        .collect()
+                };
+                if !emit(&tx, &self.name, lines).await {
                     return Ok(());
                 }
             }
@@ -192,6 +220,44 @@ mod tests {
         assert_eq!(watch_dir(Path::new("dut.log")), Path::new("."));
         assert_eq!(watch_dir(Path::new("logs/dut.log")), Path::new("logs"));
         assert_eq!(watch_dir(Path::new("/tmp/dut.log")), Path::new("/tmp"));
+    }
+
+    #[tokio::test]
+    async fn backlog_larger_than_one_read_is_emitted_completely_in_order() {
+        let root =
+            std::env::temp_dir().join(format!("embed-log-file-backlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("watched.log");
+        std::fs::write(&path, "").unwrap();
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let source = FileSource::new("file", path.display().to_string());
+        let handle = tokio::spawn(async move {
+            let _ = Box::new(source).run(tx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // The line length does not divide the read size, so lines span reads.
+        let count = 2 * MAX_READ_BYTES as usize / 1000 + 10;
+        let line = |index: usize| format!("{index:06} {}", "x".repeat(1000));
+        let backlog: String = (0..count).map(|index| line(index) + "\n").collect();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(backlog.as_bytes()).unwrap();
+
+        for index in 0..count {
+            let entry = timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.message, line(index));
+        }
+
+        handle.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

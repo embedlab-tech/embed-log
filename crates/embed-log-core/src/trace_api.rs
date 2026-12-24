@@ -17,6 +17,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{broadcast, mpsc};
 use tracing::error;
 
+use crate::net::live::{LiveEvent, LiveMessage};
 use crate::net::ws_server::ServerState;
 use crate::trace_lib::{Gap, GapReason, Metadata, Viewer};
 
@@ -123,7 +124,7 @@ struct HubInner {
     progress: HashMap<(String, String), ProgressState>,
     old_order: VecDeque<(String, String)>,
     current_session: String,
-    broadcast_tx: broadcast::Sender<String>,
+    broadcast_tx: broadcast::Sender<LiveMessage>,
 }
 
 impl HubInner {
@@ -340,12 +341,12 @@ fn emit_progress(inner: &mut HubInner) {
             "events": progress.events,
             "gaps": progress.gaps,
         });
-        let _ = inner.broadcast_tx.send(message.to_string());
+        let _ = inner.broadcast_tx.send(LiveEvent::new(message));
     }
 }
 
 impl TraceHub {
-    pub fn new(broadcast_tx: broadcast::Sender<String>) -> Self {
+    pub fn new(broadcast_tx: broadcast::Sender<LiveMessage>) -> Self {
         let (sender, mut rx) = mpsc::unbounded_channel::<QueuedUpdate>();
         let inner = Arc::new(Mutex::new(HubInner {
             viewers: HashMap::new(),
@@ -1072,7 +1073,7 @@ mod tests {
         let message =
             tokio::time::timeout(std::time::Duration::from_secs(5), messages.recv()).await;
         let message = message.expect("no progress was sent").unwrap();
-        assert!(message.contains("\"end\":5"), "{message}");
+        assert_eq!(message.value()["end"], 5);
         assert!(hub.lanes_for("session", "dut").unwrap().0);
     }
 }

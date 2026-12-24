@@ -17,14 +17,22 @@ use tracing::{info, warn};
 
 use crate::frontend_assets::FrontendAssets;
 use crate::net::control_ws::{control_ws_handler, SourceInfo};
+use crate::net::live::{LiveEvent, LiveMessage};
 use crate::session::SessionManager;
 use crate::sources::TxCommand;
 use crate::trace_api::{api_trace_list_handler, api_trace_question_handler, TraceHub};
 
 /// Callback type for session export requests.
 pub type ExportCallback = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+/// Callback type for session rotation; returns `(old_session, new_session)`.
 pub type RotateCallback = Arc<
-    dyn Fn(Option<String>) -> Result<(serde_json::Value, serde_json::Value), String> + Send + Sync,
+    dyn Fn(
+            Option<String>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(serde_json::Value, serde_json::Value), String>,
+        > + Send
+        + Sync,
 >;
 
 #[derive(Default)]
@@ -123,12 +131,11 @@ pub struct ServerState {
     /// New/reconnecting clients must receive the current session, not the
     /// process-start session.
     pub config_msg: Arc<Mutex<String>>,
-    /// Serializes the initial stream snapshot with writer commits and rotations.
-    pub commit_lock: Arc<Mutex<()>>,
-    /// Broadcast channel for live log messages (JSON strings).
-    pub broadcast_tx: broadcast::Sender<String>,
-    /// Replay buffer for late-connecting clients (log entries).
-    pub replay: Arc<Mutex<VecDeque<String>>>,
+    /// Broadcast channel for live messages, serialized once and shared.
+    pub broadcast_tx: broadcast::Sender<LiveMessage>,
+    /// Replay buffer for late-connecting clients (log entries). Its lock also orders
+    /// the initial stream snapshot with record publication and session rotation.
+    pub replay: Arc<Mutex<VecDeque<LiveMessage>>>,
     /// Callback to trigger HTML export.
     pub on_export: Option<ExportCallback>,
     /// Callback to rotate to a new session.
@@ -302,12 +309,11 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<ServerState>) -> i
 struct StreamSnapshot {
     session_id: String,
     config: String,
-    replay: Vec<String>,
-    rx: broadcast::Receiver<String>,
+    replay: Vec<LiveMessage>,
+    rx: broadcast::Receiver<LiveMessage>,
 }
 
-fn session_message_id(message: &str, kind: &str) -> Option<String> {
-    let msg: serde_json::Value = serde_json::from_str(message).ok()?;
+fn session_message_id(msg: &serde_json::Value, kind: &str) -> Option<String> {
     if msg["type"].as_str() != Some(kind) {
         return None;
     }
@@ -315,17 +321,21 @@ fn session_message_id(message: &str, kind: &str) -> Option<String> {
 }
 
 fn stream_snapshot(state: &ServerState, unless_session: Option<&str>) -> Option<StreamSnapshot> {
-    let _commit = state.commit_lock.lock().unwrap();
+    let replay = state.replay.lock().unwrap();
     let config = state.config_msg.lock().unwrap().clone();
-    let session_id = session_message_id(&config, "config").unwrap_or_default();
+    let session_id = serde_json::from_str(&config)
+        .ok()
+        .and_then(|msg| session_message_id(&msg, "config"))
+        .unwrap_or_default();
     if unless_session == Some(session_id.as_str()) {
         return None;
     }
-    // Replay and the live receiver share one commit boundary, so they never overlap.
+    // Records are published under the replay lock (`publish_replayable`), so the
+    // replay and the live receiver never overlap and never miss a record.
     Some(StreamSnapshot {
         session_id,
         config,
-        replay: drain_replay(&state.replay),
+        replay: replay.iter().cloned().collect(),
         rx: state.broadcast_tx.subscribe(),
     })
 }
@@ -333,10 +343,11 @@ fn stream_snapshot(state: &ServerState, unless_session: Option<&str>) -> Option<
 async fn send_stream_snapshot(
     socket: &mut WebSocket,
     config: String,
-    replay: Vec<String>,
+    replay: Vec<LiveMessage>,
 ) -> Result<(), axum::Error> {
-    for message in std::iter::once(config).chain(replay) {
-        socket.send(Message::Text(message.into())).await?;
+    socket.send(Message::Text(config.into())).await?;
+    for message in replay {
+        socket.send(message.ws_message()).await?;
     }
     Ok(())
 }
@@ -365,12 +376,12 @@ async fn handle_ws_client(mut socket: WebSocket, state: ServerState) {
             result = rx.recv() => {
                 match result {
                     Ok(data) => {
-                        if data.contains(r#""type":"session_rotated""#) {
-                            if let Some(rotated_id) = session_message_id(&data, "session_rotated") {
-                                session_id = rotated_id;
-                            }
+                        if let Some(rotated_id) =
+                            session_message_id(data.value(), "session_rotated")
+                        {
+                            session_id = rotated_id;
                         }
-                        if socket.send(Message::Text(data.into())).await.is_err() {
+                        if socket.send(data.ws_message()).await.is_err() {
                             break;
                         }
                     }
@@ -441,10 +452,10 @@ async fn handle_client_command(text: &str, state: &ServerState) -> Option<String
         "export_session_html" => {
             let status = do_export_async(state).await;
             let status_str = status.to_string();
-            let _ = state.broadcast_tx.send(status_str.clone());
+            let _ = state.broadcast_tx.send(LiveEvent::new(status));
             Some(status_str)
         }
-        "save_markers" => Some(handle_save_markers(&cmd, state).to_string()),
+        "save_markers" => Some(handle_save_markers(&cmd, state).await.to_string()),
         "clear_logs" => Some(handle_clear_logs(&cmd, state).to_string()),
         "send_raw" => Some(handle_send_raw(&cmd, state).await.to_string()),
         _ => None,
@@ -502,8 +513,54 @@ fn do_export(state: &ServerState) -> serde_json::Value {
     }
 }
 
-fn handle_save_markers(cmd: &serde_json::Value, state: &ServerState) -> serde_json::Value {
-    let markers = cmd
+/// Result of [`update_markers`].
+pub(crate) struct MarkerUpdate<T, R> {
+    /// The session whose markers were saved.
+    pub session_id: String,
+    pub edited: T,
+    /// `None` if the session rotated during the save.
+    pub published: Option<R>,
+}
+
+/// Edit and save the current session's markers, then call `publish`.
+///
+/// The save syncs to disk, so it runs on a blocking thread and holds only the
+/// marker store's lock: capture continues meanwhile. Updates are published in
+/// the order they were saved. `edit` also receives the session's record count.
+///
+/// If the session rotates during the save, the markers stay with the session
+/// they were made in and `publish` is not called.
+pub(crate) async fn update_markers<T: Send + 'static, R: Send + 'static>(
+    session_manager: Arc<Mutex<SessionManager>>,
+    edit: impl FnOnce(&mut Vec<serde_json::Value>, u64) -> T + Send + 'static,
+    publish: impl FnOnce(&SessionManager, Vec<serde_json::Value>, &T) -> R + Send + 'static,
+) -> Result<MarkerUpdate<T, R>, String> {
+    let lock_failed = || "session manager lock failed".to_string();
+    tokio::task::spawn_blocking(move || {
+        let (store, record_count) = {
+            let manager = session_manager.lock().map_err(|_| lock_failed())?;
+            (manager.markers().clone(), manager.record_count())
+        };
+        let _saving = store.lock();
+        let mut markers = store.load();
+        let edited = edit(&mut markers, record_count);
+        store.save(&markers).map_err(|e| e.to_string())?;
+
+        let manager = session_manager.lock().map_err(|_| lock_failed())?;
+        let published = (manager.session_id() == store.session_id())
+            .then(|| publish(&manager, markers, &edited));
+        Ok(MarkerUpdate {
+            session_id: store.session_id().to_string(),
+            edited,
+            published,
+        })
+    })
+    .await
+    .map_err(|e| format!("marker save task failed: {e}"))?
+}
+
+async fn handle_save_markers(cmd: &serde_json::Value, state: &ServerState) -> serde_json::Value {
+    let new_markers = cmd
         .get("markers")
         .or_else(|| cmd.get("payload").and_then(|p| p.get("markers")))
         .and_then(|v| v.as_array())
@@ -511,30 +568,37 @@ fn handle_save_markers(cmd: &serde_json::Value, state: &ServerState) -> serde_js
         .unwrap_or_default();
 
     let result = if let Some(manager) = &state.session_manager {
-        manager
-            .lock()
-            .map_err(|_| "session manager lock failed".to_string())
-            .and_then(|mgr| mgr.save_markers(&markers).map_err(|e| e.to_string()))
+        let broadcast_tx = state.broadcast_tx.clone();
+        update_markers(
+            manager.clone(),
+            move |markers, _| *markers = new_markers,
+            move |manager, markers, _| {
+                let payload = serde_json::json!({
+                    "type": "markers_update",
+                    "markers": markers,
+                    "session": manager.build_session_info(),
+                });
+                let _ = broadcast_tx.send(LiveEvent::new(payload.clone()));
+                payload
+            },
+        )
+        .await
+        .and_then(|update| {
+            update
+                .published
+                .ok_or_else(|| "session rotated while saving markers".to_string())
+        })
     } else {
         Err("session manager unavailable".to_string())
     };
 
-    match result {
-        Ok(()) => {
-            let payload = serde_json::json!({
-                "type": "markers_update",
-                "markers": markers,
-                "session": current_session_value(state),
-            });
-            let _ = state.broadcast_tx.send(payload.to_string());
-            payload
-        }
-        Err(error) => serde_json::json!({
+    result.unwrap_or_else(|error| {
+        serde_json::json!({
             "type": "markers_update",
             "ok": false,
             "error": error,
-        }),
-    }
+        })
+    })
 }
 
 fn handle_clear_logs(cmd: &serde_json::Value, state: &ServerState) -> serde_json::Value {
@@ -548,7 +612,7 @@ fn handle_clear_logs(cmd: &serde_json::Value, state: &ServerState) -> serde_json
         "scope": pane.unwrap_or("all"),
         "message": "[SYSTEM] logs cleared",
     });
-    let _ = state.broadcast_tx.send(payload.to_string());
+    let _ = state.broadcast_tx.send(LiveEvent::new(payload.clone()));
     payload
 }
 
@@ -703,7 +767,9 @@ async fn api_export_handler(
 ) -> Response {
     let status_payload = do_export_async(&state).await;
     let ok = status_payload.get("html_status").and_then(|s| s.as_str()) == Some("ready");
-    let _ = state.broadcast_tx.send(status_payload.to_string());
+    let _ = state
+        .broadcast_tx
+        .send(LiveEvent::new(status_payload.clone()));
 
     if query.download && ok {
         let path = status_payload
@@ -829,39 +895,40 @@ async fn api_marker_handler(
         )
             .into_response();
     };
-    let manager = match manager.lock() {
-        Ok(manager) => manager,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({"ok": false, "error": "session lock unavailable"})),
-            )
-                .into_response()
-        }
-    };
-    let mut markers = manager.load_markers();
-    let marker = serde_json::json!({
-        "type": "timeline",
-        "action": request.action.trim(),
-        "label": request.label,
-        "sequence": manager.record_count(),
-        "created_at_ms": unix_millis(),
-    });
-    markers.push(marker.clone());
-    if let Err(error) = manager.save_markers(&markers) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({"ok": false, "error": error.to_string()})),
-        )
-            .into_response();
-    }
-    let _ = state
-        .broadcast_tx
-        .send(serde_json::json!({"type": "timeline_marker", "marker": marker}).to_string());
-    axum::Json(
-        serde_json::json!({"ok": true, "session_id": manager.session_id(), "marker": marker}),
+    let broadcast_tx = state.broadcast_tx.clone();
+    let update = update_markers(
+        manager.clone(),
+        move |markers, record_count| {
+            let marker = serde_json::json!({
+                "type": "timeline",
+                "action": request.action.trim(),
+                "label": request.label,
+                "sequence": record_count,
+                "created_at_ms": unix_millis(),
+            });
+            markers.push(marker.clone());
+            marker
+        },
+        move |_, _, marker| {
+            let _ = broadcast_tx.send(LiveEvent::new(
+                serde_json::json!({"type": "timeline_marker", "marker": marker}),
+            ));
+        },
     )
-    .into_response()
+    .await;
+    match update {
+        Ok(update) => axum::Json(serde_json::json!({
+            "ok": true,
+            "session_id": update.session_id,
+            "marker": update.edited,
+        }))
+        .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok": false, "error": error})),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -886,7 +953,7 @@ async fn api_rotate_handler(
     };
 
     let title = request.and_then(|axum::Json(request)| request.title);
-    match rotate_fn(title) {
+    match rotate_fn(title).await {
         Ok((old_session, session)) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({
@@ -1037,10 +1104,22 @@ async fn session_file_handler(
     }
 }
 
-/// Collect all messages from a replay buffer, leaving it intact.
-pub fn drain_replay(replay: &Arc<Mutex<VecDeque<String>>>) -> Vec<String> {
-    let buf = replay.lock().unwrap();
-    buf.iter().cloned().collect()
+/// Append a log record to the replay buffer and broadcast it, as one step
+/// under the replay lock. A client that connects at any moment therefore gets
+/// every record exactly once: in its snapshot or on its live subscription.
+pub fn publish_replayable(
+    replay: &Mutex<VecDeque<LiveMessage>>,
+    broadcast_tx: &broadcast::Sender<LiveMessage>,
+    capacity: usize,
+    message: LiveMessage,
+) {
+    let mut buf = replay.lock().unwrap();
+    if buf.len() >= capacity {
+        buf.pop_front();
+    }
+    buf.push_back(message.clone());
+    // Ignore the error when no receivers are connected.
+    let _ = broadcast_tx.send(message);
 }
 
 #[cfg(test)]
@@ -1118,13 +1197,12 @@ mod tests {
         )))
     }
 
-    fn test_state(dir: PathBuf) -> (ServerState, broadcast::Receiver<String>) {
-        let (broadcast_tx, rx) = broadcast::channel::<String>(16);
+    fn test_state(dir: PathBuf) -> (ServerState, broadcast::Receiver<LiveMessage>) {
+        let (broadcast_tx, rx) = broadcast::channel::<LiveMessage>(16);
         let trace_hub = Arc::new(TraceHub::new(broadcast_tx.clone()));
         let manager = test_manager(dir.clone());
         let state = ServerState {
             config_msg: Arc::new(Mutex::new(json!({ "type": "config" }).to_string())),
-            commit_lock: Arc::new(Mutex::new(())),
             broadcast_tx,
             trace_hub,
             trace_manager: None,
@@ -1148,6 +1226,44 @@ mod tests {
         (state, rx)
     }
 
+    // The trace hub in the server state needs a runtime.
+    #[tokio::test]
+    async fn connecting_clients_receive_every_record_exactly_once() {
+        const RECORDS: u64 = 5_000;
+        const REPLAY_CAPACITY: usize = 64;
+        let dir = temp_session_dir("replay-subscribe");
+        let (mut state, _rx) = test_state(dir.clone());
+        state.broadcast_tx = broadcast::channel(RECORDS as usize + 1).0;
+
+        let publisher = {
+            let replay = state.replay.clone();
+            let tx = state.broadcast_tx.clone();
+            std::thread::spawn(move || {
+                for seq in 1..=RECORDS {
+                    publish_replayable(&replay, &tx, REPLAY_CAPACITY, LiveEvent::new(seq.into()));
+                }
+            })
+        };
+        // Connect clients while records are being published.
+        let mut clients = Vec::new();
+        while !publisher.is_finished() && clients.len() < 200 {
+            let snapshot = stream_snapshot(&state, None).unwrap();
+            clients.push((snapshot.replay, snapshot.rx));
+        }
+        publisher.join().unwrap();
+
+        for (replay, mut rx) in clients {
+            let mut seen: Vec<u64> = replay.iter().map(|m| m.value().as_u64().unwrap()).collect();
+            while let Ok(msg) = rx.try_recv() {
+                seen.push(msg.value().as_u64().unwrap());
+            }
+            let first = seen.first().copied().unwrap_or(RECORDS + 1);
+            let expected: Vec<u64> = (first..=RECORDS).collect();
+            assert_eq!(seen, expected, "client saw a gap or a duplicate");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn websocket_handoff_orders_writes_and_rotation_during_connect() {
         use tokio_tungstenite::connect_async;
@@ -1161,10 +1277,11 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let publish = |session, sequence| {
+        let publish = |replay: &mut VecDeque<LiveMessage>, session, sequence| {
             let record = json!({"type": "rx", "session_id": session, "sequence": sequence});
-            state.replay.lock().unwrap().push_back(record.to_string());
-            state.broadcast_tx.send(record.to_string()).unwrap();
+            let message = LiveEvent::new(record.clone());
+            replay.push_back(message.clone());
+            state.broadcast_tx.send(message).unwrap();
             record
         };
         for lag in [false, true] {
@@ -1175,7 +1292,7 @@ mod tests {
             })
             .to_string();
             state.replay.lock().unwrap().clear();
-            let before_connect = publish("old", 1);
+            let before_connect = publish(&mut state.replay.lock().unwrap(), "old", 1);
             let receivers = state.broadcast_tx.receiver_count();
             let (mut socket, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
 
@@ -1184,15 +1301,18 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
                 let (during_connect, rotation, new_config, new_records) = {
-                    let _commit = state.commit_lock.lock().unwrap();
-                    let during_connect = publish("old", 2);
+                    let mut replay = state.replay.lock().unwrap();
+                    let during_connect = publish(&mut replay, "old", 2);
                     let new_config = json!({"type": "config", "session": {"id": "new"}});
                     *state.config_msg.lock().unwrap() = new_config.to_string();
-                    state.replay.lock().unwrap().clear();
+                    replay.clear();
                     let rotation = json!({"type": "session_rotated", "session": {"id": "new"}});
-                    state.broadcast_tx.send(rotation.to_string()).unwrap();
+                    state
+                        .broadcast_tx
+                        .send(LiveEvent::new(rotation.clone()))
+                        .unwrap();
                     let new_records = (1..=if lag { 20 } else { 1 })
-                        .map(|sequence| publish("new", sequence))
+                        .map(|sequence| publish(&mut replay, "new", sequence))
                         .collect::<Vec<_>>();
                     (during_connect, rotation, new_config, new_records)
                 };
@@ -1217,10 +1337,7 @@ mod tests {
                     assert_eq!(notice["type"], "stream_gap");
                     assert_eq!(notice["session_id"], "new");
                 }
-                let final_record = {
-                    let _commit = state.commit_lock.lock().unwrap();
-                    publish("new", 21)
-                };
+                let final_record = publish(&mut state.replay.lock().unwrap(), "new", 21);
                 assert_eq!(next().await, final_record);
                 socket.close(None).await.unwrap();
                 while state.broadcast_tx.receiver_count() != receivers {
@@ -1330,7 +1447,7 @@ mod tests {
         assert_eq!(response["type"], "markers_update");
         assert_eq!(response["markers"][0]["line"], 7);
 
-        let broadcast: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let broadcast: serde_json::Value = rx.recv().await.unwrap().value().clone();
         assert_eq!(broadcast["type"], "markers_update");
 
         let raw: serde_json::Value =
@@ -1340,6 +1457,83 @@ mod tests {
         assert_eq!(raw["markers"][0]["line"], 7);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn marker_update_does_not_hold_the_session_manager_lock() {
+        let dir = temp_session_dir("markers-lock");
+        let (state, _rx) = test_state(dir.clone());
+        let manager = state.session_manager.clone().unwrap();
+
+        // Stands in for a save on a slow disk: another update owns the store.
+        let store = manager.lock().unwrap().markers().clone();
+        let saving = store.lock();
+        let probe = manager.clone();
+        let update = tokio::spawn(update_markers(
+            manager.clone(),
+            move |markers, _| {
+                markers.push(serde_json::json!({"paneId": "dut", "lineIdx": 1}));
+                probe.try_lock().is_ok()
+            },
+            |_, markers, _| markers.len(),
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!update.is_finished(), "updates are serialized");
+        assert!(manager.try_lock().is_ok(), "capture must not wait for it");
+        drop(saving);
+
+        let update = update.await.unwrap().unwrap();
+        assert!(update.edited, "manager lock must be free during the save");
+        assert_eq!(update.published, Some(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn markers_saved_during_rotation_are_not_published_to_the_new_session() {
+        let old_dir = temp_session_dir("markers-rotate-old");
+        let new_dir = temp_session_dir("markers-rotate-new");
+        let (state, _rx) = test_state(old_dir.clone());
+        let manager = state.session_manager.clone().unwrap();
+        let old_store = manager.lock().unwrap().markers().clone();
+
+        let rotating = manager.clone();
+        let next = SessionManager::new(
+            "session-2",
+            new_dir.clone(),
+            &[],
+            HashMap::new(),
+            new_dir.join("combined.jsonl").display().to_string(),
+            HashMap::new(),
+            HashMap::new(),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            "2026-01-01T00:00:00Z",
+            "embed-log",
+            None,
+            None,
+            "absolute",
+            None,
+            serde_json::json!([]),
+        );
+        let update = update_markers(
+            manager,
+            move |markers, _| {
+                markers.push(serde_json::json!({"paneId": "dut", "lineIdx": 1}));
+                *rotating.lock().unwrap() = next;
+            },
+            |_, _, _| (),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(update.session_id, "session-1");
+        assert!(update.published.is_none());
+        assert_eq!(old_store.load().len(), 1);
+        assert!(!new_dir.join("markers.json").exists());
+        std::fs::remove_dir_all(old_dir).unwrap();
+        std::fs::remove_dir_all(new_dir).unwrap();
     }
 
     #[tokio::test]
@@ -1355,7 +1549,7 @@ mod tests {
         assert_eq!(response["html_status"], "ready");
         assert_eq!(response["download_url"], "/sessions/session-1/session.html");
 
-        let broadcast: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let broadcast: serde_json::Value = rx.recv().await.unwrap().value().clone();
         assert_eq!(broadcast["type"], "session_html_status");
         assert_eq!(broadcast["html_status"], "ready");
 
@@ -1374,7 +1568,7 @@ mod tests {
         assert_eq!(response["type"], "clear_logs");
         assert_eq!(response["scope"], "dut");
 
-        let broadcast: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let broadcast: serde_json::Value = rx.recv().await.unwrap().value().clone();
         assert_eq!(broadcast["type"], "clear_logs");
         assert_eq!(broadcast["scope"], "dut");
 
