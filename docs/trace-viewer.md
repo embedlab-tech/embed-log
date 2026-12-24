@@ -28,12 +28,14 @@ negative number, `from >= to`, `px` outside 16 to 4096, an unknown thread.
 - **Item**: `{"start", "end", "count", "state", "states", "reason", "object", "event", "label"}`. It stands for `count`
   neighbouring intervals that overlap the range (`end > F` and `start < T`), and reaches from the first start to the
   latest end; it is not cut at F and T. Every such interval is in exactly one item.
-- An interval of at least 3 pixels is never merged: `count` is 1 and the item is that interval exactly.
+- An interval of at least 3 pixels is never merged: `count` is 1 and the item is that interval exactly. A time of at least 3 pixels
+  without any interval is never inside an item.
 - In a merged item `state` is the state with the most time in it, `states` lists all states in it, sorted, and `reason`,
   `object`, `event` and `label` belong to its longest interval of `state`. So nothing vanishes when zoomed out: a 1 us run is in
   `states` of some item at every zoom.
 - For `isr` and `spans`, `state` is null and `states` is empty; `label` is the span's. Spans of one context can nest, so their items may
   overlap. A span whose context is unknown is under `"?"`. `label` is null for threads and interrupts.
+  Items of `isr` also have `busy_ns`, the time spent in their interrupts. The page draws a merged one paler the smaller its share.
 - **Mark**: `{"at", "count", "label", "value", "min", "max", "event", "context"}` with F <= `at` < T. A merged mark has the `at`, `label`,
   `value`, `event` and `context` of its first one, and the smallest and largest value of all. `events` holds the `I:` marks of all contexts.
 - `gaps`: `at` is the time of the last event before the gap (`start` if there is none); F <= `at` < T. `count` gaps are merged,

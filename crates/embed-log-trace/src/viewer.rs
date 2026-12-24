@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 
-use crate::analysis::{nearest_rank, worst_five, Analysis, RawInterval, SpanCtx};
+use crate::analysis::{nearest_rank, worst_five, Analysis, RawInterval, SpanCtx, SpanSlot};
 use crate::{DecodeError, Gap, GapReason, MarkKind, Metadata, State};
 
 const FANOUT: usize = 64;
@@ -74,6 +74,8 @@ struct Summary {
     end: u64,
     max_end: u64,
     max_dur: u64,
+    /// The longest time between two neighbours in which no interval was open.
+    max_gap: u64,
     durations: [u64; 7],
     best: [u32; 7],
     best_dur: [u64; 7],
@@ -120,6 +122,10 @@ fn combine(a: &Summary, b: &Summary) -> Summary {
         end: a.max_end.max(b.max_end),
         max_end: a.max_end.max(b.max_end),
         max_dur: a.max_dur.max(b.max_dur),
+        max_gap: a
+            .max_gap
+            .max(b.max_gap)
+            .max(b.start.saturating_sub(a.max_end)),
         ..Summary::default()
     };
     for si in 0..7 {
@@ -249,7 +255,7 @@ impl BlockIndex {
         sum
     }
 
-    /// Overlapping intervals in start order, merged only where no interval is 3 pixels wide.
+    /// Overlapping intervals in start order, merged only where no interval and no gap between two is 3 pixels wide.
     fn query<F: Fn(usize) -> Row>(
         &self,
         raw_len: usize,
@@ -421,6 +427,10 @@ impl Query<'_> {
 
     fn add(&mut self, s: Summary) {
         self.run = Some(match self.run.take() {
+            Some(run) if self.wide(s.start.saturating_sub(run.max_end)) => {
+                self.out.push(run);
+                s
+            }
             Some(run) => combine(&run, &s),
             None => s,
         });
@@ -443,7 +453,7 @@ impl Query<'_> {
         if s.count == 0 || s.max_end <= self.from || s.start >= self.to {
             return;
         }
-        if s.start > self.from && !self.wide(s.max_dur) {
+        if s.start > self.from && !self.wide(s.max_dur) && !self.wide(s.max_gap) {
             self.add(s);
             return;
         }
@@ -809,50 +819,50 @@ impl Viewer {
             index.extend(raw.len(), &|i| row_from_raw(&raw[i]));
         }
 
+        let mut closed: BTreeMap<SpanCtx, Vec<usize>> = BTreeMap::new();
+        for (ctx, idx) in std::mem::take(&mut self.analysis.closed_slots) {
+            closed.entry(ctx).or_default().push(idx);
+        }
         let contexts: Vec<SpanCtx> = self.analysis.span_slots.keys().copied().collect();
         for ctx in contexts {
             let slots = &self.analysis.span_slots[&ctx];
             let rows = self.span_rows.entry(ctx).or_default();
             let mut changed = Vec::new();
-            for (idx, slot) in slots.iter().enumerate() {
-                if idx < rows.len() {
-                    if !rows[idx].closed && slot.closed {
-                        rows[idx].end = slot.span.end;
-                        rows[idx].closed = true;
-                        changed.push(idx);
-                        self.span_info.push(SpanRowInfo {
-                            start: slot.span.start,
-                            end: slot.span.end,
-                            event: slot.span.event,
-                            label: slot.span.label,
-                            context: ctx,
-                        });
-                    }
-                } else {
-                    rows.push(Row {
-                        start: slot.span.start,
-                        end: if slot.closed {
-                            slot.span.end
-                        } else {
-                            slot.span.start
-                        },
-                        event: Some(slot.span.event),
-                        reason: 0,
-                        object: None,
-                        holder: None,
-                        state: None,
-                        label: Some(slot.span.label),
-                        closed: slot.closed,
-                    });
-                    if slot.closed {
-                        self.span_info.push(SpanRowInfo {
-                            start: slot.span.start,
-                            end: slot.span.end,
-                            event: slot.span.event,
-                            label: slot.span.label,
-                            context: ctx,
-                        });
-                    }
+            let info = |slot: &SpanSlot| SpanRowInfo {
+                start: slot.span.start,
+                end: slot.span.end,
+                event: slot.span.event,
+                label: slot.span.label,
+                context: ctx,
+            };
+            let known = rows.len();
+            let mut finished = closed.remove(&ctx).unwrap_or_default();
+            finished.retain(|&idx| idx < known);
+            finished.sort_unstable();
+            for idx in finished {
+                rows[idx].end = slots[idx].span.end;
+                rows[idx].closed = true;
+                changed.push(idx);
+                self.span_info.push(info(&slots[idx]));
+            }
+            for slot in &slots[known..] {
+                rows.push(Row {
+                    start: slot.span.start,
+                    end: if slot.closed {
+                        slot.span.end
+                    } else {
+                        slot.span.start
+                    },
+                    event: Some(slot.span.event),
+                    reason: 0,
+                    object: None,
+                    holder: None,
+                    state: None,
+                    label: Some(slot.span.label),
+                    closed: slot.closed,
+                });
+                if slot.closed {
+                    self.span_info.push(info(slot));
                 }
             }
             {
@@ -1201,6 +1211,7 @@ impl Viewer {
                     "start": s.start,
                     "end": s.end,
                     "count": s.count,
+                    "busy_ns": s.durations[state_index(State::Unknown)],
                     "state": null,
                     "states": [],
                     "reason": null,

@@ -711,6 +711,8 @@ pub(crate) struct Analysis {
     pub(crate) open: BTreeMap<SpanCtx, Vec<OpenSpan>>,
     /// One span slot per context in start order, reserved at `B:` and closed at `E:`.
     pub(crate) span_slots: BTreeMap<SpanCtx, Vec<SpanSlot>>,
+    /// Slots closed since the viewer last took this list, so that it need not look through all of them.
+    pub(crate) closed_slots: Vec<(SpanCtx, usize)>,
     pub(crate) values: Vec<RawMark>,
     pub(crate) labels: Vec<String>,
     label_ids: HashMap<String, u32>,
@@ -1348,6 +1350,7 @@ impl Analysis {
                         {
                             slot.span.end = t;
                             slot.closed = true;
+                            self.closed_slots.push((ctx, s.slot));
                         }
                     }
                     // An `E:` without a `B:` is incomplete and never enters the statistics.

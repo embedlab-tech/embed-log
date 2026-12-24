@@ -29,7 +29,16 @@ def check_items(items, intervals, w, px, name=""):
     for i in inside:
         if i[1] - i[0] >= wide:
             assert i in exact, f"{name}: {i} is at least 3 pixels wide and must stand alone"
+    pos, inside = 0, sorted(inside, key=lambda i: i[0])
     for i in items:
+        part = inside[pos:pos + i["count"]]
+        pos += i["count"]
+        if "busy_ns" in i:
+            assert i["busy_ns"] == sum(p[1] - p[0] for p in part), f"{name}: {i}"
+        reached = part[0][1]
+        for p in part[1:]:
+            assert p[0] - reached < wide, f"{name}: {i} hides a gap of at least 3 pixels before {p}"
+            reached = max(reached, p[1])
         if i["count"] == 1:
             one = (i["start"], i["end"], i["state"], i["reason"], i["object"], i["event"], i["label"])
             assert one in inside, f"{name}: {one} does not exist"

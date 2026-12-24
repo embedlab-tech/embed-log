@@ -118,3 +118,25 @@ test('the picture keeps up although every answer takes longer than the next prog
   await running;
   expect(during - before).toBeGreaterThan(800_000_000);
 });
+
+test('a slow answer to a zoom is not hidden behind the old picture', async ({ page, serve }) => {
+  const server = await serve('serve.py');
+  await server.send({ run: 2 });
+  await page.goto(server.url);
+  await ready(page);
+  await idle(page);
+  const dock = page.locator('.trace-dock');
+  await expect(dock).not.toHaveAttribute('data-waiting');
+  await page.route('**/api/v1/trace/*/*/window*', async route => {
+    await new Promise(done => setTimeout(done, 1500));
+    await route.continue();
+  });
+  for (let i = 0; i < 3; i++) await page.getByRole('button', { name: 'Zoom in', exact: true }).click();
+  await expect(dock).toHaveAttribute('data-waiting', 'true', { timeout: 1200 });
+  await idle(page);
+  await expect(dock).not.toHaveAttribute('data-waiting');
+  const { from, to } = await view(page);
+  const marks = await page.evaluate(() => window.__embedLogTrace.marks().filter(m => m.kind === 'state'));
+  expect(marks.length).toBeGreaterThan(0);
+  expect(marks.every(m => m.end > from && m.start < to)).toBe(true);
+});

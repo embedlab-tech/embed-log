@@ -1,7 +1,7 @@
 // The trace dock. See docs/trace-viewer.md.
 import { traceDataProviderKind, createTraceProvider } from './traceData.js';
 import { Timeline } from './timeline.js';
-import { TraceLanesTrack, tracePanelFormatDuration, tracePanelFormatRange, tracePanelStateWords, tracePanelKeyEntries, tracePanelRenderDetails, tracePanelRenderStats } from './tracePanels.js';
+import { TraceLanesTrack, tracePanelBusyShare, tracePanelFormatDuration, tracePanelFormatRange, tracePanelStateWords, tracePanelKeyEntries, tracePanelRenderDetails, tracePanelRenderStats } from './tracePanels.js';
 import { state, PANES, TABS } from './state.js';
 import { windowSpaceRegisterView, windowSpaceRegisteredElement, windowSpaceInsertViewRow, windowSpaceInsertViewInRow, windowSpaceGetLayout, windowSpaceFindView, windowSpaceApplySaved, windowSpaceViewIds } from './windowSpace.js';
 import { rebuildLayout } from './tabcreate.js';
@@ -325,6 +325,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
         let traceRenderToken = 0;
         let traceRenderRunning = null;
         let traceRenderAgain = false;
+        let traceWaitingTimer = null;
         let traceLanesAt = 0;
         let traceLanesEvents = null;
         let traceLoadToken = 0;
@@ -662,9 +663,26 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             } catch (_) {}
         }
 
+        function traceShowWaiting(waiting) {
+            clearTimeout(traceWaitingTimer);
+            traceWaitingTimer = null;
+            if (waiting) traceDock.dataset.waiting = 'true';
+            else delete traceDock.dataset.waiting;
+        }
+
+        /** The picture on screen belongs to an older range: say so when the new one takes long. Following only moves on a little. */
+        function traceWatchForDelay(token) {
+            if (traceWaitingTimer || (traceView && traceView.following)) return;
+            traceWaitingTimer = setTimeout(() => {
+                traceShowWaiting(!!(traceShown && traceRenderRunning));
+            }, 300);
+        }
+
         function traceScheduleRender() {
             const token = ++traceRenderToken;
+            traceWatchForDelay(token);
             const render = traceRenderCurrent(token).finally(() => {
+                if (token === traceRenderToken) traceShowWaiting(false);
                 if (traceRenderRunning !== render) return;
                 traceRenderRunning = null;
                 if (!traceRenderAgain) return;
@@ -740,7 +758,10 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             } else if (mark.kind === 'gap') {
                 text = `${mark.events !== null && mark.events !== undefined ? mark.events : mark.count} events missing${mark.reason ? ' (' + mark.reason + ')' : ''}`;
             } else if (mark.kind === 'isr') {
-                text = `interrupt at ${tracePanelFormatDuration(mark.start, rate, unit)}`;
+                const share = tracePanelBusyShare(mark);
+                text = share === null
+                    ? `interrupt at ${tracePanelFormatDuration(mark.start, rate, unit)}`
+                    : `${mark.count} interrupts in ${tracePanelFormatDuration(mark.end - mark.start, rate, unit)}, ${share < 0.001 ? 'under 0.1' : (share * 100).toFixed(1)}% of that time; zoom in to see them one by one`;
             } else {
                 text = String(mark.label === null || mark.label === undefined ? mark.kind : mark.label);
             }
