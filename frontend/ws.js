@@ -262,6 +262,7 @@ async function _handleConfigMessage(msg) {
     window.__embedLogSession = msg.session || null;
     window.__embedLogTimelines = Array.isArray(msg.timelines) ? msg.timelines : [];
     window.__embedLogTracePrepare?.();
+    window.__embedLogPowerPrepare?.();
     const paneLabels = msg.pane_labels && typeof msg.pane_labels === "object" ? msg.pane_labels : {};
     window.__embedLogPaneKinds = msg.pane_kinds && typeof msg.pane_kinds === "object" ? msg.pane_kinds : {};
     window.__embedLogPaneCommands = msg.pane_commands && typeof msg.pane_commands === "object" ? msg.pane_commands : {};
@@ -425,6 +426,11 @@ function wsConnect() {
 
         if (msg.type === "stream_gap") {
             if (!msg.session_id || msg.session_id === currentSessionId) showStreamGap();
+            return;
+        }
+
+        if (msg.type === "instrument") {
+            window.dispatchEvent(new CustomEvent('embed-log:instrument', { detail: msg }));
             return;
         }
 

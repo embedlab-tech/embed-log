@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
+use crate::instrument::{InstrumentRuntime, RuntimeConfig};
 use crate::models::LogEntry;
 use crate::naming::slugify;
 use crate::net::control_ws::SourceInfo;
@@ -60,6 +61,7 @@ struct ResolvedSource {
     source: Box<dyn LogSource>,
     label: String,
     source_type: String,
+    shutdown: Option<Arc<InstrumentRuntime>>,
 }
 
 /// Loaded plugin data for the config message.
@@ -108,6 +110,28 @@ impl LogServer {
 
         // ── 2. Resolve sources ──
         let sources = self.resolve_sources()?;
+        let instrument_runtimes: Vec<Arc<InstrumentRuntime>> = sources
+            .iter()
+            .filter_map(|source| source.shutdown.clone())
+            .collect();
+        let instruments: Arc<HashMap<String, Arc<InstrumentRuntime>>> = Arc::new(
+            sources
+                .iter()
+                .filter_map(|source| {
+                    source
+                        .shutdown
+                        .clone()
+                        .map(|runtime| (source.name.clone(), runtime))
+                })
+                .collect(),
+        );
+        for runtime in &instrument_runtimes {
+            runtime.set_session_dir(session_dir.clone());
+        }
+        let recordings: Vec<serde_json::Value> = instrument_runtimes
+            .iter()
+            .map(|runtime| runtime.manifest_entry())
+            .collect();
 
         let mut trace_specs = Vec::new();
         for src_cfg in &self.config.sources {
@@ -264,7 +288,8 @@ impl LogServer {
         )
         .with_source_levels(crate::levels::source_levels_json(&self.config))
         .with_timelines(timelines_json.clone())
-        .with_traces(trace_entries);
+        .with_traces(trace_entries)
+        .with_recordings(recordings);
         session_mgr.write_manifest()?;
         let markers = session_mgr.markers().load();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
@@ -276,6 +301,11 @@ impl LogServer {
         if let Some(manager) = &trace_manager {
             manager.lock().unwrap().attach_hub(trace_hub.clone());
         }
+        crate::instrument::spawn_instrument_updates(
+            broadcast_tx.clone(),
+            instruments.clone(),
+            Some(session_mgr.clone()),
+        );
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_BUFFER_SIZE)));
         let stats = Arc::new(RuntimeStats::new(
             sources.iter().map(|src| src.name.clone()),
@@ -440,6 +470,7 @@ impl LogServer {
             merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
             timelines: timelines_json,
             trace_manager: trace_manager.clone(),
+            instrument_runtimes: instrument_runtimes.clone(),
         };
         let rotation_ctx = Arc::new(rotation_ctx);
         let on_rotate: RotateCallback = Arc::new(move |title| {
@@ -470,6 +501,7 @@ impl LogServer {
             source_txs: Arc::new(source_txs),
             source_tx_senders: Arc::new(source_tx_senders),
             dictionaries: Arc::new(dictionaries),
+            instruments: instruments.clone(),
             source_metadata: Arc::new(source_metadata),
             line_counters: Arc::new(line_counters),
             watches,
@@ -501,6 +533,12 @@ impl LogServer {
                     Err(error) => Err(anyhow::anyhow!("HTTP/WebSocket server task failed: {error}")),
                 };
             }
+        }
+        for runtime in &instrument_runtimes {
+            runtime.shutdown().await;
+        }
+        if !instrument_runtimes.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         if let Some(manager) = &trace_manager {
             let warnings = manager
@@ -637,6 +675,7 @@ impl LogServer {
                 .unwrap_or_else(|| src_cfg.name.clone());
 
             let parser = src_cfg.parser.clone();
+            let mut shutdown: Option<Arc<InstrumentRuntime>> = None;
 
             let source: Box<dyn LogSource> = match stype.as_str() {
                 "uart" => {
@@ -706,6 +745,73 @@ impl LogServer {
                             .with_parser(parser),
                     )
                 }
+                "instrument" => {
+                    let path = match &src_cfg.port {
+                        serde_yaml::Value::String(path) => path.clone(),
+                        _ => {
+                            error!(
+                                "source {}: instrument path must be a string, skipping",
+                                src_cfg.name
+                            );
+                            continue;
+                        }
+                    };
+                    let Some(driver_name) = src_cfg.driver.as_deref() else {
+                        error!(
+                            "source {}: instrument driver is required, skipping",
+                            src_cfg.name
+                        );
+                        continue;
+                    };
+                    let mode = src_cfg.mode.unwrap_or_default();
+                    let voltage_mv = src_cfg.voltage_mv.unwrap_or(3000);
+                    let on_exit = src_cfg.on_exit.unwrap_or_default();
+                    let record = src_cfg.record.clone().unwrap_or_default();
+                    let interval_ns = record.interval_ns;
+                    let resolved_path = if driver_name == "sim" {
+                        let candidate = PathBuf::from(&path);
+                        if candidate.is_absolute() {
+                            candidate
+                        } else if let Some(config_path) = &self.config_path {
+                            crate::config::paths::resolve_relative_to_config(config_path, &path)
+                        } else {
+                            candidate
+                        }
+                    } else {
+                        PathBuf::from(&path)
+                    };
+                    let driver = match crate::instrument::create_driver(
+                        driver_name,
+                        mode,
+                        voltage_mv,
+                        &resolved_path.display().to_string(),
+                    ) {
+                        Ok(driver) => driver,
+                        Err(error) => {
+                            error!("source {}: {error}, skipping", src_cfg.name);
+                            continue;
+                        }
+                    };
+                    let runtime = Arc::new(InstrumentRuntime::new(
+                        src_cfg.name.clone(),
+                        driver,
+                        RuntimeConfig {
+                            driver: driver_name.to_string(),
+                            mode,
+                            voltage_mv,
+                            on_exit,
+                            interval_ns,
+                            recent_ns: record.recent_ns,
+                            max_session_size_bytes: record.max_session_size_bytes,
+                            policy: src_cfg.policy.clone(),
+                        },
+                    ));
+                    shutdown = Some(runtime.clone());
+                    Box::new(crate::instrument::InstrumentSource::new(
+                        src_cfg.name.clone(),
+                        runtime,
+                    ))
+                }
                 other => {
                     error!(
                         "source {}: type {other:?} not yet implemented, skipping",
@@ -720,6 +826,7 @@ impl LogServer {
                 source,
                 label,
                 source_type: stype,
+                shutdown,
             });
         }
 
@@ -990,6 +1097,7 @@ struct RotationContext {
     merges: serde_json::Value,
     timelines: serde_json::Value,
     trace_manager: Option<Arc<Mutex<TraceManager>>>,
+    instrument_runtimes: Vec<Arc<InstrumentRuntime>>,
 }
 
 /// Roll over to a fresh session without restarting source tasks or releasing
@@ -1020,6 +1128,14 @@ fn rotate_session(
             .map_err(|err| err.to_string())?;
     let new_session_dir = ctx.logs_root.join(&new_session_id);
     std::fs::create_dir_all(&new_session_dir).map_err(|err| err.to_string())?;
+    for runtime in &ctx.instrument_runtimes {
+        runtime.reset_session(new_session_dir.clone());
+    }
+    let recordings: Vec<serde_json::Value> = ctx
+        .instrument_runtimes
+        .iter()
+        .map(|runtime| runtime.manifest_entry())
+        .collect();
     let mut trace_guard = ctx
         .trace_manager
         .as_ref()
@@ -1073,7 +1189,8 @@ fn rotate_session(
     .with_title(title)
     .with_source_levels(ctx.source_levels.clone())
     .with_timelines(ctx.timelines.clone())
-    .with_traces(trace_entries);
+    .with_traces(trace_entries)
+    .with_recordings(recordings);
     new_manager
         .write_manifest()
         .map_err(|err| err.to_string())?;
@@ -1122,6 +1239,9 @@ fn rotate_session(
     // After the rotation event, so that browsers keep them with the new session.
     for (source, message) in new_trace_warnings {
         writer.note(&source, message);
+    }
+    for runtime in &ctx.instrument_runtimes {
+        runtime.log_current_state();
     }
 
     // Export the old foreground session's HTML off the hot path. Daemons keep
@@ -1453,6 +1573,7 @@ mod tests {
             merges: json!([]),
             timelines: json!([]),
             trace_manager: None,
+            instrument_runtimes: Vec::new(),
         });
 
         let title = "EDHOC reconnect attempt 3".to_string();

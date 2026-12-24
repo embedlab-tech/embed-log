@@ -3,6 +3,7 @@
 pub(crate) mod daemon;
 pub(crate) mod dictionary;
 pub(crate) mod export;
+pub(crate) mod instrument;
 pub(crate) mod misc;
 pub(crate) mod run;
 pub(crate) mod schema;

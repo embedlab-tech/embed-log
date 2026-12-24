@@ -43,6 +43,7 @@ pub struct SessionManager {
     source_levels: serde_json::Value,
     traces: Vec<serde_json::Value>,
     timelines: serde_json::Value,
+    recordings: Vec<serde_json::Value>,
 }
 
 impl SessionManager {
@@ -97,6 +98,7 @@ impl SessionManager {
             source_levels: serde_json::Value::Null,
             traces: Vec::new(),
             timelines: json!([]),
+            recordings: Vec::new(),
         }
     }
 
@@ -120,6 +122,12 @@ impl SessionManager {
     /// Attach the human experiment title persisted in the manifest and APIs.
     pub fn with_title(mut self, title: Option<String>) -> Self {
         self.title = title;
+        self
+    }
+
+    /// Attach the instrument recording files listed in the manifest.
+    pub fn with_recordings(mut self, recordings: Vec<serde_json::Value>) -> Self {
+        self.recordings = recordings;
         self
     }
 
@@ -335,6 +343,7 @@ impl SessionManager {
             "merges": self.merges,
             "timelines": self.timelines,
             "traces": self.traces,
+            "recordings": self.recordings,
             "source_levels": self.source_levels,
             "session_html": html_path.display().to_string(),
             "last_export_reason": serde_json::Value::Null,

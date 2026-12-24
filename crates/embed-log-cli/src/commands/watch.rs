@@ -360,7 +360,15 @@ impl ControlClient {
         })
     }
 
-    pub(super) async fn request(&mut self, mut command: Value) -> Result<Value> {
+    pub(super) async fn request(&mut self, command: Value) -> Result<Value> {
+        self.request_with_timeout(command, REQUEST_TIMEOUT).await
+    }
+
+    pub(super) async fn request_with_timeout(
+        &mut self,
+        mut command: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let id = format!("watch-cli-{}", self.next_id);
         self.next_id += 1;
         command["id"] = Value::String(id.clone());
@@ -368,7 +376,7 @@ impl ControlClient {
             .send(Message::Text(command.to_string()))
             .await
             .context("send watch control command")?;
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             let message = timeout_at(deadline, self.read.next())
                 .await

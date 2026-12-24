@@ -1,6 +1,6 @@
 # Instrument sources: power measurement and control (design proposal)
 
-**Status:** proposal, not implemented. Exact names, formats and answers are in the [instrument contract](instrument-contract.md). First PPK2 tests are summarised in the [timeline UI spec](timeline-ui-spec.md#hardware-findings-that-affect-this-view).
+**Status:** implemented, except saving in the browser and the graph in reports; see [Instruments](instruments.md). Exact names, formats and answers are in the [instrument contract](instrument-contract.md). First PPK2 tests are summarised in the [timeline UI spec](timeline-ui-spec.md#hardware-findings-that-affect-this-view).
 
 ## Summary
 
