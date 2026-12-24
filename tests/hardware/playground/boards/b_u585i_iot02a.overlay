@@ -1,0 +1,11 @@
+/* One instance per port in this list. two-uarts.overlay shows how to add one. */
+/ {
+	zephyr,user {
+		uarts = <&usart1>;
+	};
+};
+
+&usart1 {
+	status = "okay";
+	current-speed = <115200>;
+};

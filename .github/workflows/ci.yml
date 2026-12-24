@@ -38,6 +38,8 @@ jobs:
 
   daemon-macos:
     name: Daemon lifecycle (macOS)
+    # Temporarily disabled: GitHub often has no free macOS machine, and the job then fails without having run.
+    if: ${{ false }}
     runs-on: macos-latest
     needs: format
     timeout-minutes: 30
@@ -230,6 +232,67 @@ jobs:
           rm -f .tooling/bin/embed-log
           rmdir .tooling/bin 2>/dev/null || true
           rmdir .tooling 2>/dev/null || true
+
+  u585-hardware-tests:
+    name: STM32U585 hardware tests
+    # Only where a board is set up, and never for code from a fork.
+    if: >-
+      vars.EMBED_LOG_U585_RUNNER != '' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux]
+    needs: package-cli-linux
+    timeout-minutes: 20
+    # One board: one run at a time across all branches.
+    concurrency:
+      group: stm32u585-hardware
+      cancel-in-progress: false
+    env:
+      CI: "true"
+      EMBED_LOG_U585_HARDWARE: "1"
+      EMBED_LOG_U585_RUNNER: ${{ vars.EMBED_LOG_U585_RUNNER }}
+      EMBED_LOG_BINARY: ${{ github.workspace }}/.tooling/bin/embed-log
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download release package
+        uses: actions/download-artifact@v4
+        with:
+          name: embed-log-cli-linux-release
+          path: dist
+
+      - name: Install release binary from package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .tooling/bin
+          tar -xzf dist/embed-log-x86_64-unknown-linux-gnu.tar.gz -C .tooling/bin
+          "$EMBED_LOG_BINARY" version --json
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test dependencies
+        run: python -m pip install pytest
+
+      # The helper reserves the board, builds and flashes the firmware, and then runs the command.
+      - name: Run the tests on the board
+        shell: bash
+        run: |
+          rm -rf captures/u585
+          mkdir -p captures
+          "$HOME/.local/bin/$EMBED_LOG_U585_RUNNER" tests/hardware/playground \
+            "$(command -v python)" -m pytest -q tests/hardware --basetemp captures/u585
+
+      - name: Upload recordings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stm32u585-hardware-${{ github.run_id }}
+          path: captures/u585/
+          if-no-files-found: ignore
 
   backend-hardware-tests:
     name: STM32G0 hardware integration

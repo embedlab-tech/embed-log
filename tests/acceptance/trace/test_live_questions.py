@@ -81,7 +81,7 @@ def test_files_of_finished_traces_are_closed(cli, tmp_path):
                     except OSError:
                         pass
                 return found
-            first = str(log.sessions[0].folder)
+            first = f"{log.sessions[0].folder}/"  # without the slash it also fits a "..._next" folder of the same second
             wait(lambda: [f for f in open_files() if f.startswith(first) and (".ctf" in f or "spool" in f)] == [], 3, "closed files")
     finally:
         terminal.close()
