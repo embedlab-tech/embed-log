@@ -36,6 +36,7 @@ ui:
 | Drag a view by its title bar | A marker shows where it will land: left or right of a view, a new row above or below, or another tab |
 | Drop on a tab button | The view becomes a new last row there |
 | Move menu in the title bar | Left, right, up, down, new row above, new row below, another tab. The same moves without a mouse |
+| Up and Down in the menu | The view moves into the row above or below, beside the views there. Disabled when that row is full |
 | Drag between two views or rows | Changes their sizes; only the two neighbours change |
 | Double-click between them | Equal sizes |
 | Escape while dragging | Nothing changes |

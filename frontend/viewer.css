@@ -361,8 +361,11 @@ button.active { background: var(--selection); border-color: var(--accent); color
 
 #tab-swap-menu .tab-swap-remove { padding: 1px 7px; line-height: 1.2; }
 #tab-swap-menu .tab-add-row { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+#tab-swap-menu .tab-closed-views { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+#tab-swap-menu .tab-add-view { padding: 1px 7px; font-size: 11px; }
 #tab-swap-menu .tab-reset-layout { margin-top: 8px; font-size: 11px; width: 100%; }
 #hidden-panes { display: none; }
+#layout-reset[hidden], #layout-copy[hidden] { display: none; }
 /* Custom dropdowns (also used by the dictionary row when that is present). */
 .dictionary-choice { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .dd-trigger {
@@ -388,6 +391,7 @@ button.active { background: var(--selection); border-color: var(--accent); color
 .dd-option-build { color: var(--ansi-0); white-space: nowrap; }
 .pane-close-btn { margin-left: 4px; }
 .pane-close-btn[hidden] { display: none; }
+.view-move[hidden] { display: none; }
 
 #pane-plugin-menu {
     position: fixed;
@@ -479,11 +483,36 @@ button.active { background: var(--selection); border-color: var(--accent); color
 .tab-content {
     flex: 1;
     display: flex;
-    flex-direction: row;
-    overflow: hidden;
+    flex-direction: column;
+    overflow: auto;
     background: var(--border);
     gap: 1px;
     min-height: 0;
+}
+/* Existing static reports place flat panes directly in a tab, without row wrappers. */
+.tab-content:not(:has(> .layout-row)) {
+    flex-direction: row;
+}
+
+.layout-row {
+    display: flex;
+    flex-direction: row;
+    flex: 1;
+    overflow-x: auto;
+    overflow-y: hidden;
+    background: var(--border);
+    gap: 1px;
+    min-width: 0;
+    min-height: 80px;
+}
+
+.view {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 120px;
+    min-height: 80px;
+    background: var(--bg);
 }
 
 .pane {
@@ -494,9 +523,14 @@ button.active { background: var(--selection); border-color: var(--accent); color
     min-height: 0;
     background: var(--bg);
 }
+.view.pane {
+    min-width: 120px;
+    min-height: 80px;
+}
 
 /* ---- Pane header ---- */
-.pane-header {
+.pane-header,
+.view-title {
     height: 30px;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
@@ -509,9 +543,12 @@ button.active { background: var(--selection); border-color: var(--accent); color
     font-weight: 700;
     color: var(--accent);
 }
-.pane-header .pane-name { flex: 1; }
-.pane-header button { padding: 2px 6px; font-size: 11px; }
-.pane-header button.active { border-color: var(--accent); color: var(--accent); }
+.pane-header .pane-name,
+.view-title .view-name { flex: 1; }
+.pane-header button,
+.view-title button { padding: 2px 6px; font-size: 11px; }
+.pane-header button.active,
+.view-title button.active { border-color: var(--accent); color: var(--accent); }
 /* The timestamp button shows the current mode; say what it is about. */
 #btn-timestamp-mode::before { content: "Time: "; opacity: .65; }
 .pane-header .pane-stats {
@@ -1026,6 +1063,30 @@ mark.hl {
 .splitter:hover::after,
 .splitter.dragging::after { background: var(--accent); }
 
+/* ---- Row splitter ---- */
+.row-splitter {
+    height: 10px;
+    flex: 0 0 10px;
+    cursor: row-resize;
+    background: var(--border);
+    position: relative;
+    user-select: none;
+    touch-action: none;
+}
+.row-splitter::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 4px;
+    height: 2px;
+    background: var(--panel);
+}
+.row-splitter:hover::after,
+.row-splitter.dragging::after { background: var(--accent); }
+.splitter:focus-visible,
+.row-splitter:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+
 /* ---- ANSI color spans ---- */
 .ansi-1 { color: var(--ansi-1); }
 .ansi-2 { color: var(--ansi-2); }
@@ -1109,4 +1170,254 @@ mark.hl {
 }
 .marker-nav button:hover {
     border-color: var(--accent);
+}
+
+/* ---- Trace dock ---- */
+.trace-dock {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    background: var(--panel);
+    overflow: hidden;
+}
+.trace-dock-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    height: 34px;
+    flex-shrink: 0;
+    background: var(--header);
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+}
+.trace-dock-bar button,
+.trace-dock-bar select,
+.trace-dock-bar input,
+.trace-dock-bar span {
+    flex: none;
+    min-width: 0;
+    white-space: nowrap;
+}
+.trace-dock-bar button { padding: 2px 6px; font-size: 11px; }
+.trace-find {
+    width: 160px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 2px 6px;
+    font-size: 11px;
+    color: var(--text);
+    font-family: inherit;
+}
+.trace-unit:disabled { opacity: .55; cursor: default; }
+.trace-dock-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    padding: 4px 6px;
+}
+.trace-key {
+    flex-shrink: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 9px;
+    min-height: 24px;
+    font-size: 10px;
+    color: var(--text);
+    white-space: normal;
+}
+.trace-key-entry { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.trace-key-swatch {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    border: 1px solid var(--border);
+    border-radius: 2px;
+}
+.trace-key-words { line-height: 14px; }
+.trace-key-running { background-color: var(--ansi-2); }
+.trace-key-ready {
+    background-color: var(--bg);
+    background-image: repeating-linear-gradient(45deg, transparent 0 2px, var(--accent) 2px 3.4px);
+}
+.trace-key-mutex {
+    background-color: var(--ansi-1);
+    background-image: repeating-linear-gradient(45deg, transparent 0 1.5px, var(--bg) 1.5px 2.5px);
+}
+.trace-key-msgq {
+    background-color: var(--bg);
+    background-image: repeating-linear-gradient(0deg, transparent 0 3px, var(--ansi-0) 3px 4px);
+}
+.trace-key-condvar {
+    background-color: var(--bg);
+    background-image:
+        repeating-linear-gradient(45deg, transparent 0 3px, var(--ansi-0) 3px 4px),
+        repeating-linear-gradient(135deg, transparent 0 3px, var(--ansi-0) 3px 4px);
+}
+.trace-key-semaphore {
+    background-color: var(--bg);
+    background-image: repeating-linear-gradient(90deg, transparent 0 3px, var(--ansi-0) 3px 4px);
+}
+.trace-key-unknown {
+    background-color: var(--bg);
+    background-image: radial-gradient(circle at 4px 4px, var(--ansi-0) 1px, transparent 1.2px);
+    background-size: 8px 8px;
+}
+.trace-key-sleeping {
+    background-color: var(--bg);
+    background-image:
+        radial-gradient(circle at 2px 2px, var(--ansi-0) 1.4px, transparent 1.6px),
+        radial-gradient(circle at 6px 6px, var(--ansi-0) 1.4px, transparent 1.6px);
+    background-size: 8px 8px;
+}
+.trace-key-ended {
+    background-color: var(--bg);
+    background-image: repeating-linear-gradient(-45deg, transparent 0 2px, var(--ansi-0) 2px 3px);
+}
+.trace-dock-view {
+    display: flex;
+    flex-direction: row;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+}
+.trace-canvas {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: block;
+    background: var(--bg);
+    cursor: pointer;
+    outline: none;
+}
+.trace-canvas:focus-visible { outline: 1px solid var(--accent); }
+.trace-overview {
+    flex-shrink: 0;
+    width: 100%;
+    height: 20px;
+    display: block;
+    background: var(--bg);
+    cursor: pointer;
+}
+.trace-details {
+    flex-shrink: 0;
+    height: 20px;
+    font-size: 11px;
+    color: var(--text);
+    overflow: hidden;
+    white-space: nowrap;
+}
+.trace-tip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 9;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 3px 7px;
+    font-size: 11px;
+    color: var(--text);
+    max-width: 400px;
+}
+.trace-measure {
+    background: var(--bg);
+    border: 1px solid var(--accent);
+    border-radius: 3px;
+    padding: 2px 5px;
+    font-size: 11px;
+    color: var(--text);
+}
+.trace-stats {
+    flex: none;
+    width: 330px;
+    max-height: 180px;
+    overflow: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 4px 6px;
+    font-size: 11px;
+    color: var(--text);
+}
+.trace-stats table { width: 100%; border-collapse: collapse; }
+.trace-stats td, .trace-stats th { padding: 1px 5px; text-align: left; }
+.trace-stats h3 { margin: 2px 0; font-size: 11px; color: var(--accent); }
+.trace-canvas[hidden],
+.trace-overview[hidden],
+.trace-tip[hidden],
+.trace-measure[hidden],
+.trace-stats[hidden],
+.trace-source[hidden],
+.trace-follow[hidden] { display: none; }
+
+/* ---- View moving ---- */
+.view.view-dragging { opacity: 0.75; }
+.view-move-menu {
+    position: fixed;
+    z-index: 1400;
+    min-width: 180px;
+    max-width: 280px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.view-move-menu .view-move-item {
+    width: 100%;
+    text-align: left;
+    padding: 4px 8px;
+    font-size: 12px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+}
+.view-move-menu .view-move-item:hover:not(:disabled),
+.view-move-menu .view-move-item:focus-visible {
+    border-color: var(--accent);
+    color: var(--accent);
+    outline: none;
+}
+.view-move-menu .view-move-item:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+.drop-marker {
+    position: fixed;
+    pointer-events: none;
+    z-index: 1300;
+    background: var(--accent);
+}
+
+/* Narrow screens: stack views in layout order without changing the saved layout. */
+@media (max-width: 759px) {
+    .tab-content {
+        overflow-x: hidden;
+        overflow-y: auto;
+    }
+    .layout-row {
+        flex-direction: column;
+        flex: none !important;
+        overflow: visible;
+    }
+    .layout-row > .view {
+        flex: 0 0 360px !important;
+        width: 100% !important;
+        height: 360px !important;
+    }
+    .layout-row > .splitter,
+    .tab-content > .row-splitter {
+        display: none;
+    }
 }

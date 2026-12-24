@@ -20,6 +20,45 @@ impl fmt::Display for JsonFailureReported {
 
 impl std::error::Error for JsonFailureReported {}
 
+/// An error that carries a process exit code; `silent` means the command already printed its result.
+#[derive(Debug)]
+pub(crate) struct ExitStatus {
+    pub code: u8,
+    pub silent: bool,
+    message: String,
+}
+
+impl fmt::Display for ExitStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExitStatus {}
+
+pub(crate) fn with_exit_code(error: &Error, code: u8) -> Error {
+    Error::new(ExitStatus {
+        code,
+        silent: false,
+        message: format!("{error:#}"),
+    })
+}
+
+pub(crate) fn silent_exit(code: u8) -> Error {
+    Error::new(ExitStatus {
+        code,
+        silent: true,
+        message: String::new(),
+    })
+}
+
+pub(crate) fn exit_status_of(error: &Error) -> (u8, bool) {
+    match error.downcast_ref::<ExitStatus>() {
+        Some(status) => (status.code, status.silent),
+        None => (1, false),
+    }
+}
+
 pub(crate) fn report_json_failure(code: &str, message: impl Into<String>, details: Value) -> Error {
     let message = message.into();
     println!(

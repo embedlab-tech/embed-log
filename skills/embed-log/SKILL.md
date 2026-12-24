@@ -60,3 +60,19 @@ embed-log sessions read "$SESSION_ID" --dir "$LOGS_DIR" --after "$CURSOR" --limi
 ```
 
 Use JSON only to extract an ID, endpoint, or stable error code; never present it as log evidence.
+
+## Tracing
+
+Use the trace commands in this order:
+
+```bash
+embed-log trace summary SESSION_OR_CTF --dir "$LOGS_DIR"
+embed-log trace spans SESSION_OR_CTF --dir "$LOGS_DIR"
+embed-log trace blocked SESSION_OR_CTF --thread THREAD --dir "$LOGS_DIR"
+embed-log trace events SESSION_OR_CTF --name EVENT --limit 20 --dir "$LOGS_DIR"
+embed-log trace around SESSION_OR_CTF --event N --before 10 --after 10 --dir "$LOGS_DIR"
+```
+
+Start with `trace summary`, then `trace spans` or `trace blocked` for the question, then
+`trace events` (or `trace around`) as evidence. A gap in the trace limits the answer: say so
+when `summary` warns about a gap, and do not present a span or block value as exact.

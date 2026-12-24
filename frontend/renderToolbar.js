@@ -8,6 +8,8 @@ const ACTIONS = [
     { id: 'btn-export',        label: 'Export HTML',  title: 'Export current session as a self-contained HTML file',          cap: 'exportHtml' },
     { id: 'btn-unwrap',        label: 'Split tabs',   title: 'Show every pane of multi-pane tabs as a separate tab',          cap: 'unwrap' },
     { id: 'btn-timestamp-mode', label: 'Absolute',    title: 'Switch timestamps' },
+    { id: 'layout-copy',       label: 'Copy layout as YAML', title: 'Copy the present layout as ui.tabs YAML' },
+    { id: 'layout-reset',      label: 'Reset layout', title: 'Return to the layout from the configuration' },
     '__sep__',
     { id: 'btn-theme',         label: '\u{1F319}',    title: 'Toggle light / dark theme',                                    cap: 'themeToggle' },
 ];

@@ -8,6 +8,7 @@ use super::traits::LogSource;
 use crate::config::models::ParserConfig;
 use crate::models::LogEntry;
 use crate::parsers::create_parser;
+use crate::trace_live::TraceLine;
 
 /// Watches a file for new content and emits lines as [`LogEntry`].
 ///
@@ -16,6 +17,7 @@ pub struct FileSource {
     name: String,
     file_path: String,
     parser: ParserConfig,
+    trace: Option<std::sync::Arc<std::sync::Mutex<crate::trace_live::TraceManager>>>,
 }
 
 impl FileSource {
@@ -35,6 +37,7 @@ impl FileSource {
                 parser_type: parser_type.into(),
                 ..ParserConfig::default()
             },
+            trace: None,
         }
     }
 
@@ -108,35 +111,49 @@ impl LogSource for FileSource {
                 _ = poll.tick() => {}
             }
 
-            // Read new bytes.
-            let metadata = match std::fs::metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
+            let mut lines: Vec<TraceLine> = if let Some(trace) = &self.trace {
+                trace
+                    .lock()
+                    .unwrap()
+                    .tick_async(&self.name)
+                    .into_iter()
+                    .map(TraceLine::plain)
+                    .collect()
+            } else {
+                Vec::new()
             };
-            let new_len = metadata.len();
-            if new_len <= offset {
-                // File was truncated — reset.
-                if new_len < offset {
+            // Read new bytes.
+            if let Ok(metadata) = std::fs::metadata(&path) {
+                let new_len = metadata.len();
+                if new_len > offset {
+                    let mut file = std::fs::File::open(&path)?;
+                    use std::io::{Read, Seek, SeekFrom};
+                    file.seek(SeekFrom::Start(offset))?;
+
+                    let mut buf = vec![0u8; (new_len - offset) as usize];
+                    let n = file.read(&mut buf)?;
+                    offset += n as u64;
+
+                    if let Some(trace) = &self.trace {
+                        lines.extend(trace.lock().unwrap().feed_lines(&self.name, &buf[..n]));
+                    } else {
+                        lines.extend(parser.feed(&buf[..n]).into_iter().map(TraceLine::plain));
+                    }
+                } else if new_len < offset {
+                    // File was truncated — reset.
                     offset = 0;
                     parser = create_parser(&self.parser);
                 }
-                continue;
             }
-
-            let mut file = std::fs::File::open(&path)?;
-            use std::io::{Read, Seek, SeekFrom};
-            file.seek(SeekFrom::Start(offset))?;
-
-            let mut buf = vec![0u8; (new_len - offset) as usize];
-            let n = file.read(&mut buf)?;
-            offset += n as u64;
-
-            for line in parser.feed(&buf[..n]) {
-                let trimmed = line.trim_end();
+            for line in lines {
+                let trimmed = line.message.trim_end();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
+                let mut entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
+                if let Some(meta) = line.meta {
+                    entry = entry.with_meta(meta);
+                }
                 if tx.send(entry).await.is_err() {
                     return Ok(());
                 }
@@ -152,6 +169,13 @@ impl LogSource for FileSource {
 
     fn source_type(&self) -> &str {
         "file"
+    }
+
+    fn set_trace_manager(
+        &mut self,
+        runtime: std::sync::Arc<std::sync::Mutex<crate::trace_live::TraceManager>>,
+    ) {
+        self.trace = Some(runtime);
     }
 }
 

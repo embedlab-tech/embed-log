@@ -1,6 +1,6 @@
 # Timeline views: current, supply control and traces (UI spec)
 
-**Status:** proposal, not implemented. It adds the user interface to [instrument sources](instrument-sources-design.md).
+**Status:** the trace parts are implemented; the parts about current and supply control are a proposal for [instrument sources](instrument-sources-design.md).
 **Exact formats:** [instrument contract](instrument-contract.md).
 **Mockup:** [mockups/instrument-pane.html](mockups/instrument-pane.html). Open it in a browser; it runs on simulated data.
 
@@ -69,10 +69,15 @@ Rules:
 - `channels` and `lanes` default to everything the source offers.
 - `delay` and `charge_unit` set the starting values. The user can change both in the view, and the browser remembers it.
 
+- A timeline that no tab names goes where the default view of its source would go.
+- The place of a default view: a new first row. If the tab already has 4 rows, beside the views of the first row that has fewer than 3; if there is none, it is not shown.
+- `lanes` limits what is drawn: `threads`, `isr` and `spans`.
+- "Copy layout as YAML" writes a default trace view as a timeline, so the copied text gives the same layout.
+
 Without `ui.timelines`, defaults apply:
 
 - An instrument source gets a timeline with all its channels, in the place where its source is listed or, without `ui`, in its own tab.
-- A session with a trace gets a timeline above the logs with a height of 40, as already planned for traces.
+- A session with a trace gets the view `trace`: the first row, with a height of 40, of the first tab that lists the source of the trace.
 
 ## Tracks
 

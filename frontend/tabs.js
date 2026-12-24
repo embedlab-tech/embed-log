@@ -1,5 +1,6 @@
 import { state, TABS, PANES, paneLabel, unwrapPaneLabel } from './state.js';
 import { scrollPaneToBottom, scrollPaneToTs } from './lines.js';
+import { windowSpaceSyncVisibility, windowSpaceUnwrapViewIds, windowSpaceViewTitle } from './windowSpace.js';
 
 // ---------------------------------------------------------------------------
 // Tab bar
@@ -13,17 +14,21 @@ export function renderTabBar() {
     const activeIdx = state.unwrap ? state.activePaneTab : state.activeTab;
 
     if (state.unwrap) {
-        // One tab per pane, no "+" button
-        PANES.forEach((paneId, idx) => {
+        // One tab per view, no "+" button
+        const viewIds = typeof windowSpaceUnwrapViewIds === "function"
+            ? windowSpaceUnwrapViewIds() : [...PANES];
+        viewIds.forEach((paneId, idx) => {
             const btn = document.createElement("button");
             btn.className = "tab-btn" + (idx === activeIdx ? " active" : "");
-            btn.textContent = unwrapPaneLabel(paneId);
+            btn.textContent = PANES.includes(paneId)
+                ? unwrapPaneLabel(paneId)
+                : (windowSpaceViewTitle(paneId) || paneId);
             btn.dataset.tabIdx = String(idx);
             btn.addEventListener("click", () => switchTab(idx));
             bar.appendChild(btn);
         });
         // Ensure correct visibility of unwrapped tab contents
-        PANES.forEach((_, idx) => {
+        viewIds.forEach((_, idx) => {
             const el = document.getElementById("u-tab-content-" + idx);
             if (el) el.style.display = idx === activeIdx ? "flex" : "none";
         });
@@ -68,7 +73,9 @@ export function switchTab(newIdx) {
     if (next) next.style.display = "flex";
 
     // Scroll logic
-    const panesToScroll = state.unwrap ? [PANES[newIdx]] : TABS[newIdx]?.panes || [];
+    const unwrapIds = state.unwrap && typeof windowSpaceUnwrapViewIds === "function"
+        ? windowSpaceUnwrapViewIds() : PANES;
+    const panesToScroll = state.unwrap ? [unwrapIds[newIdx]] : TABS[newIdx]?.panes || [];
     if (state.syncTabSwitch && state.syncTs !== null) {
         panesToScroll.forEach(paneId => scrollPaneToTs(
             paneId,
@@ -84,6 +91,7 @@ export function switchTab(newIdx) {
     document.querySelectorAll("#tab-bar .tab-btn[data-tab-idx]").forEach(btn => {
         btn.classList.toggle("active", Number(btn.dataset.tabIdx) === newIdx);
     });
+    if (typeof windowSpaceSyncVisibility === "function") windowSpaceSyncVisibility();
 }
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+embed-log-trace.workspace = true
+flate2.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 futures.workspace = true
