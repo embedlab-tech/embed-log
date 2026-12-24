@@ -131,6 +131,8 @@ jobs:
           python -m venv "$RUNNER_TEMP/trace-tests"
           "$RUNNER_TEMP/trace-tests/bin/pip" install -q -r tests/acceptance/trace/requirements.txt
           "$RUNNER_TEMP/trace-tests/bin/python" -m pytest -q tests/acceptance/trace
+          # The UI unit tests below start the same trace server.
+          echo "$RUNNER_TEMP/trace-tests/bin" >> "$GITHUB_PATH"
 
       - name: Install UI test dependencies
         run: npm --prefix tests-ui ci
