@@ -38,6 +38,7 @@ It moves, resizes and closes like every other window. Closing it only hides it: 
 - **Follow:** the graph follows the newest data until you zoom, move or select. **Live** follows again.
 - **Zoom:** wheel at the pointer, buttons, or `+` and `-`. Drag or the arrow keys move, `0` shows everything. The smallest range is 1 ms.
 - **Select:** Shift-drag. Average, minimum, maximum, charge and energy then cover the selection, otherwise the visible range. Energy is calculated from the set voltage, because the PPK2 does not measure voltage.
+- **Link to trace:** appears next to a live trace. This window then shows exactly the moments that the trace shows, and zooming or moving either one moves both. Because the trace leads, it cannot go beyond the trace's beginning or end; **Live** ends the link. The two clocks are matched through the computer's clock from the times at which data arrived, so expect an error of a few milliseconds.
 
 The source also has an ordinary log window with one line per second.
 

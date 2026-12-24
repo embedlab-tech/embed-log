@@ -641,6 +641,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             timelineController.render();
             traceUpdateRange();
             traceUpdateUnitButton();
+            if (traceProviderKind === 'http') window.dispatchEvent(new CustomEvent('embed-log:trace-view', { detail: { trace: controller.api } }));
             if (!stats.hidden) await traceRenderStatsPanel(token);
         }
 
@@ -1428,6 +1429,13 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
                 following: traceView.following,
             }),
             show: (from, to) => traceShow(from, to),
+            /** Two moments of the trace with their time on the computer. */
+            clock: async () => {
+                if (!traceHandle || !traceLanes) return null;
+                const ends = [Number(traceLanes.start) || 0, Number(traceLanes.end) || 0];
+                const answers = await Promise.all(ends.map(time => traceHandle.query({ get: 'link', time: Math.round(time) })));
+                return answers.some(answer => !answer || answer.error) ? null : answers;
+            },
             idle: () => traceIdlePromise,
             marks: () => timelineController.marksList(),
         };

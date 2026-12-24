@@ -4,6 +4,7 @@ import { Timeline } from './timeline.js';
 import { SamplesTrack, powerDecodeWindow, powerFormat } from './powerTrack.js';
 import { powerCreateSupply } from './powerSupply.js';
 import { isInstrumentTimeline, parseTraceSpan } from './traceConfig.js';
+import { linkLine, linkToRecording, linkToTrace } from './timeLink.js';
 import { TABS, state } from './state.js';
 import { wsSend } from './ws.js';
 import { rebuildLayout } from './tabcreate.js';
@@ -39,6 +40,7 @@ function powerCreateDock(title) {
             <button type="button" data-part="zoom-selection" title="Shift-drag over the graph to select a range" disabled>Zoom to selection</button>
             <button type="button" data-part="scale" aria-pressed="false" title="Logarithmic scale for the current">Log scale</button>
             <button type="button" data-part="live" aria-pressed="true" title="Follow the newest data">Live</button>
+            <button type="button" data-part="link" aria-pressed="false" hidden title="Show the same moments as the trace">Link to trace</button>
         </div>
         <div class="power-supply" data-part="supply" hidden></div>
         <div class="power-graph">
@@ -72,6 +74,9 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
     let statsKey = '';
     let statsAt = 0;
     let statsBusy = false;
+    let linked = null;     // the trace whose range is shown, as {trace, line, source, at}
+    let latestTrace = null;
+    let infoAt = 0;
 
     const timeline = new Timeline({
         canvas,
@@ -79,7 +84,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
         tracks: [track],
         minSpan: POWER_MIN_SPAN,
         ready: () => shown,
-        onViewChange: () => { span = view.to - view.from; changed(); },
+        onViewChange: () => { span = view.to - view.from; if (linked) moveTrace(); else changed(); },
         onHover: (mark, time, clientX) => showTip(time, clientX),
         onSelect: () => redraw(),
         onMeasure: () => {
@@ -140,6 +145,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
                     const answer = await (await ask('info')).json();
                     if (mine !== generation) return;
                     info = answer;
+                    infoAt = performance.now();
                     end = Math.max(end, info.end || 0);
                     track.captures = info.captures || [];
                     timeline.setBounds(0, end);
@@ -180,6 +186,51 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
         redraw();
     }
 
+    /** The trace leads: this window shows what the trace shows, also when it cannot go as far as was asked. */
+    async function showTrace() {
+        const mine = linked;
+        if (!mine || mine.busy) { if (mine) mine.again = true; return; }
+        mine.busy = true;
+        try {
+            const now = performance.now();
+            const shownTrace = mine.trace.view();
+            if (!mine.line || mine.source !== shownTrace.source || now - mine.at > 2000) {
+                const clock = await mine.trace.clock();
+                mine.line = clock && linkLine(...clock);
+                mine.source = shownTrace.source;
+                mine.at = now;
+            }
+            // The newest clock pairs are needed to follow a drift.
+            if (info && now - infoAt > 10_000) { info = null; await load(); }
+            if (linked !== mine) return;
+            const range = linkToRecording(mine.line, info?.clock, shownTrace.from, shownTrace.to);
+            if (!range) { message('Not linked yet: the trace has no clock.'); return; }
+            message('');
+            if (Math.round(range.from) === view.from && Math.round(range.to) === view.to) return;
+            Object.assign(view, { from: Math.round(range.from), to: Math.round(range.to), following: false });
+            changed();
+        } catch (error) {
+            if (linked === mine) message(`Not linked: ${error.message}`);
+        } finally {
+            mine.busy = false;
+            if (mine.again) { mine.again = false; showTrace(); }
+        }
+    }
+
+    function moveTrace() {
+        const range = linkToTrace(linked.line, info?.clock, view.from, view.to);
+        if (range) linked.trace.show(range.from, range.to);
+        redraw();
+    }
+
+    function link(trace) {
+        linked = trace ? { trace, line: null, source: null, at: 0 } : null;
+        part('link').setAttribute('aria-pressed', String(!!linked));
+        part('link').classList.toggle('active', !!linked);
+        message('');
+        if (linked) showTrace();
+    }
+
     function zoom(factor) {
         const at = view.following ? view.to : (view.from + view.to) / 2;
         const wanted = Math.max(POWER_MIN_SPAN, Math.min(Math.max(end, POWER_MIN_SPAN), (view.to - view.from) * factor));
@@ -202,8 +253,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
         if (Number.isFinite(value.current) && value.connected && !value.settling) current.dataset.value = value.current;
         else delete current.dataset.value;
         const volts = `${(value.voltage_mv / 1000).toFixed(2)} V`;
-        const ampere = info?.mode === 'ampere';
-        part('state').textContent = ampere
+        part('state').textContent = !info ? '' : info.mode === 'ampere'
             ? `output ${value.output ? 'on' : 'off'}`
             : value.output ? `output on, set to ${volts}` : `output off, would switch on at ${volts}`;
     }
@@ -302,9 +352,11 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
         redraw();
     };
     part('live').onclick = () => {
+        link(null);
         view.following = !view.following;
         changed();
     };
+    part('link').onclick = () => link(linked ? null : latestTrace);
     part('scale').setAttribute('aria-pressed', String(track.log));
     part('scale').classList.toggle('active', track.log);
     part('live').classList.add('active');
@@ -344,6 +396,11 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
             if (shown && !view.following && view.to > dataEnd && performance.now() - lastLoad >= POWER_POLL_MS) load();
         },
         refreshInfo() { info = null; load(); },
+        onTrace(trace) {
+            part('link').hidden = false;
+            latestTrace = trace;
+            if (linked && linked.trace === trace) showTrace();
+        },
         api: {
             view: () => ({ from: view.from, to: view.to, following: view.following, delay_ms: POWER_DELAY / 1e6 }),
             // Unlike the mouse, this may name a time that is not recorded yet.
@@ -426,6 +483,9 @@ window.addEventListener('embed-log:instrument', event => {
     const msg = event.detail;
     if (powerSession && msg.session !== powerSession) return;
     for (const controller of powerControllers.values()) if (controller.source === msg.source) controller.onMessage(msg);
+});
+window.addEventListener('embed-log:trace-view', event => {
+    for (const controller of powerControllers.values()) controller.onTrace(event.detail.trace);
 });
 window.__embedLogTimeline = id => powerControllers.get(id)?.api || null;
 

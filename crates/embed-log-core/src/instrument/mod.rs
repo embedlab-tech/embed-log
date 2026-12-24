@@ -882,6 +882,7 @@ impl InstrumentRuntime {
             object.remove("intervals");
             object.insert("end".to_string(), json!(end));
             object.insert("live".to_string(), json!(true));
+            object.insert("mode".to_string(), json!(self.config.mode.as_str()));
             object.insert("policy".to_string(), self.policy_json());
             object.insert("controls".to_string(), self.controls_json());
             object.insert(

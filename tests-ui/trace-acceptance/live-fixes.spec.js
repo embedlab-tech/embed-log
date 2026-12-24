@@ -8,8 +8,8 @@ const test = base.extend({
   /** serve(script, ui): the real program with one device (serve.py) or two (serve_two.py). */
   serve: async ({ context }, use) => {
     const ends = [];
-    await use(async (script, ui) => {
-      const child = spawn('python', [path.join(repo, 'tests-ui/trace-acceptance', script), ...(ui ? [JSON.stringify(ui)] : [])], { stdio: ['pipe', 'pipe', 'inherit'] });
+    await use(async (script, ui, sim) => {
+      const child = spawn('python', [path.join(repo, 'tests-ui/trace-acceptance', script), ...(ui ? [JSON.stringify(ui)] : []), ...(sim ? [JSON.stringify(sim)] : [])], { stdio: ['pipe', 'pipe', 'inherit'] });
       const ended = new Promise(done => child.on('exit', done));
       child.stdin.on('error', () => {});
       const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -139,4 +139,49 @@ test('a slow answer to a zoom is not hidden behind the old picture', async ({ pa
   const marks = await page.evaluate(() => window.__embedLogTrace.marks().filter(m => m.kind === 'state'));
   expect(marks.length).toBeGreaterThan(0);
   expect(marks.every(m => m.end > from && m.start < to)).toBe(true);
+});
+
+test('the current can show the same moments as the trace', async ({ page, serve }) => {
+  const server = await serve('serve_two.py', {
+    timelines: [{ id: 'threads', tracks: [{ source: 'dut' }] }, { id: 'supply', tracks: [{ source: 'power' }] }],
+    tabs: [{ title: 'One', rows: [{ views: ['threads'], height: 40 }, { views: ['supply'], height: 40 }, { views: ['x'] }] }],
+  }, { rate: 100000, load_ohm: 1000, settle_ms: 50, confirms: false });
+  await server.send({ run: 1 });
+  await page.goto(server.url);
+  await ready(page);
+  await server.send({ run: 2 });
+  const supply = name => page.locator(`.view[data-view=supply] [data-part=${name}]`);
+  await expect(supply('state'), 'an instrument that only measures sets no voltage').toHaveText(/^output (on|off)$/);
+  await supply('link').click();
+  const both = () => page.evaluate(async () => {
+    const trace = window.__embedLogTrace, power = window.__embedLogTimeline('supply'), session = window.__embedLogSession.id;
+    const { clock } = await (await fetch('/api/v1/instrument/current/power/info')).json();
+    const offset = Math.min(...clock.map(p => p[1] - p[0] / 1e6)), host = time => time / 1e6 + offset;
+    const t = trace.view(), p = power.view();
+    const link = async time => (await (await fetch(`/api/v1/trace/${session}/dut/link?time=${Math.round(time)}`)).json()).host_ms;
+    return { trace: [await link(t.from), await link(t.to)], power: [host(p.from), host(p.to)], span: t.to - t.from, following: t.following };
+  });
+  const same = async words => {
+    await expect(async () => {
+      const b = await both();
+      for (const n of [0, 1]) expect(Math.abs(b.trace[n] - b.power[n]), `${words}: ${JSON.stringify(b)}`).toBeLessThan(5);
+    }).toPass({ timeout: 5000 });
+    return both();
+  };
+  const first = await same('linked');
+  // From the trace.
+  await page.evaluate(() => { const v = window.__embedLogTrace.view(); return window.__embedLogTrace.show(v.from + (v.to - v.from) * 0.4, v.from + (v.to - v.from) * 0.6); });
+  const second = await same('zoomed in the trace');
+  expect(second.span).toBeLessThan(first.span / 2);
+  // From the current.
+  const box = await supply('canvas').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + 60);
+  await page.mouse.wheel(0, -300);
+  await expect.poll(async () => (await both()).span).toBeLessThan(second.span * 0.8);
+  await same('zoomed in the current');
+  // The current was recorded before the trace began. While linked, both stop where the trace ends.
+  await supply('fit').click();
+  await same('all of it');
+  await supply('live').click();
+  await expect(supply('link')).toHaveAttribute('aria-pressed', 'false');
 });
