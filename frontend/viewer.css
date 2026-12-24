@@ -1298,6 +1298,8 @@ mark.hl {
     cursor: pointer;
     outline: none;
 }
+.trace-dock[data-waiting] .trace-canvas { opacity: 0.35; }
+.trace-dock[data-waiting] .trace-range::after { content: " · loading…"; color: var(--accent); }
 .trace-canvas:focus-visible { outline: 1px solid var(--accent); }
 .trace-overview {
     flex-shrink: 0;
