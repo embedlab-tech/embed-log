@@ -1,6 +1,6 @@
 # Plan: hardware tests on the STM32U585
 
-**Status:** plan, nothing implemented. It complements [STM32G0 hardware CI](hardware-ci.md), whose jobs are switched off while that rig is repaired.
+**Status:** the firmware and the short tests exist in [`tests/hardware`](../tests/hardware/README.md) and pass on the board when started by hand. No CI job runs them yet. This complements [STM32G0 hardware CI](hardware-ci.md), whose jobs are switched off while that rig is repaired.
 
 ## Why
 
@@ -27,34 +27,39 @@ CI builds and other jobs ran on the same machine during that run, and #147 does 
 2. If bytes are lost again, run the same test on the commit before #147.
 3. If load is the cause, find out how much embed-log tolerates. Capture should survive a normal build on the same computer; options are a higher priority for the reading thread or a larger receive buffer.
 
-## Tests to add
+## Tests
 
-| # | Test | Firmware | When |
-| --- | --- | --- | --- |
-| 1 | Log lines over UART: every line once and in order, at 115200 and at a high baud rate | Counter | Each PR |
-| 2 | TX from the control API and the TUI reaches the board's shell, and the answer is recorded | Counter with shell | Each PR |
-| 3 | Reset during a recording: capture goes on, nothing before the reset is lost | Counter | Each PR |
-| 4 | Session rotation during traffic: no line lost or doubled across the two sessions | Counter | Each PR |
-| 5 | Live trace against the board's RAM | Trace | Each PR |
-| 6 | Priority inversion found from the CLI | Trace | Nightly |
-| 7 | SWO and RTT | Trace | Nightly |
-| 8 | Overload for 20 minutes | Trace | Nightly, alone on the machine |
+| # | Test | Trace needed | When | State |
+| --- | --- | --- | --- | --- |
+| 1 | 1000 lines in a burst: each one once and in order | No | Each PR | Done |
+| 2 | Numbered samples while everything runs fast: none lost | No | Each PR | Done |
+| 3 | Commands reach the board and the answers are recorded | No | Each PR | Done |
+| 4 | Reset during a recording: nothing before it is lost, capture goes on | No | Each PR | Done |
+| 5 | Silence when the board is quiet | No | Each PR | Done |
+| 6 | The trace has no gaps in normal use; lost events are reported; a reset starts a new trace | Yes, SWO | Each PR | Done |
+| 7 | Session rotation during traffic: no line lost or doubled | No | Each PR | To do |
+| 8 | Commands from the TUI | No | Each PR | To do |
+| 9 | Higher baud rates | No | Each PR | To do |
+| 10 | Two serial ports at once | No | Each PR | Firmware ready, needs a USB serial adapter |
+| 11 | Live trace against the board's RAM, over UART | Yes | Each PR | Exists, not public |
+| 12 | Priority inversion found from the CLI | Yes | Nightly | Exists, not public |
+| 13 | Live trace over SWO and RTT | Yes | Nightly | Exists, not public |
+| 14 | Overload for 20 minutes | Yes | Nightly, alone on the machine | Exists, not public |
 
-Tests 1 and 2 port the STM32G0 tests to one port. Several serial ports at once stay with the STM32G0 rig, unless USB serial adapters are wired to the U585.
+Tests 1 to 5 take 14 s and tests 1 to 6 take 27 s, without flashing. Tests 1 to 5 need nothing private.
 
 ## Steps
 
 1. **Settle the overload result** (above).
-2. **Counter firmware.** A small Zephyr application in this repository: numbered lines, a shell to set rate and baud, and a reset command. This needs nothing private, so tests 1 to 4 do not wait for step 4.
-3. **Tests 1 to 4** in `tests/acceptance/hardware/`. They run only when `EMBED_LOG_U585_HARDWARE=1` is set. If it is set and the board is missing, they fail instead of being skipped.
-4. **Trace tests 5 to 8**, once it is decided how CI gets the trace firmware.
-5. **CI jobs**: the short tests after `package-cli-linux`, against the packaged CLI, and a scheduled workflow for the nightly ones.
-6. **Documentation**: extend [hardware-ci.md](hardware-ci.md) and delete this plan.
+2. **CI job for tests 1 to 5**, after `package-cli-linux` and against the packaged CLI. It flashes the firmware first, either built in the job or as a prebuilt image.
+3. **Tests 7 to 9.**
+4. **Trace tests**, once it is decided how CI gets the trace module: test 6 in the same job, 11 per PR, and a scheduled workflow for 12 to 14.
+5. **Documentation**: extend [hardware-ci.md](hardware-ci.md) and delete this plan.
 
 ## Rules for the jobs
 
 - **One user at a time.** Jobs share one concurrency group. The board is also used outside CI, so a job must reserve it with the lab's reservation tool first, and give up with a clear message if it is taken.
-- **No build beside a board test** on the same machine, at least for test 8.
+- **No build beside a board test** on the same machine, at least for test 14.
 - **Known firmware.** A job flashes the image it needs before each test and never relies on what is on the board.
 - **No private details in the repository.** The serial path of the board comes from a repository variable.
 - **No code from forks.** The jobs run on a self-hosted runner, so they must not run for pull requests from forks.
@@ -62,6 +67,6 @@ Tests 1 and 2 port the STM32G0 tests to one port. Several serial ports at once s
 
 ## Decisions needed
 
-1. **Trace firmware:** publish the module, or keep it private and give CI prebuilt images? Prebuilt images are quicker. Publishing lets others use tracing at all.
+1. **Trace firmware:** publish the module, or keep it private and give CI prebuilt images? Prebuilt images are quicker. Publishing lets others use tracing at all. Tests 1 to 5 do not wait for this.
 2. **Runner:** may the machine that runs CI builds also run the board tests? A separate small computer for the board would remove the load problem.
 3. **STM32G0 rig:** repair it, or wire USB serial adapters to the U585 and retire it?
