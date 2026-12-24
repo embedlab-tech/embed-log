@@ -40,6 +40,8 @@ pub enum ServerMessage {
     ClearLogs(ClearLogs),
     /// TX write result (response to `send_raw`).
     SendRawResult(Value),
+    /// The server dropped messages for this client because it fell behind.
+    StreamGap(StreamGap),
     /// Anything else — kept as raw JSON so the client is forward-compatible.
     #[serde(other)]
     Unknown,
@@ -339,6 +341,14 @@ pub struct SessionRotated {
     pub session: Value,
 }
 
+/// `type: "stream_gap"` — live messages this client missed.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StreamGap {
+    /// Skipped messages: mostly log lines, but status messages count too.
+    #[serde(default)]
+    pub skipped: u64,
+}
+
 /// `type: "clear_logs"` — clear one pane or all panes.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ClearLogs {
@@ -370,7 +380,7 @@ pub enum ClientCommand {
     SendRaw {
         /// Pane/source id.
         id: String,
-        /// Bytes to write (the TUI appends `\n` for interactive TX).
+        /// Bytes to write (the TUI appends `\r` for interactive TX, like the browser).
         data: String,
     },
 }

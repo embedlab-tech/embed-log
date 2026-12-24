@@ -94,9 +94,14 @@ pub(crate) fn spawn_update_hint() {
         };
         if let (Ok(current), Ok(available)) = (current_version(), parse_version(&available)) {
             if available > current {
-                eprintln!(
+                let hint = format!(
                     "A newer embed-log version (v{available}) is available. Run: embed-log update"
                 );
+                #[cfg(feature = "tui")]
+                if embed_log_tui::terminal::hold_message(&hint) {
+                    return;
+                }
+                eprintln!("{hint}");
             }
         }
     });

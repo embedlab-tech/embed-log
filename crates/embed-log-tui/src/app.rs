@@ -5,9 +5,8 @@
 //! - inbound server events → mutate `State`
 //! - inbound key events → mutate `State` or quit
 //!
-//! Drawing is rate-limited by a short tick so bursts of WS messages coalesce
-//! into one frame, and so the loop wakes even when idle to refresh the status
-//! bar (connection state can change in the background).
+//! Drawing happens at most once per [`FRAME_TICK`], and only after something
+//! changed: a burst of messages becomes one frame and an idle TUI draws nothing.
 
 use std::{
     io::{self, stdout},
@@ -20,16 +19,13 @@ use crate::{
     input::{spawn_input, InputEvent},
     protocol::ServerMessage,
     state::State,
+    terminal::TerminalGuard,
 };
 use anyhow::{Context, Result};
-use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture, MouseButton, MouseEventKind},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 use tokio::select;
-use tracing::warn;
+use tracing::debug;
 
 /// Frame coalesce interval: when many server messages arrive at once, we draw
 /// at most one frame per this window.
@@ -46,20 +42,14 @@ pub async fn run(mut client: ClientHandle, app_name: &str) -> Result<()> {
         ..Default::default()
     };
 
-    // Terminal setup.
-    enable_raw_mode().context("enable raw mode")?;
-    let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).context("enter alternate screen")?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).context("create terminal")?;
+    // Restores the terminal when dropped, however this function ends.
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout())).context("create terminal")?;
 
     // Input polling task.
     let mut keys = spawn_input();
 
-    // Drive the loop; ensure teardown happens no matter how we exit.
-    let result = run_loop(&mut terminal, &mut state, &mut client, &mut keys).await;
-    restore_terminal(&mut terminal)?;
-    result
+    run_loop(&mut terminal, &mut state, &mut client, &mut keys).await
 }
 
 async fn run_loop(
@@ -71,23 +61,22 @@ async fn run_loop(
     let mut interval = tokio::time::interval(FRAME_TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
-        // Draw the current frame.
-        terminal.draw(|f| draw::draw(f, state))?;
+    // Something changed since the last frame.
+    let mut dirty = true;
 
+    loop {
         select! {
             // Server event inbound.
             maybe_ev = client.events.recv() => {
-                let Some(ev) = maybe_ev else {
-                    // Event channel closed: client task exited. Keep looping so
-                    // the user sees the disconnect and can quit cleanly.
-                    continue;
-                };
+                // The client only ends early if its task died; nothing more can arrive.
+                let ev = maybe_ev.context("connection task stopped unexpectedly")?;
                 handle_server_event(state, ev);
+                dirty = true;
             }
             // Input event inbound.
             maybe_input = inputs.recv() => {
-                let Some(input) = maybe_input else { continue; };
+                let input = maybe_input.context("terminal input closed")?;
+                dirty = true;
                 let size = terminal.size().unwrap_or(ratatui::layout::Size { width: 80, height: 24 });
                 match input {
                     InputEvent::Key(key) => {
@@ -99,11 +88,16 @@ async fn run_loop(
                     InputEvent::Mouse(mouse) => {
                         handle_mouse(state, &mouse, size.width, size.height);
                     }
+                    // `Terminal::draw` picks up the new size.
+                    InputEvent::Resize => {}
                 }
             }
-            // Frame tick: forces a redraw even if no events (status bar updates,
-            // connection state changes observed in background).
-            _ = interval.tick() => {}
+            _ = interval.tick() => {
+                if dirty {
+                    terminal.draw(|f| draw::draw(f, state))?;
+                    dirty = false;
+                }
+            }
         }
     }
     Ok(())
@@ -122,7 +116,7 @@ fn handle_server_event(state: &mut State, ev: ServerEvent) {
         }
         ServerEvent::Message(msg) => handle_message(state, *msg),
         ServerEvent::Unparsed(s) => {
-            warn!("unparsed server frame ({} bytes)", s.len());
+            debug!("unparsed server frame ({} bytes)", s.len());
         }
     }
 }
@@ -158,6 +152,7 @@ fn handle_message(state: &mut State, msg: ServerMessage) {
                 state.tx_status = Some(format!("{source} {err}"));
             }
         }
+        ServerMessage::StreamGap(gap) => state.skipped += gap.skipped,
         ServerMessage::Unknown => {}
     }
 }
@@ -190,25 +185,27 @@ fn handle_mouse(state: &mut State, mouse: &crossterm::event::MouseEvent, width: 
     }
 }
 
-/// Restore the terminal to its original state.
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-    disable_raw_mode().context("disable raw mode")?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )
-    .context("leave alternate screen")?;
-    terminal.show_cursor().context("show cursor")?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{ConfigMessage, TabDef};
     use crate::state::StoredLine;
     use crossterm::event::MouseEvent;
+
+    #[test]
+    fn a_stream_gap_is_counted_until_the_session_changes() {
+        let mut state = State::default();
+        let mut receive = |json: &str| {
+            handle_message(&mut state, serde_json::from_str(json).unwrap());
+            state.skipped
+        };
+        receive(r#"{"type":"config","session":{"id":"one"}}"#);
+        receive(r#"{"type":"stream_gap","skipped":7,"session_id":"one"}"#);
+        assert_eq!(receive(r#"{"type":"stream_gap","skipped":5}"#), 12);
+        let same = r#"{"type":"config","session":{"id":"one"}}"#;
+        assert_eq!(receive(same), 12, "a reconnect does not hide the gap");
+        assert_eq!(receive(r#"{"type":"config","session":{"id":"two"}}"#), 0);
+    }
 
     #[test]
     fn click_focuses_the_displayed_filtered_row_in_its_pane() {

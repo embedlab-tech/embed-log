@@ -27,6 +27,9 @@ pub fn handle_key(
     key: &InputKey,
     terminal_height: u16,
 ) -> KeyAction {
+    if key.is_interrupt() {
+        return KeyAction::Quit;
+    }
     if state.tx_mode {
         handle_tx_key(state, client, key);
         return KeyAction::Continue;
@@ -277,7 +280,7 @@ fn handle_tx_key(state: &mut State, client: &mut ClientHandle, key: &InputKey) {
                 if !text.is_empty() {
                     let _ = client.commands.try_send(ClientCommand::SendRaw {
                         id: pane,
-                        data: format!("{text}\n"),
+                        data: format!("{text}\r"),
                     });
                     state.tx_status = Some(format!("sent {} bytes", text.len() + 1));
                 }
@@ -394,6 +397,7 @@ mod tests {
         for i in 0..limit {
             append(&mut s, i);
         }
+        s.scroll_to_top("merged"); // stop following live lines
         s.scroll.insert("merged".into(), 1);
         press(&mut s, KeyCode::Char(' ')); // evicted selection
         s.scroll.insert("merged".into(), 50_000);
@@ -432,6 +436,31 @@ mod tests {
         }
         assert_eq!(s.all_markers().len(), 3);
         client.stop();
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_quits_from_prompts_while_q_is_typed() {
+        for prompt in ["filter", "tx"] {
+            let mut state = State {
+                filter_mode: prompt == "filter",
+                tx_mode: prompt == "tx",
+                ..Default::default()
+            };
+            let mut client = crate::client::spawn_client("ws://127.0.0.1:0".into());
+            let mut press = |state: &mut State, c, modifiers| {
+                let code = KeyCode::Char(c);
+                handle_key(state, &mut client, &InputKey { code, modifiers }, 24)
+            };
+            assert!(matches!(
+                press(&mut state, 'q', KeyModifiers::NONE),
+                KeyAction::Continue
+            ));
+            assert_eq!(format!("{}{}", state.filter_buffer, state.tx_buffer), "q");
+            assert!(matches!(
+                press(&mut state, 'c', KeyModifiers::CONTROL),
+                KeyAction::Quit
+            ));
+        }
     }
 
     #[test]

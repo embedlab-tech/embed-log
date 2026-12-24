@@ -427,8 +427,15 @@ fn draw_status_bar(f: &mut Frame, state: &State, area: Rect) {
         return;
     }
 
+    let gap = if state.skipped > 0 {
+        format!(" │ ⚠ logs incomplete: {} skipped", state.skipped)
+    } else {
+        String::new()
+    };
+
     let line = Line::from(vec![
         conn_span,
+        Span::styled(gap, Style::default().fg(Color::Red)),
         Span::raw(" │ "),
         Span::raw(app.to_string()),
         Span::raw(" │ session "),
@@ -616,6 +623,33 @@ mod tests {
         assert!(out.contains("2026-06-17_test"), "missing session id: {out}");
         assert!(out.contains("abs"), "missing timestamp mode: {out}");
         assert!(out.contains("q=quit"), "missing key hint: {out}");
+    }
+
+    #[test]
+    fn status_bar_reports_skipped_messages_only_when_there_are_any() {
+        let mut s = populated_state();
+        assert!(!render(&s, 80, 24).contains("skipped"));
+        s.skipped = 42;
+        let out = render(&s, 80, 24);
+        assert!(out.contains("logs incomplete: 42 skipped"), "{out}");
+    }
+
+    #[test]
+    fn follows_new_lines_without_any_key_press() {
+        let mut s = populated_state();
+        for i in 1..100 {
+            s.append_line(
+                "DUT",
+                StoredLine {
+                    line_idx: i,
+                    message: format!("row-{i}"),
+                    ..Default::default()
+                },
+            );
+        }
+        let out = render(&s, 120, 24);
+        assert!(out.contains("row-99"), "{out}");
+        assert!(!out.contains("boot complete"), "{out}");
     }
 
     #[test]
