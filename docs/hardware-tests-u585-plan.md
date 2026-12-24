@@ -1,10 +1,10 @@
 # Plan: hardware tests on the STM32U585
 
-**Status:** the firmware and the short tests exist in [`tests/hardware`](../tests/hardware/README.md) and pass on the board when started by hand. No CI job runs them yet. This complements [STM32G0 hardware CI](hardware-ci.md), whose jobs are switched off while that rig is repaired.
+**Status:** the firmware and the short tests exist in [`tests/hardware`](../tests/hardware/README.md) and pass on the board. CI runs the ones that need no trace. This complements [STM32G0 hardware CI](hardware-ci.md), whose jobs are switched off while that rig is repaired.
 
 ## Why
 
-Since the STM32G0 jobs were switched off, no CI job uses a real board. Simulated serial ports do not show lost bytes, real baud rates or a device that resets. A B-U585I-IOT02A is connected to the lab machine and powered over USB. Its ST-LINK gives power, flashing, a debugger, SWO and one serial port through one cable.
+After the STM32G0 jobs were switched off, no CI job used a real board. Simulated serial ports do not show lost bytes, real baud rates or a device that resets. A B-U585I-IOT02A is connected to the lab machine and powered over USB. Its ST-LINK gives power, flashing, a debugger, SWO and one serial port through one cable.
 
 ## What exists
 
@@ -21,7 +21,7 @@ The STM32G0 tests cover four serial ports at mixed baud rates, TX from the contr
 
 ## Open first: the failed overload run
 
-CI builds and other jobs ran on the same machine during that run, and #147 does not change the UART or trace capture code. Load is the likely cause, but that is not proven.
+CI builds and other jobs ran on the same machine during that run, and #147 does not change the UART or trace capture code. Load is the likely cause, but that is not proven. Later that day, a trace over SWO also lost data while 14 of 16 cores were kept busy on purpose; the numbered log lines of the same board all arrived.
 
 1. Repeat the 20 minutes on a quiet machine, keep the recording, and log the load beside it.
 2. If bytes are lost again, run the same test on the commit before #147.
@@ -51,7 +51,7 @@ Tests 1 to 5 take 14 s and tests 1 to 6 take 27 s, without flashing. Tests 1 to 
 ## Steps
 
 1. **Settle the overload result** (above).
-2. **CI job for tests 1 to 5**, after `package-cli-linux` and against the packaged CLI. It flashes the firmware first, either built in the job or as a prebuilt image.
+2. **CI job for tests 1 to 5** — done: `u585-hardware-tests` in [ci.yml](../.github/workflows/ci.yml).
 3. **Tests 7 to 9.**
 4. **Trace tests**, once it is decided how CI gets the trace module: test 6 in the same job, 11 per PR, and a scheduled workflow for 12 to 14.
 5. **Documentation**: extend [hardware-ci.md](hardware-ci.md) and delete this plan.
@@ -68,5 +68,5 @@ Tests 1 to 5 take 14 s and tests 1 to 6 take 27 s, without flashing. Tests 1 to 
 ## Decisions needed
 
 1. **Trace firmware:** publish the module, or keep it private and give CI prebuilt images? Prebuilt images are quicker. Publishing lets others use tracing at all. Tests 1 to 5 do not wait for this.
-2. **Runner:** may the machine that runs CI builds also run the board tests? A separate small computer for the board would remove the load problem.
+2. **Runner:** decided on 2026-12-24: the board tests run on the machine that also runs the builds. The overload test still needs that machine for itself.
 3. **STM32G0 rig:** repair it, or wire USB serial adapters to the U585 and retire it?
