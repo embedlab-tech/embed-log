@@ -269,7 +269,7 @@ impl RawRing {
         let first_abs = new_end.saturating_sub(copy_slots as u64);
         let mut dst_slot = (first_abs % cap as u64) as usize;
         let chunk_slots = copy_slots.min(4096);
-        let chunk = nan.as_slice().repeat(chunk_slots);
+        let chunk = nan.repeat(chunk_slots);
         let mut remaining = copy_slots;
         while remaining > 0 {
             let n = remaining.min(cap - dst_slot).min(chunk_slots);
