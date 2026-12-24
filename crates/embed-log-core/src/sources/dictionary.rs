@@ -215,6 +215,8 @@ pub struct DictionaryControl {
     identity: Option<IdentityMatcher>,
     /// `parser.database` was a folder: it is looked at again for new and rebuilt dictionaries.
     folder: Option<PathBuf>,
+    /// The configured file or list, looked at again when the device runs a build nobody carries.
+    files: Vec<String>,
     /// The selection is `auto`: the RX owner matches identity lines.
     auto: Arc<AtomicBool>,
     /// `parser.raw_capture`: a parser created at runtime keeps writing capture lines.
@@ -282,6 +284,11 @@ impl DictionaryControl {
             auto: Arc::new(AtomicBool::new(identity.is_some())),
             identity,
             folder: config.database_folder.clone().map(PathBuf::from),
+            files: config
+                .database
+                .as_ref()
+                .map(|d| d.paths().to_vec())
+                .unwrap_or_default(),
             parser_raw_capture: config.raw_capture,
         };
         if matches!(
@@ -363,7 +370,7 @@ impl DictionaryControl {
         Ok((control, runtime))
     }
 
-    /// Look at the folder again: list new files, re-read files that changed, and keep what the
+    /// Look at the folder (or, for a file or a list, the configured files) again: list new files, re-read files that changed, and keep what the
     /// device may still run. Returns whether the catalog changed. Files are only read when their
     /// modification time or size changed, so an idle scan costs a directory walk.
     ///
@@ -378,10 +385,16 @@ impl DictionaryControl {
     /// still be being written. The scan on the receive path does not wait, since a device that
     /// runs a build is long past its writing.
     pub fn rescan_settled(&self, settle: Duration) -> Result<bool, String> {
-        let Some(folder) = &self.folder else {
-            return Ok(false);
+        let found = match &self.folder {
+            Some(folder) => crate::config::paths::discover_dictionaries(folder)?,
+            // A deleted file is `gone`, like in a folder: its old build stays if it was loaded.
+            None => self
+                .files
+                .iter()
+                .filter(|p| file_stamp(p).is_some())
+                .cloned()
+                .collect(),
         };
-        let found = crate::config::paths::discover_dictionaries(folder)?;
         let rows: Vec<(String, Option<FileStamp>, bool)> = self
             .status
             .lock()
@@ -854,7 +867,7 @@ impl DictionaryControl {
             return Ok(self.status());
         };
         let mut ids = self.carriers(&last_seen);
-        if ids.is_empty() && self.folder.is_some() {
+        if ids.is_empty() {
             let control = self.clone();
             let _ = tokio::task::spawn_blocking(move || control.rescan()).await;
             ids = self.carriers(&last_seen);
@@ -1545,7 +1558,7 @@ impl DictionaryRuntime {
         // The catalog: every staged dictionary, configured or uploaded. The id is unique per
         // content, so two identical files are one entry and are not ambiguous.
         let mut ids = self.control.carriers(token);
-        if ids.is_empty() && self.control.folder.is_some() {
+        if ids.is_empty() {
             // A build the device runs may be newer than the last scan. Looking now, on the receive
             // path, keeps the switch exactly at this line: no record decodes with the wrong dictionary.
             let _ = self.control.rescan();

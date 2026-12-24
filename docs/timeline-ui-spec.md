@@ -1,6 +1,8 @@
 # Timeline views: current, supply control and traces (UI spec)
 
-**Status:** the trace parts are implemented; the parts about current and supply control are a proposal for instrument sources.
+**Status:** the trace parts are implemented; the parts about current and supply control are a proposal for [instrument sources](instrument-sources-design.md).
+**Exact formats:** [instrument contract](instrument-contract.md).
+**Mockup:** [mockups/instrument-pane.html](mockups/instrument-pane.html). Open it in a browser; it runs on simulated data.
 
 ## Summary
 
@@ -215,7 +217,7 @@ The Trigkey machine should be the server reference. A slower laptop must be meas
 
 The API follows the trace viewer: ask for a range and a width, get at most that many columns.
 
-The exact answers belong to the instrument contract, which comes with instrument sources.
+The exact answers are in the [instrument contract](instrument-contract.md).
 
 - `GET /api/v1/instrument/<session>/<source>/info`: channels, controls, policy and state.
 - `GET .../window?channel&from&to&px`: columns of average, minimum and maximum, plus gaps and settling periods.
