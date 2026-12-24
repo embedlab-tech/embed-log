@@ -321,6 +321,7 @@ async fn uart_reconnect_recreates_parser_and_accepts_delayed_record() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn trace_cobs(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut block: Vec<u8> = Vec::new();
@@ -343,6 +344,7 @@ fn trace_cobs(data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn trace_frame(kind: u8, seq: u16, payload: &[u8]) -> Vec<u8> {
     let mut raw = vec![kind];
     raw.extend_from_slice(&seq.to_le_bytes());

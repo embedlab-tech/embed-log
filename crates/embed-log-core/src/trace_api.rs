@@ -580,6 +580,10 @@ impl TraceHub {
     pub fn cache_old(&self, session: &str, source: &str, viewer: Viewer) {
         let key = (session.to_string(), source.to_string());
         let mut guard = self.inner.lock().unwrap();
+        // It started while its files were being read: the running trace stays.
+        if guard.viewers.get(&key).is_some_and(|slot| slot.live) {
+            return;
+        }
         guard.viewers.insert(
             key.clone(),
             ViewerSlot {
@@ -889,9 +893,13 @@ fn trace_list(state: &ServerState, session_arg: String) -> Response {
                 Ok(viewer) => {
                     let lanes = parse_answer(viewer.query(r#"{"get": "lanes"}"#));
                     state.trace_hub.cache_old(&session_id, source, viewer);
+                    let live = state.trace_manager.as_ref().is_some_and(|manager| {
+                        let manager = manager.lock().unwrap();
+                        manager.session_id() == session_id && manager.is_recording(source)
+                    });
                     traces.push(json!({
                         "source": source,
-                        "live": false,
+                        "live": live,
                         "events": lanes.get("events").and_then(Value::as_u64).unwrap_or(0),
                         "gaps": lanes.get("gaps").and_then(Value::as_u64).unwrap_or(0),
                     }));
@@ -1035,4 +1043,36 @@ pub async fn api_trace_question_handler(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     off_the_runtime(move || trace_question(&state, session_arg, source, question, query)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The list reads a trace from its files when the hub does not know it yet. If the trace starts meanwhile, what
+    /// was read must not take the place of the running trace: nobody would hear of its progress again.
+    #[tokio::test]
+    async fn a_trace_that_starts_while_it_is_listed_stays_live() {
+        let (broadcast_tx, mut messages) = broadcast::channel(16);
+        let hub = TraceHub::new(broadcast_tx);
+        let metadata = include_str!("../../../tests/acceptance/trace/data/metadata-v4.5.0");
+        let read_as_finished = Viewer::new(Metadata::parse(metadata).unwrap());
+        hub.start_trace("session", "dut", metadata.as_bytes());
+        while hub.lanes_for("session", "dut").is_none() {
+            tokio::task::yield_now().await;
+        }
+        hub.cache_old("session", "dut", read_as_finished);
+
+        let progress = ProgressState {
+            end: 5,
+            events: 1,
+            gaps: 0,
+        };
+        hub.push_events("session", "dut", None, progress);
+        let message =
+            tokio::time::timeout(std::time::Duration::from_secs(5), messages.recv()).await;
+        let message = message.expect("no progress was sent").unwrap();
+        assert!(message.contains("\"end\":5"), "{message}");
+        assert!(hub.lanes_for("session", "dut").unwrap().0);
+    }
 }

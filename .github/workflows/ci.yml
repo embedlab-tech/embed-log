@@ -119,18 +119,18 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Trace acceptance tests
-        run: |
-          python -m venv "$RUNNER_TEMP/trace-tests"
-          "$RUNNER_TEMP/trace-tests/bin/pip" install -q -r tests/acceptance/trace/requirements.txt
-          "$RUNNER_TEMP/trace-tests/bin/python" -m pytest -q tests/acceptance/trace
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: tests-ui/package-lock.json
+
+      - name: Trace acceptance tests
+        run: |
+          python -m venv "$RUNNER_TEMP/trace-tests"
+          "$RUNNER_TEMP/trace-tests/bin/pip" install -q -r tests/acceptance/trace/requirements.txt
+          "$RUNNER_TEMP/trace-tests/bin/python" -m pytest -q tests/acceptance/trace
 
       - name: Install UI test dependencies
         run: npm --prefix tests-ui ci
