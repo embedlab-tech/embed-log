@@ -1187,7 +1187,7 @@ fn render_bounded_records(
     max_bytes: usize,
     max_message_bytes: usize,
 ) -> Result<()> {
-    let rendered: Vec<_> = records
+    let mut rendered: Vec<_> = records
         .iter()
         .map(|record| {
             let (message, clipped) = bounded_message(record, max_message_bytes);
@@ -1239,7 +1239,20 @@ fn render_bounded_records(
             println!("{output}");
             return Ok(());
         }
-        visible -= 1;
+        if visible > 1 {
+            visible -= 1;
+            continue;
+        }
+        // A page never comes back empty: its cursor would skip the record that did not fit. Clip that record further,
+        // and go over the budget only if nothing is left to clip.
+        let (record, message, _) = &rendered[0];
+        let room = message.len().saturating_sub(output.len() - max_bytes);
+        let (shorter, clipped) = bounded_message(record, room);
+        if shorter.len() >= message.len() {
+            println!("{output}");
+            return Ok(());
+        }
+        rendered[0] = (rendered[0].0, shorter, clipped);
     }
 }
 

@@ -13,6 +13,6 @@ Evidence comes only from `sessions summary|search|read|around`. Start with summa
 
 For live work, reuse/start a named daemon. Prefer `tx --expect --context` for known replies; use `watch add/wait` for external triggers, then read/around the matched sequence.
 
-For Zephyr traces use `embed-log trace`: `summary` first, then `spans` or `blocked --thread THREAD`, with `events --limit 20` or `around` as evidence. If there is a gap, say so and do not call a value exact.
+For Zephyr traces use `embed-log trace summary` first, then `spans` or `blocked --thread THREAD`, with `events --limit 20` or `around` as evidence. If there is a gap, say so and do not call a value exact.
 
 Use JSON only for IDs, cursors, or stable error codes.
