@@ -19,6 +19,7 @@ use crate::frontend_assets::FrontendAssets;
 use crate::net::control_ws::{control_ws_handler, SourceInfo};
 use crate::session::SessionManager;
 use crate::sources::TxCommand;
+use crate::trace_api::{api_trace_list_handler, api_trace_question_handler, TraceHub};
 
 /// Callback type for session export requests.
 pub type ExportCallback = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
@@ -122,6 +123,8 @@ pub struct ServerState {
     /// New/reconnecting clients must receive the current session, not the
     /// process-start session.
     pub config_msg: Arc<Mutex<String>>,
+    /// Serializes the initial stream snapshot with writer commits and rotations.
+    pub commit_lock: Arc<Mutex<()>>,
     /// Broadcast channel for live log messages (JSON strings).
     pub broadcast_tx: broadcast::Sender<String>,
     /// Replay buffer for late-connecting clients (log entries).
@@ -142,6 +145,7 @@ pub struct ServerState {
     pub source_txs: Arc<HashMap<String, mpsc::Sender<crate::models::LogEntry>>>,
     /// Per-source TX command channels for writing bytes to writable sources (e.g. UART).
     pub source_tx_senders: Arc<HashMap<String, mpsc::Sender<TxCommand>>>,
+    pub dictionaries: Arc<HashMap<String, crate::sources::dictionary::DictionaryControl>>,
     /// Source metadata for the control API (name → type, label, writable).
     pub source_metadata: Arc<HashMap<String, SourceInfo>>,
     /// Per-source line counters for stable `line_idx` in log entries.
@@ -154,6 +158,10 @@ pub struct ServerState {
     pub watch_counter: Arc<AtomicU64>,
     /// Whether the /api/v1/control WebSocket endpoint is enabled.
     pub control_api: bool,
+    /// Viewers for live traces and a few cached old ones.
+    pub trace_hub: Arc<TraceHub>,
+    /// Live trace capture state, locked when taking a file snapshot for a live question.
+    pub trace_manager: Option<Arc<Mutex<crate::trace_live::TraceManager>>>,
 }
 
 /// Start the axum HTTP + WebSocket server.
@@ -204,6 +212,14 @@ pub async fn start_server(
         )
         .route("/api/sessions", axum::routing::get(api_sessions_handler))
         .route("/api/stats", axum::routing::get(api_stats_handler))
+        .route(
+            "/api/v1/trace/{session}",
+            axum::routing::get(api_trace_list_handler),
+        )
+        .route(
+            "/api/v1/trace/{session}/{source}/{question}",
+            axum::routing::get(api_trace_question_handler),
+        )
         .route(
             "/sessions/{session_id}/{filename}",
             axum::routing::get(session_file_handler),
@@ -283,47 +299,96 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<ServerState>) -> i
     ws.on_upgrade(move |socket| handle_ws_client(socket, state))
 }
 
+struct StreamSnapshot {
+    session_id: String,
+    config: String,
+    replay: Vec<String>,
+    rx: broadcast::Receiver<String>,
+}
+
+fn session_message_id(message: &str, kind: &str) -> Option<String> {
+    let msg: serde_json::Value = serde_json::from_str(message).ok()?;
+    if msg["type"].as_str() != Some(kind) {
+        return None;
+    }
+    msg["session"]["id"].as_str().map(str::to_owned)
+}
+
+fn stream_snapshot(state: &ServerState, unless_session: Option<&str>) -> Option<StreamSnapshot> {
+    let _commit = state.commit_lock.lock().unwrap();
+    let config = state.config_msg.lock().unwrap().clone();
+    let session_id = session_message_id(&config, "config").unwrap_or_default();
+    if unless_session == Some(session_id.as_str()) {
+        return None;
+    }
+    // Replay and the live receiver share one commit boundary, so they never overlap.
+    Some(StreamSnapshot {
+        session_id,
+        config,
+        replay: drain_replay(&state.replay),
+        rx: state.broadcast_tx.subscribe(),
+    })
+}
+
+async fn send_stream_snapshot(
+    socket: &mut WebSocket,
+    config: String,
+    replay: Vec<String>,
+) -> Result<(), axum::Error> {
+    for message in std::iter::once(config).chain(replay) {
+        socket.send(Message::Text(message.into())).await?;
+    }
+    Ok(())
+}
+
 async fn handle_ws_client(mut socket: WebSocket, state: ServerState) {
     state.ws_client_count.fetch_add(1, Ordering::Relaxed);
     let _client_count_guard = WsClientCountGuard {
         count: state.ws_client_count.clone(),
     };
 
-    // 1. Send the config message immediately.
-    let config_msg = state.config_msg.lock().unwrap().clone();
-    if let Err(e) = socket.send(Message::Text(config_msg.into())).await {
-        warn!("WS: failed to send config: {e}");
+    let StreamSnapshot {
+        mut session_id,
+        config,
+        replay,
+        mut rx,
+    } = stream_snapshot(&state, None).unwrap();
+    if send_stream_snapshot(&mut socket, config, replay)
+        .await
+        .is_err()
+    {
         return;
     }
 
-    // 2. Send replay buffer so the client catches up.
-    let replay_msgs = drain_replay(&state.replay);
-    for msg in replay_msgs {
-        if socket.send(Message::Text(msg.into())).await.is_err() {
-            return;
-        }
-    }
-
-    // 3. Subscribe to the broadcast channel.
-    let mut rx = state.broadcast_tx.subscribe();
-
-    // 4. Forward broadcast messages to the client; drain incoming messages.
     loop {
         tokio::select! {
             result = rx.recv() => {
                 match result {
                     Ok(data) => {
+                        if data.contains(r#""type":"session_rotated""#) {
+                            if let Some(rotated_id) = session_message_id(&data, "session_rotated") {
+                                session_id = rotated_id;
+                            }
+                        }
                         if socket.send(Message::Text(data.into())).await.is_err() {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        // A slow client fell behind the broadcast buffer. Tell it
-                        // in-band so the gap isn't silent — the frontend can flag
-                        // missing lines / resync rather than show a seamless feed.
-                        // ponytail: broadcast capacity is the tuning knob if lag is common.
-                        warn!("WS client lagged, skipped {n} messages");
-                        let notice = format!("{{\"type\":\"stream_gap\",\"skipped\":{n}}}");
+                        // If lag crossed a rotation, the rotation event itself may be gone.
+                        // Rebase before forwarding any new-session records or warnings.
+                        if let Some(snapshot) = stream_snapshot(&state, Some(&session_id)) {
+                            session_id = snapshot.session_id;
+                            rx = snapshot.rx;
+                            if send_stream_snapshot(&mut socket, snapshot.config, snapshot.replay)
+                                .await.is_err() {
+                                break;
+                            }
+                        }
+                        warn!("WS client lagged, skipped {n} broadcast messages");
+                        let notice = serde_json::json!({
+                            "type": "stream_gap", "skipped": n, "session_id": session_id,
+                        }).to_string();
                         if socket.send(Message::Text(notice.into())).await.is_err() {
                             break;
                         }
@@ -594,6 +659,7 @@ async fn api_status_handler(State(state): State<ServerState>) -> impl IntoRespon
                     "virtual": state.virtual_sources.contains_key(name),
                     "members": state.virtual_sources.get(name),
                     "stats": stats,
+                    "dictionary": state.dictionaries.get(name).map(|control| control.status()),
                 }),
             )
         })
@@ -648,18 +714,33 @@ async fn api_export_handler(
             .pointer("/session/id")
             .and_then(|value| value.as_str())
             .unwrap_or("session");
-        match path.and_then(|path| std::fs::read(path).ok()) {
-            Some(bytes) => {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                    .header(
-                        header::CONTENT_DISPOSITION,
-                        format!("attachment; filename=\"embed-log-{session_id}.html\""),
-                    )
-                    .header("x-embed-log-session", session_id)
-                    .body(axum::body::Body::from(bytes))
-                    .unwrap();
+        // Stream the published file instead of reading it into memory: a
+        // large session's report can be hundreds of megabytes.
+        let served = match path {
+            Some(path) if path.is_file() => tower_http::services::ServeFile::new(path)
+                .try_call(axum::http::Request::new(axum::body::Body::empty()))
+                .await
+                .ok()
+                .filter(|response| response.status() == StatusCode::OK),
+            _ => None,
+        };
+        match served {
+            Some(response) => {
+                let mut response = response.into_response();
+                let headers = response.headers_mut();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                if let Ok(value) = header::HeaderValue::from_str(&format!(
+                    "attachment; filename=\"embed-log-{session_id}.html\""
+                )) {
+                    headers.insert(header::CONTENT_DISPOSITION, value);
+                }
+                if let Ok(value) = header::HeaderValue::from_str(session_id) {
+                    headers.insert("x-embed-log-session", value);
+                }
+                return response;
             }
             None => {
                 return (
@@ -806,22 +887,14 @@ async fn api_rotate_handler(
 
     let title = request.and_then(|axum::Json(request)| request.title);
     match rotate_fn(title) {
-        Ok((old_session, session)) => {
-            let payload = serde_json::json!({
-                "type": "session_rotated",
+        Ok((old_session, session)) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "ok": true,
                 "old_session": old_session,
                 "session": session,
-            });
-            let _ = state.broadcast_tx.send(payload.to_string());
-            (
-                StatusCode::OK,
-                axum::Json(serde_json::json!({
-                    "ok": true,
-                    "old_session": old_session,
-                    "session": session,
-                })),
-            )
-        }
+            })),
+        ),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({
@@ -939,13 +1012,27 @@ async fn session_file_handler(
         "application/octet-stream"
     };
 
-    match std::fs::read_to_string(&canonical_file) {
-        Ok(body) => (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, content_type)],
-            body,
-        )
-            .into_response(),
+    // Stream the original bytes, including ANSI and non-UTF-8 data, without
+    // loading a potentially large live log into server memory.
+    let request = axum::http::Request::new(axum::body::Body::empty());
+    match tower_http::services::ServeFile::new(&canonical_file)
+        .try_call(request)
+        .await
+    {
+        Ok(response) => {
+            let mut response = response.into_response();
+            response.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static(content_type),
+            );
+            if filename.ends_with(".log") || filename.ends_with(".txt") {
+                response.headers_mut().insert(
+                    axum::http::header::CONTENT_DISPOSITION,
+                    axum::http::HeaderValue::from_static("attachment"),
+                );
+            }
+            response
+        }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "read error".to_string()).into_response(),
     }
 }
@@ -1033,10 +1120,14 @@ mod tests {
 
     fn test_state(dir: PathBuf) -> (ServerState, broadcast::Receiver<String>) {
         let (broadcast_tx, rx) = broadcast::channel::<String>(16);
+        let trace_hub = Arc::new(TraceHub::new(broadcast_tx.clone()));
         let manager = test_manager(dir.clone());
         let state = ServerState {
             config_msg: Arc::new(Mutex::new(json!({ "type": "config" }).to_string())),
+            commit_lock: Arc::new(Mutex::new(())),
             broadcast_tx,
+            trace_hub,
+            trace_manager: None,
             replay: Arc::new(Mutex::new(VecDeque::new())),
             on_export: Some(Arc::new(|| Ok("/tmp/session.html".to_string()))),
             on_rotate: None,
@@ -1046,6 +1137,7 @@ mod tests {
             stats: Arc::new(RuntimeStats::empty()),
             source_txs: Arc::new(HashMap::new()),
             source_tx_senders: Arc::new(HashMap::new()),
+            dictionaries: Arc::new(HashMap::new()),
             source_metadata: Arc::new(HashMap::new()),
             line_counters: Arc::new(HashMap::new()),
             virtual_sources: Arc::new(HashMap::new()),
@@ -1054,6 +1146,173 @@ mod tests {
             control_api: true,
         };
         (state, rx)
+    }
+
+    #[tokio::test]
+    async fn websocket_handoff_orders_writes_and_rotation_during_connect() {
+        use tokio_tungstenite::connect_async;
+
+        let dir = temp_session_dir("stream-handoff");
+        let (state, _rx) = test_state(dir.clone());
+        let app = Router::new()
+            .route("/ws", axum::routing::get(ws_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let publish = |session, sequence| {
+            let record = json!({"type": "rx", "session_id": session, "sequence": sequence});
+            state.replay.lock().unwrap().push_back(record.to_string());
+            state.broadcast_tx.send(record.to_string()).unwrap();
+            record
+        };
+        for lag in [false, true] {
+            *state.config_msg.lock().unwrap() = json!({
+                "type": "config", "session": {"id": "old"},
+                // Keep the config write pending until the client starts reading frames.
+                "padding": "x".repeat(8 * 1024 * 1024),
+            })
+            .to_string();
+            state.replay.lock().unwrap().clear();
+            let before_connect = publish("old", 1);
+            let receivers = state.broadcast_tx.receiver_count();
+            let (mut socket, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while state.broadcast_tx.receiver_count() == receivers {
+                    tokio::task::yield_now().await;
+                }
+                let (during_connect, rotation, new_config, new_records) = {
+                    let _commit = state.commit_lock.lock().unwrap();
+                    let during_connect = publish("old", 2);
+                    let new_config = json!({"type": "config", "session": {"id": "new"}});
+                    *state.config_msg.lock().unwrap() = new_config.to_string();
+                    state.replay.lock().unwrap().clear();
+                    let rotation = json!({"type": "session_rotated", "session": {"id": "new"}});
+                    state.broadcast_tx.send(rotation.to_string()).unwrap();
+                    let new_records = (1..=if lag { 20 } else { 1 })
+                        .map(|sequence| publish("new", sequence))
+                        .collect::<Vec<_>>();
+                    (during_connect, rotation, new_config, new_records)
+                };
+
+                let mut next = async || -> serde_json::Value {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap()
+                };
+                assert_eq!(next().await["session"]["id"], "old");
+                assert_eq!(next().await, before_connect);
+                if lag {
+                    assert_eq!(next().await, new_config);
+                } else {
+                    assert_eq!(next().await, during_connect);
+                    assert_eq!(next().await, rotation);
+                }
+                for record in new_records {
+                    assert_eq!(next().await, record);
+                }
+                if lag {
+                    let notice = next().await;
+                    assert_eq!(notice["type"], "stream_gap");
+                    assert_eq!(notice["session_id"], "new");
+                }
+                let final_record = {
+                    let _commit = state.commit_lock.lock().unwrap();
+                    publish("new", 21)
+                };
+                assert_eq!(next().await, final_record);
+                socket.close(None).await.unwrap();
+                while state.broadcast_tx.receiver_count() != receivers {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("WebSocket handoff timed out");
+        }
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_download_streams_the_published_html() {
+        let dir = temp_session_dir("export-download");
+        let html = dir.join("published.html");
+        let page = format!("<!doctype html>{}", "x".repeat(300_000));
+        std::fs::write(&html, &page).unwrap();
+        let (mut state, _) = test_state(dir.clone());
+        let published = html.display().to_string();
+        state.on_export = Some(Arc::new(move || Ok(published.clone())));
+        let response =
+            api_export_handler(State(state.clone()), Query(ExportQuery { download: true }))
+                .await
+                .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers()["content-disposition"],
+            "attachment; filename=\"embed-log-session-1.html\""
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), page.len());
+        assert_eq!(&body[..], page.as_bytes());
+
+        // A missing published file is an error, not an empty download.
+        std::fs::remove_file(&html).unwrap();
+        let response = api_export_handler(State(state), Query(ExportQuery { download: true }))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn session_log_download_preserves_bytes_and_rejects_escape() {
+        let dir = temp_session_dir("raw-download");
+        let session = dir.join("session-1");
+        std::fs::create_dir_all(&session).unwrap();
+        let bytes = b"old history\r\n\x1b[31mred\x1b[0m  \xff\n";
+        std::fs::write(session.join("dut.log"), bytes).unwrap();
+        let (state, _) = test_state(dir.clone());
+        let response = session_file_handler(
+            AxumPath(("session-1".into(), "dut.log".into())),
+            State(state.clone()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-disposition"], "attachment");
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], bytes);
+        let response = session_file_handler(
+            AxumPath(("..".into(), "dut.log".into())),
+            State(state.clone()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                std::env::current_exe().unwrap(),
+                session.join("escape.log"),
+            )
+            .unwrap();
+            let response = session_file_handler(
+                AxumPath(("session-1".into(), "escape.log".into())),
+                State(state),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

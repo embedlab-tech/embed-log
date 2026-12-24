@@ -548,7 +548,7 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "embed-log-cli"
-version = "1.4.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -557,6 +557,7 @@ dependencies = [
  "embed-log-tui",
  "flate2",
  "futures",
+ "libc",
  "regex",
  "reqwest",
  "semver",
@@ -576,13 +577,15 @@ dependencies = [
 
 [[package]]
 name = "embed-log-core"
-version = "1.4.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "base64",
  "chrono",
+ "embed-log-trace",
+ "flate2",
  "fs2",
  "futures",
  "libc",
@@ -594,17 +597,37 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "serialport",
+ "sha2",
  "slug",
  "sprintf",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tower-http",
  "tracing",
 ]
 
 [[package]]
+name = "embed-log-trace"
+version = "1.7.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "embed-log-trace-wasm"
+version = "1.7.1"
+dependencies = [
+ "embed-log-trace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "embed-log-tui"
-version = "1.4.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "arboard",

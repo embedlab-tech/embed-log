@@ -21,6 +21,7 @@ pub struct TxCommand {
 /// through the provided channel.  When the channel is closed the source
 /// should exit cleanly.
 #[async_trait::async_trait]
+#[allow(clippy::double_must_use)] // async_trait boxes the future; newer clippy flags it
 pub trait LogSource: Send + 'static {
     /// Read from the source and send log entries through `tx`.
     ///
@@ -36,6 +37,18 @@ pub trait LogSource: Send + 'static {
     /// Whether this source can accept TX writes (e.g., UART).
     fn writable(&self) -> bool {
         false
+    }
+
+    fn parser_config(&self) -> Option<&crate::config::models::ParserConfig> {
+        None
+    }
+
+    fn set_dictionary_runtime(&mut self, _runtime: super::dictionary::DictionaryRuntime) {}
+
+    fn set_trace_manager(
+        &mut self,
+        _runtime: std::sync::Arc<std::sync::Mutex<crate::trace_live::TraceManager>>,
+    ) {
     }
 
     /// Attach a TX command receiver so this source can accept writes.

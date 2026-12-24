@@ -1,4 +1,4 @@
-// Tab definitions — each tab shows 1 or 2 panes side-by-side.
+// Tab definitions — each tab shows 1 to 3 panes side-by-side.
 // In live mode TABS/PANES start empty; ws.js populates them dynamically.
 // In static mode (export/merge_logs) a classic <script> sets window.TABS and
 // window.PANES before this module runs so the per-pane state is pre-seeded.
@@ -98,6 +98,8 @@ export const state = {
     syncDeviceTs: null, // optional device anchor retained after device→system resolution
     syncTabSwitch: false, // true after explicit line sync; next tab switches follow syncTs
     filters:     {},
+    searches:    {},
+    streamGap:   false,
     wrap:        {},
     rawLines:    {},
     markers:     {},       // paneId → [{lineIdx, numTs, description, createdAt}]
@@ -273,6 +275,7 @@ export function buildTimestampInfo(ts, meta = {}) {
 // Initialise per-pane state for every pane in the system
 PANES.forEach(id => {
     state.filters[id]     = null;
+    state.searches[id]    = null;
     state.rawLines[id]    = [];
     state.atBottom[id]    = true;
     state.behindLive[id]  = false;

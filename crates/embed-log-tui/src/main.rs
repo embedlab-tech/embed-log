@@ -38,6 +38,7 @@ fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
+        .with_writer(embed_log_tui::terminal::LogWriter)
         .init();
 
     let cli = Cli::parse();

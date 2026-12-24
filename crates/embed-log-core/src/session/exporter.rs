@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -12,6 +12,7 @@ use serde_json::json;
 use tracing::info;
 
 use super::log_parse::{enrich_timestamps, parse_log_file, LogEntry};
+use super::trace_export::TraceExport;
 use crate::frontend_assets::FrontendAssets;
 
 static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -35,6 +36,13 @@ pub struct SessionExporter {
     markers: Vec<serde_json::Value>,
     merges: Vec<crate::config::MergeConfig>,
     combined_file: Option<PathBuf>,
+    /// `{source: level profile summary | null}`; omitted for older callers,
+    /// in which case the offline viewer falls back to the built-in Zephyr levels.
+    source_levels: Option<serde_json::Value>,
+    /// Session directory whose manifest lists traces to embed.
+    trace_dir: Option<PathBuf>,
+    /// Limit for all embedded trace parts, in report characters (MB = 1,000,000).
+    max_trace_mb: f64,
 }
 
 impl SessionExporter {
@@ -62,13 +70,34 @@ impl SessionExporter {
             markers: vec![],
             merges: vec![],
             combined_file: None,
+            source_levels: None,
+            trace_dir: None,
+            max_trace_mb: 50.0,
         }
+    }
+
+    /// Embed the traces listed in the session manifest at `trace_dir`.
+    pub fn with_trace_dir(mut self, trace_dir: PathBuf) -> Self {
+        self.trace_dir = Some(trace_dir);
+        self
+    }
+
+    /// Limit the embedded trace parts to `mb` million report characters.
+    pub fn with_max_trace_mb(mut self, mb: f64) -> Self {
+        self.max_trace_mb = mb;
+        self
     }
 
     /// Use the canonical combined stream so exported virtual panes preserve
     /// original source ids and global sequence values.
     pub fn with_combined_file(mut self, path: PathBuf) -> Self {
         self.combined_file = Some(path);
+        self
+    }
+
+    /// Level profile summaries per source (see `levels::source_levels_json`).
+    pub fn with_source_levels(mut self, source_levels: serde_json::Value) -> Self {
+        self.source_levels = Some(source_levels);
         self
     }
 
@@ -128,36 +157,40 @@ impl SessionExporter {
         let css = self.read_frontend_asset("viewer.css").unwrap_or_default();
         let css = self.inline_font_urls(&css);
 
-        // Parse log files and build entries.
         let mut log_data: HashMap<String, Vec<LogEntry>> = HashMap::new();
-        for (source_name, log_path_str) in &self.source_files {
-            let log_path = Path::new(log_path_str);
-            if !log_path.exists() {
-                continue;
-            }
-            let content = std::fs::read_to_string(log_path)
-                .with_context(|| format!("read source log {}", log_path.display()))?;
-            let entries = parse_log_file(
-                &content,
-                Some(source_name.as_str()),
-                self.source_labels.get(source_name).map(|s| s.as_str()),
-            );
-            log_data.insert(source_name.clone(), entries);
-        }
 
         // New sessions use combined.jsonl as the single canonical export input
         // whether or not virtual merges are configured. Physical .log files are
         // retained only as a compatibility fallback for older sessions.
         if let Some(combined_file) = self.combined_file.as_ref().filter(|path| path.exists()) {
             let mut combined_data: HashMap<String, Vec<LogEntry>> = HashMap::new();
-            let combined = read_complete_jsonl(combined_file)?;
-            for (line_idx, line) in combined.lines().enumerate() {
+            let file = File::open(combined_file)
+                .with_context(|| format!("read combined JSONL {}", combined_file.display()))?;
+            // Bound the snapshot so parsing cannot chase a continuously growing live log.
+            let len = file
+                .metadata()
+                .with_context(|| format!("stat combined JSONL {}", combined_file.display()))?
+                .len();
+            let mut reader = BufReader::new(file.take(len));
+            let mut buffer = Vec::new();
+            let mut line_idx = 0;
+            loop {
+                buffer.clear();
+                reader
+                    .read_until(b'\n', &mut buffer)
+                    .with_context(|| format!("read combined JSONL {}", combined_file.display()))?;
+                // A live writer may not have finished its final record yet.
+                if !buffer.ends_with(b"\n") {
+                    break;
+                }
+                let line = std::str::from_utf8(&buffer).context("combined JSONL is not UTF-8")?;
+                line_idx += 1;
                 let record =
                     serde_json::from_str::<serde_json::Value>(line).with_context(|| {
                         format!(
                             "parse combined JSONL {} line {}",
                             combined_file.display(),
-                            line_idx + 1
+                            line_idx
                         )
                     })?;
                 if record.get("source_kind").and_then(|value| value.as_str()) == Some("merge") {
@@ -176,12 +209,26 @@ impl SessionExporter {
                         .and_then(|value| value.as_f64())
                         .map(|value| value as i64)
                 };
+                let trace = record.get("trace").and_then(|value| value.as_object());
+                let trace_source = trace
+                    .and_then(|trace| trace.get("source"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string);
+                let trace_ns = trace
+                    .and_then(|trace| trace.get("time_ns"))
+                    .and_then(|value| value.as_u64());
                 combined_data
                     .entry(source_id.clone())
                     .or_default()
                     .push(LogEntry {
                         source_id: Some(source_id),
                         sequence: record.get("sequence").and_then(|value| value.as_u64()),
+                        session_id: record
+                            .get("session_id")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string),
+                        record_ordinal: None,
+                        original_bytes: None,
                         ts: record
                             .get("timestamp")
                             .or_else(|| record.get("absTs"))
@@ -209,9 +256,43 @@ impl SessionExporter {
                             .get("timestamp_domain")
                             .and_then(|value| value.as_str())
                             .map(str::to_string),
+                        level: record
+                            .get("level")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string),
+                        trace_source,
+                        trace_ns,
                     });
             }
             log_data = combined_data;
+        } else {
+            for (source_name, log_path_str) in &self.source_files {
+                let log_path = Path::new(log_path_str);
+                if !log_path.exists() {
+                    continue;
+                }
+                let content = std::fs::read_to_string(log_path)
+                    .with_context(|| format!("read source log {}", log_path.display()))?;
+                let entries = parse_log_file(
+                    &content,
+                    Some(source_name.as_str()),
+                    self.source_labels.get(source_name).map(|s| s.as_str()),
+                );
+                log_data.insert(source_name.clone(), entries);
+            }
+        }
+
+        // Assign local identities before cloning records from legacy logs.
+        let mut sources = log_data.iter_mut().collect::<Vec<_>>();
+        sources.sort_unstable_by_key(|(name, _)| *name);
+        for (ordinal, entry) in sources
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .enumerate()
+        {
+            if entry.sequence.is_none() {
+                entry.record_ordinal = Some(ordinal);
+            }
         }
 
         // Build presentation-only merge panes from original source entries.
@@ -226,7 +307,11 @@ impl SessionExporter {
                     .unwrap_or(member);
                 if let Some(member_entries) = log_data.get(member) {
                     entries.extend(member_entries.iter().cloned().map(|mut entry| {
-                        entry.text = format!("{label}: {}", entry.text);
+                        entry.original_bytes.get_or_insert(entry.text.len());
+                        // Capture records stay unlabelled so the viewer can hide them.
+                        if !entry.text.starts_with(crate::parsers::CAPTURE_LINE_PREFIX) {
+                            entry.text = format!("{label}: {}", entry.text);
+                        }
                         entry
                     }));
                 }
@@ -244,6 +329,23 @@ impl SessionExporter {
         let effective_first_log_at =
             enrich_timestamps(&mut log_data, &self.timestamp_mode, &self.first_log_at);
 
+        // Timeline views from the session manifest, embedded in the report config.
+        let timelines_json = match &self.trace_dir {
+            Some(dir) => std::fs::read_to_string(dir.join("manifest.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|manifest| manifest.get("timelines").cloned())
+                .unwrap_or_else(|| json!([])),
+            None => json!([]),
+        };
+        let timeline_ids: std::collections::HashSet<String> = timelines_json
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|timeline| timeline.get("id").and_then(|id| id.as_str()))
+            .map(str::to_string)
+            .collect();
+
         // Build pane list and labels.
         let mut all_pane_ids: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -252,6 +354,9 @@ impl SessionExporter {
             if let Some(panes) = tab.get("panes").and_then(|p| p.as_array()) {
                 for pane_id_val in panes {
                     if let Some(pane_id) = pane_id_val.as_str() {
+                        if timeline_ids.contains(pane_id) {
+                            continue;
+                        }
                         if seen.insert(pane_id.to_string()) {
                             all_pane_ids.push(pane_id.to_string());
                         }
@@ -278,6 +383,17 @@ impl SessionExporter {
         let plugin_scripts_json = serde_json::to_string(&self.plugin_scripts)?;
         let markers_json = serde_json::to_string(&self.markers)?;
         let merges_json = serde_json::to_string(&self.merges)?;
+        let source_levels_js = match &self.source_levels {
+            Some(levels) => format!(
+                "window.__embedLogSourceLevels = {};\n",
+                serde_json::to_string(levels)?
+            ),
+            None => String::new(),
+        };
+        let timelines_js = format!(
+            "window.__embedLogTimelines = {};\n",
+            serde_json::to_string(&timelines_json)?
+        );
 
         // Build static profile.
         let static_profile = json!({
@@ -309,6 +425,8 @@ impl SessionExporter {
              window.__embedLogPanePlugins = {pane_plugins_json};\n\
              window.__embedLogPluginScripts = {plugin_scripts_json};\n\
              window.__embedLogMerges = {merges_json};\n\
+             {timelines_js}\
+             {source_levels_js}\
              window.__embedLogInitialPanePluginUiState = {{}};\n\
              window.__embedLogInitialThemeState = {{\"mode\":\"light\",\"lightKey\":\"whitesand\",\"darkKey\":\"one-dark\"}};\n\
              window.__embedLogInitialTimestampMode = {tm};\n\
@@ -321,49 +439,65 @@ impl SessionExporter {
         // Build pane data tags (lazy mode).
         let mut pane_data_tags = String::new();
         for pane_id in &all_pane_ids {
-            let entries = log_data.get(pane_id);
-            let compact: Vec<serde_json::Value> = entries
-                .map(|es| {
-                    es.iter()
-                        .map(|e| {
-                            let mut meta = json!({});
-                            if let Some(ref abs_ts) = e.abs_ts {
-                                meta["absTs"] = json!(abs_ts);
-                            }
-                            if let Some(abs_num) = e.abs_num {
-                                meta["absNum"] = json!(abs_num);
-                            }
-                            if let Some(ref rel_ts) = e.rel_ts {
-                                meta["relTs"] = json!(rel_ts);
-                            }
-                            if let Some(rel_num) = e.rel_num {
-                                meta["relNum"] = json!(rel_num);
-                            }
-                            if let Some(time_domain) = &e.time_domain {
-                                meta["timeDomain"] = json!(time_domain);
-                            }
-                            if let Some(source_id) = &e.source_id {
-                                meta["sourceId"] = json!(source_id);
-                            }
-                            if let Some(sequence) = e.sequence {
-                                meta["sequence"] = json!(sequence);
-                            }
-                            let meta_val =
-                                if meta.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-                                    meta
-                                } else {
-                                    json!(null)
-                                };
-                            json!([e.ts, e.text, e.is_tx, meta_val])
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let compact_json = serde_json::to_string(&compact)?;
-            let escaped = compact_json.replace("</", "<\\/");
             pane_data_tags.push_str(&format!(
-                "<script type=\"application/json\" data-pane=\"{pane_id}\">{escaped}</script>\n"
+                "<script type=\"application/json\" data-pane=\"{}\">[",
+                html_escape(pane_id)
             ));
+            let compact = log_data.get(pane_id).into_iter().flatten().map(|e| {
+                let mut meta = json!({});
+                if let Some(ref abs_ts) = e.abs_ts {
+                    meta["absTs"] = json!(abs_ts);
+                }
+                if let Some(abs_num) = e.abs_num {
+                    meta["absNum"] = json!(abs_num);
+                }
+                if let Some(ref rel_ts) = e.rel_ts {
+                    meta["relTs"] = json!(rel_ts);
+                }
+                if let Some(rel_num) = e.rel_num {
+                    meta["relNum"] = json!(rel_num);
+                }
+                if let Some(time_domain) = &e.time_domain {
+                    meta["timeDomain"] = json!(time_domain);
+                }
+                if let Some(source_id) = &e.source_id {
+                    meta["sourceId"] = json!(source_id);
+                }
+                if let Some(sequence) = e.sequence {
+                    meta["sequence"] = json!(sequence);
+                }
+                if let Some(session_id) = &e.session_id {
+                    meta["sessionId"] = json!(session_id);
+                }
+                if let Some(ordinal) = e.record_ordinal {
+                    meta["recordOrdinal"] = json!(ordinal);
+                }
+                if let Some(bytes) = e.original_bytes {
+                    meta["originalBytes"] = json!(bytes);
+                }
+                if let Some(level) = &e.level {
+                    meta["level"] = json!(level);
+                }
+                if let Some(trace_source) = &e.trace_source {
+                    meta["traceSource"] = json!(trace_source);
+                }
+                if let Some(trace_ns) = e.trace_ns {
+                    meta["traceNs"] = json!(trace_ns);
+                }
+                let meta_val = if meta.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                    meta
+                } else {
+                    json!(null)
+                };
+                json!([e.ts, e.text, e.is_tx, meta_val])
+            });
+            for (index, entry) in compact.enumerate() {
+                if index > 0 {
+                    pane_data_tags.push(',');
+                }
+                pane_data_tags.push_str(&serde_json::to_string(&entry)?.replace("</", "<\\/"));
+            }
+            pane_data_tags.push_str("]</script>\n");
         }
 
         // Build bootstrap script.
@@ -371,6 +505,9 @@ impl SessionExporter {
             "(function () {{\n\
              \"use strict\";\n\
              window.wsSend = function () {{}};\n\
+             if (typeof rebuildLayout === \"function\") {{\n\
+                 rebuildLayout();\n\
+             }}\n\
              if (typeof hydratePanesFromJson === \"function\") {{\n\
                  hydratePanesFromJson();\n\
              }}\n\
@@ -399,10 +536,13 @@ impl SessionExporter {
             "renderToolbar.js",
             "pluginRuntime.js",
             "state.js",
+            "windowSpace.js",
             "themes.js",
             "settings.js",
             "fontsize.js",
             "ansi.js",
+            "levels.js",
+            "search.js",
             "timeSync.js",
             "lines.js",
             "tabs.js",
@@ -413,6 +553,11 @@ impl SessionExporter {
             "selection.js",
             "tsparse.js",
             "import.js",
+            "traceData.js",
+            "traceConfig.js",
+            "timeline.js",
+            "tracePanels.js",
+            "trace.js",
         ];
         let mut js_blocks = String::new();
         for &filename in &js_files {
@@ -461,55 +606,66 @@ impl SessionExporter {
             .join(" + ");
         let safe_title = html_escape(&title);
 
-        // Assemble HTML.
-        let mut html = String::with_capacity(
-            css.len() + js_blocks.len() + config_js.len() + pane_data_tags.len() + 8192,
-        );
-        html.push_str("<!DOCTYPE html>\n");
-        html.push_str("<html lang=\"en\" data-theme=\"whitesand\">\n");
-        html.push_str("<head>\n");
-        html.push_str("<meta charset=\"UTF-8\">\n");
-        html.push_str(&format!("<title>embed-log — {safe_title}</title>\n"));
-        html.push_str("<style>");
-        html.push_str(&css);
-        html.push_str("</style>\n");
-        html.push_str("</head>\n");
-        html.push_str("<body>\n\n");
+        // Prepare trace tags before the report is written.
+        if !self.max_trace_mb.is_finite() || self.max_trace_mb < 0.0 {
+            anyhow::bail!("max-trace-mb must be a non-negative number");
+        }
+        let temp_dir = self
+            .html_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        std::fs::create_dir_all(&temp_dir)?;
+        let trace_export = match &self.trace_dir {
+            Some(dir) => TraceExport::prepare(dir, &temp_dir, self.max_trace_mb)?,
+            None => TraceExport::empty(),
+        };
 
-        html.push_str(&render_toolbar());
-        html.push_str("\n\n");
+        // Assemble HTML directly into the temporary report so trace data streams without
+        // holding its compressed size in memory.
+        atomic_write_stream(&self.html_path, |out| {
+            out.write_all(b"<!DOCTYPE html>\n")?;
+            out.write_all(b"<html lang=\"en\" data-theme=\"whitesand\">\n")?;
+            out.write_all(b"<head>\n")?;
+            out.write_all(b"<meta charset=\"UTF-8\">\n")?;
+            writeln!(out, "<title>embed-log — {safe_title}</title>")?;
+            out.write_all(b"<style>")?;
+            out.write_all(css.as_bytes())?;
+            out.write_all(b"</style>\n")?;
+            out.write_all(b"</head>\n")?;
+            out.write_all(b"<body>\n\n")?;
 
-        html.push_str("<div id=\"download-raw-menu\">\n");
-        html.push_str("    <div class=\"download-raw-head\">Download raw logs</div>\n");
-        html.push_str("    <div class=\"download-raw-body\">\n");
-        html.push_str("        <button id=\"btn-download-merged\" class=\"download-raw-opt\">Merged (.log) — all panes interleaved</button>\n");
-        html.push_str("        <button id=\"btn-download-split\" class=\"download-raw-opt\">Per pane (.log files) — one file per source</button>\n");
-        html.push_str("    </div>\n");
-        html.push_str("</div>\n\n");
+            out.write_all(render_toolbar().as_bytes())?;
+            out.write_all(b"\n\n")?;
 
-        html.push_str("<div id=\"tab-bar\"></div>\n\n");
-        html.push_str("<div id=\"container\">\n");
-        html.push_str(&tab_contents);
-        html.push_str("</div>\n\n");
+            out.write_all(b"<div id=\"download-raw-menu\">\n")?;
+            out.write_all(b"    <div class=\"download-raw-head\">Download raw logs</div>\n")?;
+            out.write_all(b"    <div class=\"download-raw-body\">\n")?;
+            out.write_all("        <button id=\"btn-download-merged\" class=\"download-raw-opt\">Merged (.log) — all panes interleaved</button>\n".as_bytes())?;
+            out.write_all("        <button id=\"btn-download-split\" class=\"download-raw-opt\">Per pane (.log files) — one file per source</button>\n".as_bytes())?;
+            out.write_all(b"    </div>\n")?;
+            out.write_all(b"</div>\n\n")?;
 
-        html.push_str("<script>");
-        html.push_str(&config_js);
-        html.push_str("</script>\n");
-        html.push_str(&pane_data_tags);
-        html.push_str(&js_blocks);
-        html.push_str("<script>");
-        html.push_str(&bootstrap_js);
-        html.push_str("</script>\n");
+            out.write_all(b"<div id=\"tab-bar\"></div>\n\n")?;
+            out.write_all(b"<div id=\"container\">\n")?;
+            out.write_all(tab_contents.as_bytes())?;
+            out.write_all(b"</div>\n\n")?;
 
-        html.push_str("</body>\n");
-        html.push_str("</html>\n");
+            out.write_all(b"<script>")?;
+            out.write_all(config_js.as_bytes())?;
+            out.write_all(b"</script>\n")?;
+            out.write_all(pane_data_tags.as_bytes())?;
+            trace_export.write_tags(out)?;
+            out.write_all(js_blocks.as_bytes())?;
+            out.write_all(b"<script>")?;
+            out.write_all(bootstrap_js.as_bytes())?;
+            out.write_all(b"</script>\n")?;
 
-        anyhow::ensure!(
-            html.starts_with("<!DOCTYPE html>") && html.ends_with("</html>\n"),
-            "generated session HTML is incomplete"
-        );
-        atomic_write(&self.html_path, html.as_bytes())
-            .with_context(|| format!("write session HTML {}", self.html_path.display()))?;
+            out.write_all(b"</body>\n")?;
+            out.write_all(b"</html>\n")?;
+            Ok(())
+        })
+        .with_context(|| format!("write session HTML {}", self.html_path.display()))?;
         info!("session HTML exported: {}", self.html_path.display());
         Ok(())
     }
@@ -648,13 +804,13 @@ fn render_toolbar() -> String {
         "<div id=\"toolbar\">",
         "    <div class=\"toolbar-group toolbar-left\">",
         "        <span class=\"app-name\">embed-log</span>",
-        "        <button id=\"btn-unwrap\" title=\"Unwrap multi-pane tabs into single-pane tabs\">Unwrap</button>",
+        "        <button id=\"btn-unwrap\" title=\"Show every pane of multi-pane tabs as a separate tab\" aria-pressed=\"false\">Split tabs</button>",
         "        <button id=\"btn-timestamp-mode\" title=\"Switch timestamps\">Absolute</button>",
         "        <div class=\"sep\"></div>",
         "        <button id=\"btn-theme\" title=\"Toggle light / dark theme\">&#x1F319;</button>",
         "    </div>",
-        "    <button id=\"btn-jump-all\" class=\"btn-live\" title=\"Jump every pane to its latest line and keep tab switches live (Shift+L)\">Live</button>",
         "    <div class=\"toolbar-group toolbar-right\">",
+        "        <button id=\"btn-jump-all\" class=\"btn-live\" title=\"Jump every pane to its latest line and keep tab switches live (Shift+L)\">Live</button>",
         "        <div id=\"toolbar-stats\" class=\"toolbar-stats\"></div>",
         "        <div id=\"marker-nav\" class=\"marker-nav\" style=\"display:none\">",
         "            <button id=\"marker-nav-prev\" title=\"Previous marker\">&#x25C0;</button>",
@@ -674,18 +830,10 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn read_complete_jsonl(path: &Path) -> Result<String> {
-    let mut bytes =
-        std::fs::read(path).with_context(|| format!("read combined JSONL {}", path.display()))?;
-    let complete_len = bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |idx| idx + 1);
-    bytes.truncate(complete_len);
-    String::from_utf8(bytes).context("combined JSONL is not UTF-8")
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+fn atomic_write_stream<F>(path: &Path, write: F) -> Result<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+{
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let file_name = path
@@ -696,13 +844,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp_path = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
 
     let result = (|| -> Result<()> {
-        let mut temp = OpenOptions::new()
+        let temp = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temp_path)
             .with_context(|| format!("create temporary export {}", temp_path.display()))?;
-        temp.write_all(bytes)?;
+        let mut writer = BufWriter::new(temp);
+        write(&mut writer)?;
+        writer.flush()?;
+        let temp = writer.into_inner().map_err(|error| error.into_error())?;
         temp.sync_all()?;
+        drop(temp);
         std::fs::rename(&temp_path, path).with_context(|| {
             format!(
                 "publish temporary export {} as {}",
@@ -756,6 +908,12 @@ mod tests {
             "{\"sequence\":1,\"source_id\":\"DUT\",\"message\":\"COMMITTED_LINE_7a1\"}\n{\"sequence\":2,\"source_id\":\"DUT\",\"message\":\"UNCOMMITTED_TAIL_9f2",
         )
         .unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&combined)
+            .unwrap()
+            .write_all(&[0xff])
+            .unwrap();
         let html_path = dir.join("session.html");
         SessionExporter::new(
             html_path.clone(),
@@ -772,6 +930,109 @@ mod tests {
         let html = std::fs::read_to_string(html_path).unwrap();
         assert!(html.contains("COMMITTED_LINE_7a1"));
         assert!(!html.contains("UNCOMMITTED_TAIL_9f2"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_keeps_record_levels_and_embeds_level_definitions() {
+        let dir = std::env::temp_dir().join(format!(
+            "embed-log-export-levels-{}-{}",
+            std::process::id(),
+            EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let combined = dir.join("combined.jsonl");
+        std::fs::write(
+            &combined,
+            format!(
+                "{}\n{}\n",
+                json!({"sequence":1,"source_id":"DUT","message":"<dbg> a","level":"dbg"}),
+                json!({"sequence":2,"source_id":"DUT","message":"shell"})
+            ),
+        )
+        .unwrap();
+        let html_path = dir.join("session.html");
+        let levels = json!({"DUT": crate::levels::profile_summary(&crate::levels::builtin_zephyr_profile())});
+        SessionExporter::new(
+            html_path.clone(),
+            HashMap::new(),
+            vec![json!({"label":"Main","panes":["DUT","ALL"]})],
+            HashMap::new(),
+            PathBuf::from("frontend"),
+            "absolute".to_string(),
+            None,
+        )
+        .with_combined_file(combined)
+        .with_merges(json!([{"name":"ALL","of":["DUT"]}]))
+        .with_source_levels(levels.clone())
+        .export()
+        .unwrap();
+        let html = std::fs::read_to_string(html_path).unwrap();
+        assert!(html.contains(&format!("window.__embedLogSourceLevels = {levels};")));
+        let data =
+            Regex::new(r#"<script type="application/json" data-pane="(DUT|ALL)">(.*?)</script>"#)
+                .unwrap();
+        for capture in data.captures_iter(&html) {
+            let rows: serde_json::Value = serde_json::from_str(&capture[2]).unwrap();
+            assert_eq!(rows[0][3]["level"], "dbg", "{}", &capture[1]);
+            assert!(rows[1][3].get("level").is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn canonical_export_skips_source_logs_and_preserves_compact_merge_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "embed-log-export-canonical-{}-{}",
+            std::process::id(),
+            EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("DUT.log");
+        std::fs::write(&source, [0xff]).unwrap();
+        let combined = dir.join("combined.jsonl");
+        let message = "CANONICAL_ONLY </script><img src=x>\nnext line";
+        std::fs::write(
+            &combined,
+            format!(
+                "{}\n",
+                json!({"sequence":1,"source_id":"DUT","message":message})
+            ),
+        )
+        .unwrap();
+        let html_path = dir.join("session.html");
+        SessionExporter::new(
+            html_path.clone(),
+            HashMap::from([("DUT".to_string(), source.display().to_string())]),
+            vec![json!({"label":"Main","panes":["DUT","ALL","EMPTY"]})],
+            HashMap::from([("DUT".to_string(), "Device".to_string())]),
+            PathBuf::from("frontend"),
+            "absolute".to_string(),
+            None,
+        )
+        .with_combined_file(combined)
+        .with_merges(json!([{"name":"ALL","of":["DUT"]}]))
+        .export()
+        .unwrap();
+        let html = std::fs::read_to_string(html_path).unwrap();
+        let data = Regex::new(
+            r#"<script type="application/json" data-pane="(DUT|ALL|EMPTY)">(.*?)</script>"#,
+        )
+        .unwrap();
+        let panes: HashMap<_, serde_json::Value> = data
+            .captures_iter(&html)
+            .map(|capture| {
+                (
+                    capture[1].to_string(),
+                    serde_json::from_str(&capture[2]).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(panes["DUT"][0][1], message);
+        assert_eq!(panes["ALL"][0][1], format!("Device: {message}"));
+        assert_eq!(panes["ALL"][0][3]["sourceId"], "DUT");
+        assert_eq!(panes["ALL"][0][3]["sequence"], 1);
+        assert_eq!(panes["EMPTY"], json!([]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

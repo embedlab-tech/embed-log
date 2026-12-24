@@ -1,8 +1,13 @@
 import {
-    state, TABS, PANES, buildTimestampInfo, applyTimestampModeToLine,
+    state, TABS, PANES, PANE_LABELS, buildTimestampInfo, applyTimestampModeToLine,
     lineHasTimestampMode, noteRelativeTimestampCandidate,
 } from './state.js';
-import { parseAnsi } from './ansi.js';
+import { parseAnsi, isErasedConsoleLine } from './ansi.js';
+import { PhraseSearch, markPhraseMatches } from './search.js';
+import {
+    entryLevel, hasLevelProfile, isEntryVisible, levelClass, levelColor, levelFilterVersion,
+    levelPredicate,
+} from './levels.js';
 import { analyzeLinePlugins, getLinePluginTooltip, getConfiguredPanePlugins, getPanePluginSettings, setPanePluginSetting } from './pluginRuntime.js';
 import { isEditableTarget, isComposingEvent } from './keyboard.js';
 import { findNearestCandidate, resolveSyncAnchor } from './timeSync.js';
@@ -17,6 +22,7 @@ const OVERSCAN = 60;
 
 // paneId → virtual render controller for spacer/window geometry and raw-index DOM cache
 const _virtualPanes = new Map();
+const _renderedLineContent = new WeakMap();
 // paneId → boolean — rAF debounce guard for scroll-triggered window shifts
 const _pendingRaf = new Map();
 // paneId → running UTF-8 byte total for stats display
@@ -58,9 +64,16 @@ export function buildStoredLine(paneId, ts, rawText, isTx, meta = null) {
         serverLineIdx: Number.isFinite(lineMeta.lineIdx) ? lineMeta.lineIdx : null,
         sequence: Number.isFinite(lineMeta.sequence) ? lineMeta.sequence : null,
         sessionId: lineMeta.sessionId || null,
+        sourceId: lineMeta.sourceId || null,
+        traceSource: typeof lineMeta.traceSource === "string" && lineMeta.traceSource ? lineMeta.traceSource : null,
+        traceNs: Number.isFinite(lineMeta.traceNs) ? lineMeta.traceNs : null,
+        originalBytes: lineMeta.originalBytes,
+        recordOrdinal: lineMeta.recordOrdinal,
+        level: typeof lineMeta.level === "string" && lineMeta.level ? lineMeta.level : null,
         html,
         rawText,
         isTx,
+        transientConsoleRedraw: !isTx && isErasedConsoleLine(rawText),
         pluginData: null,
         pluginFilterText: "",
         pluginClassNames: [],
@@ -86,12 +99,22 @@ export function _lineClass(line, idx, paneId) {
         : "";
     return "log-line"
         + (line.isTx ? " tx-line" : "")
-        + _lineTagClass(line.html)
+        + _lineLevelClass(line, paneId)
         + pluginClasses
         + (state.selected[paneId].has(idx) ? " selected" : "");
 }
 
-export function matchesFilter(line, rx) {
+// Lines with a detected level use its class; sources without a level profile
+// (`levels: off`) keep the legacy tag-based coloring.
+function _lineLevelClass(line, paneId) {
+    const level = entryLevel(line);
+    if (level) return levelClass(level);
+    return hasLevelProfile(line, paneId) ? "" : _lineTagClass(line.html);
+}
+
+export function matchesFilter(line, rx, paneId = null) {
+    if (!line.isTx && (line.transientConsoleRedraw ?? isErasedConsoleLine(line.rawText))) return false;
+    if (paneId && !isEntryVisible(paneId, line)) return false;
     if (!rx) return true;
     const rendered = line.pluginInlineText || line.html.replace(/<[^>]+>/g, "");
     const rawText = typeof line.rawText === "string" ? line.rawText : "";
@@ -299,6 +322,7 @@ export function hidePluginOverlays() {
 window.__embedLogHidePluginOverlays = hidePluginOverlays;
 export function applyLineDom(div, line, paneId, idx, filterRx) {
     div.className = _lineClass(line, idx, paneId);
+    div.style.color = levelColor(line, paneId);
     const tooltip = getLinePluginTooltip(line);
     if (tooltip) {
         div.dataset.pluginTooltip = tooltip;
@@ -319,13 +343,25 @@ export function applyLineDom(div, line, paneId, idx, filterRx) {
     } else {
         delete div.dataset.markerTooltip;
     }
-    if (!matchesFilter(line, filterRx)) {
+    if (!matchesFilter(line, filterRx, paneId)) {
         div.style.display = "none";
         div.innerHTML = "";
+        _renderedLineContent.delete(div);
         return;
     }
     div.style.display = "";
-    div.innerHTML = buildLineHtml(line, state.showTs, filterRx);
+    const html = buildLineHtml(line, state.showTs, filterRx);
+    const search = state.searches[paneId];
+    const phrase = search?.phrase || "";
+    const active = search?.matches[search.cursor];
+    const activeStart = active?.row === idx ? active.start : null;
+    const previous = _renderedLineContent.get(div);
+    // Replacing unchanged text nodes destroys the browser's native selection.
+    if (previous?.html !== html || previous?.phrase !== phrase || previous?.activeStart !== activeStart) {
+        div.innerHTML = html;
+        if (phrase) markPhraseMatches(div, phrase, activeStart);
+        _renderedLineContent.set(div, { html, phrase, activeStart });
+    }
 }
 
 
@@ -366,9 +402,20 @@ function _getVirtual(paneId) {
         firstRendered: -1,
         lastRendered: -1,
         rowHeight: 0,
+        // Measured wrapped heights by raw index (0 = not measured yet).
+        heights: new Float32Array(0),
+        // Prefix sums of wrapped row heights: offsets[i] is the top of ordinal i.
+        // Only entries 0..offsetsCount are valid; the buffer grows geometrically.
+        offsets: null,
+        offsetsCount: 0,
+        offsetsDirtyFrom: 0,
+        offsetsProjection: null,
+        offsetsRowHeight: 0,
         visibleIndices: null,
+        projectionRows: null,
         projectionFilter: undefined,
         projectionSourceLen: -1,
+        pendingOrdinal: null,
     };
     _virtualPanes.set(paneId, vp);
     return vp;
@@ -378,30 +425,59 @@ function _measureRowHeight(paneId) {
     const vp = _getVirtual(paneId);
     if (!vp) return 20;
     if (vp.rowHeight > 0) return vp.rowHeight;
-    for (const el of vp.rendered.values()) {
-        if (el.offsetHeight > 0) {
-            vp.rowHeight = el.offsetHeight;
-            return vp.rowHeight;
-        }
+    vp.heights = new Float32Array(0);
+    vp.offsets = null;
+    vp.offsetsDirtyFrom = 0;
+    const div = document.createElement("div");
+    div.className = "log-line";
+    div.style.position = "absolute";
+    div.style.visibility = "hidden";
+    div.textContent = "M";
+    vp.windowEl.appendChild(div);
+    vp.rowHeight = div.offsetHeight || 20;
+    div.remove();
+    return vp.rowHeight;
+}
+
+function _updateRowOffsets(paneId, vp, count) {
+    if (!state.wrap[paneId]) { vp.offsets = null; return; }
+    const visible = _getVisibleIndices(paneId, vp);
+    // Recompute only the suffix that can have changed: appends keep the same
+    // projection array (extended in place), so earlier prefix sums stay valid.
+    // A new projection (filter, prepend, clear) or row height restarts at 0.
+    let from = Math.min(vp.offsetsDirtyFrom, vp.offsetsCount);
+    if (!vp.offsets || vp.offsetsProjection !== visible || vp.offsetsRowHeight !== vp.rowHeight
+        || count < vp.offsetsCount) {
+        from = 0;
     }
-    const lines = state.rawLines[paneId];
-    if (lines && lines.length > 0) {
-        const entry = lines[0];
-        const line = _isRawTuple(entry) ? getLine(paneId, 0) : entry;
-        if (line) {
-            const div = document.createElement("div");
-            div.className = "log-line";
-            div.style.position = "absolute";
-            div.style.visibility = "hidden";
-            div.innerHTML = buildLineHtml(line, state.showTs, null);
-            vp.windowEl.appendChild(div);
-            vp.rowHeight = div.offsetHeight || 20;
-            vp.windowEl.removeChild(div);
-            return vp.rowHeight;
-        }
+    if (!vp.offsets || vp.offsets.length < count + 1) {
+        const grown = new Float64Array(Math.max(count + 1, (vp.offsets?.length || 0) * 2, 1024));
+        if (vp.offsets && from > 0) grown.set(vp.offsets.subarray(0, from + 1));
+        vp.offsets = grown;
     }
-    vp.rowHeight = 20;
-    return 20;
+    if (from === 0) vp.offsets[0] = 0;
+    for (let ordinal = from; ordinal < count; ordinal++) {
+        vp.offsets[ordinal + 1] = vp.offsets[ordinal] + (vp.heights[visible[ordinal]] || vp.rowHeight);
+    }
+    vp.offsetsCount = count;
+    vp.offsetsDirtyFrom = Infinity;
+    vp.offsetsProjection = visible;
+    vp.offsetsRowHeight = vp.rowHeight;
+}
+
+function _rowTop(vp, ordinal) {
+    return vp.offsets ? vp.offsets[ordinal] : ordinal * vp.rowHeight;
+}
+
+function _ordinalAtOffset(vp, offset, count) {
+    if (!vp.offsets) return Math.max(0, Math.min(count - 1, Math.floor(offset / vp.rowHeight)));
+    let lo = 0, hi = Math.min(count, vp.offsetsCount);
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (vp.offsets[mid] <= offset) lo = mid;
+        else hi = mid - 1;
+    }
+    return Math.min(count - 1, lo);
 }
 
 function _isRawTuple(entry) {
@@ -481,43 +557,60 @@ function _getNumTs(entry, paneId = null, idx = -1) {
     return entry.numTs;
 }
 
+// Existing rows may change without replacing the backing array.
+export function invalidatePaneFilterProjection(paneId) {
+    const vp = _virtualPanes.get(paneId);
+    if (vp?.projectionFilter) vp.projectionRows = null;
+}
+
 function _getVisibleIndices(paneId, vp) {
     const lines = state.rawLines[paneId] || [];
     const rx = state.filters[paneId] || null;
-    if (!rx) {
-        vp.visibleIndices = null;
-        vp.projectionFilter = null;
-        vp.projectionSourceLen = lines.length;
-        return null;
-    }
-    if (vp.projectionFilter === rx && vp.projectionSourceLen === lines.length && Array.isArray(vp.visibleIndices)) {
+    const levelVersion = levelFilterVersion(paneId);
+    const sameProjection = vp.projectionRows === lines && vp.projectionFilter === rx
+        && vp.projectionLevel === levelVersion && Array.isArray(vp.visibleIndices);
+    // Preserve raw rows/indices for export, selection and debugging, but don't
+    // allocate visual rows for terminal text erased before the next record or
+    // for levels hidden in this pane. Extend the projection on append instead
+    // of rescanning the entire session, with or without a regex filter: a row's
+    // visibility depends only on the row itself.
+    if (sameProjection && vp.projectionSourceLen === lines.length) {
         return vp.visibleIndices;
     }
-    const indices = [];
-    for (let rawIndex = 0; rawIndex < lines.length; rawIndex++) {
-        const line = getLine(paneId, rawIndex);
-        if (line && matchesFilter(line, rx)) indices.push(rawIndex);
+    const extend = sameProjection && vp.projectionSourceLen <= lines.length;
+    const indices = extend ? vp.visibleIndices : [];
+    const levelVisible = levelPredicate(paneId);
+    for (let rawIndex = extend ? vp.projectionSourceLen : 0; rawIndex < lines.length; rawIndex++) {
+        if (!rx) {
+            const entry = lines[rawIndex];
+            const rawText = _isRawTuple(entry) ? entry[1] : entry.rawText;
+            const isTx = _isRawTuple(entry) ? entry[2] : entry.isTx;
+            if ((isTx || !isErasedConsoleLine(rawText)) && (!levelVisible || levelVisible(entry))) {
+                indices.push(rawIndex);
+            }
+        } else {
+            const line = getLine(paneId, rawIndex);
+            if (line && matchesFilter(line, rx, paneId)) indices.push(rawIndex);
+        }
     }
     vp.visibleIndices = indices;
+    vp.projectionRows = lines;
     vp.projectionFilter = rx;
+    vp.projectionLevel = levelVersion;
     vp.projectionSourceLen = lines.length;
     return indices;
 }
 
 function _visibleCount(paneId, vp) {
-    const lines = state.rawLines[paneId] || [];
-    const visible = _getVisibleIndices(paneId, vp);
-    return visible ? visible.length : lines.length;
+    return _getVisibleIndices(paneId, vp).length;
 }
 
 function _rawIndexAt(paneId, vp, ordinal) {
-    const visible = _getVisibleIndices(paneId, vp);
-    return visible ? visible[ordinal] : ordinal;
+    return _getVisibleIndices(paneId, vp)[ordinal];
 }
 
 function _ordinalForRawIndex(paneId, vp, rawIndex) {
     const visible = _getVisibleIndices(paneId, vp);
-    if (!visible) return rawIndex;
     let lo = 0, hi = visible.length;
     while (lo < hi) {
         const mid = (lo + hi) >> 1;
@@ -531,8 +624,7 @@ function _markerAt(paneId, idx, line = null) {
     const markers = state.markers[paneId];
     if (!markers) return null;
     for (const m of markers) {
-        const end = m.endIdx ?? m.lineIdx;
-        if (idx >= m.lineIdx && idx <= end) return m;
+        if (markerCoversRow(paneId, m, idx)) return m;
     }
     return null;
 }
@@ -651,6 +743,7 @@ export function rerenderRenderedLines(paneId) {
 }
 
 function _renderVirtualWindow(paneId, { targetIdx, forceAtBottom } = {}) {
+    updatePaneSearch(paneId);
     const vp = _getVirtual(paneId);
     if (!vp) return;
     const lines = state.rawLines[paneId];
@@ -688,7 +781,9 @@ function _renderVirtualWindow(paneId, { targetIdx, forceAtBottom } = {}) {
     targetIdx = Math.max(0, Math.min(lines.length - 1, targetIdx));
 
     const rowH = _measureRowHeight(paneId);
-    const totalH = totalCount * rowH;
+    _updateRowOffsets(paneId, vp, totalCount);
+    const anchorOrdinal = _ordinalAtOffset(vp, logEl.scrollTop, totalCount);
+    const anchorOffset = logEl.scrollTop - _rowTop(vp, anchorOrdinal);
     const viewH = logEl.clientHeight || rowH;
     const viewportCount = Math.max(1, Math.ceil(viewH / rowH));
     const targetOrdinal = forceAtBottom
@@ -714,8 +809,6 @@ function _renderVirtualWindow(paneId, { targetIdx, forceAtBottom } = {}) {
     vp.firstOrdinal = firstOrdinal;
     vp.lastOrdinal = lastOrdinal;
 
-    vp.spacerEl.style.height = totalH + "px";
-
     const rx = state.filters[paneId];
     const keepRaw = new Set();
     for (let ordinal = firstOrdinal; ordinal <= lastOrdinal; ordinal++) {
@@ -737,28 +830,46 @@ function _renderVirtualWindow(paneId, { targetIdx, forceAtBottom } = {}) {
 
     _ensureRange(paneId, firstOrdinal, lastOrdinal, rx, rowH);
     _pruneToRawSet(paneId, keepRaw);
+    if (!wrapped) {
+        // Keep short rows clickable across the widest observed line, even after it is virtualized away.
+        const width = Math.max(0, ...Array.from(vp.rendered.values(), el => el.offsetWidth));
+        if (width > logEl.clientWidth) vp.windowEl.style.setProperty('--log-width', `${width}px`);
+    }
 
-    // Wrapped rows can span multiple visual lines, so the fixed `ordinal * rowH`
-    // layout above would overlap the next row. Re-stack the rendered window
-    // using each row's actual measured height instead. Rows outside this
-    // window still assume rowH for the spacer/scroll math (an approximation,
-    // same tradeoff virtualized lists with variable row height typically make).
+    // Share measured offsets between row positioning, scroll lookup and the spacer.
     if (wrapped) {
-        let top = firstOrdinal * rowH;
+        for (let ordinal = firstOrdinal; ordinal <= lastOrdinal; ordinal++) {
+            const rawIndex = _rawIndexAt(paneId, vp, ordinal);
+            const el = rawIndex !== undefined ? vp.rendered.get(rawIndex) : null;
+            if (!el) continue;
+            const height = el.offsetHeight || rowH;
+            if ((vp.heights[rawIndex] || rowH) !== height) {
+                vp.offsetsDirtyFrom = Math.min(vp.offsetsDirtyFrom, ordinal);
+            }
+            if (rawIndex >= vp.heights.length) {
+                const grown = new Float32Array(Math.max(rawIndex + 1, vp.heights.length * 2, 1024));
+                grown.set(vp.heights);
+                vp.heights = grown;
+            }
+            vp.heights[rawIndex] = height;
+        }
+        _updateRowOffsets(paneId, vp, totalCount);
         for (let ordinal = firstOrdinal; ordinal <= lastOrdinal; ordinal++) {
             const rawIndex = _rawIndexAt(paneId, vp, ordinal);
             const el = rawIndex !== undefined ? vp.rendered.get(rawIndex) : null;
             if (!el) continue;
             el.style.position = "absolute";
-            el.style.top = top + "px";
+            el.style.top = _rowTop(vp, ordinal) + "px";
             el.style.left = "0";
             el.style.right = "0";
-            top += el.offsetHeight || rowH;
         }
     }
 
+    vp.spacerEl.style.height = _rowTop(vp, totalCount) + "px";
     if (forceAtBottom) {
         logEl.scrollTop = logEl.scrollHeight;
+    } else if (wrapped) {
+        logEl.scrollTop = _rowTop(vp, anchorOrdinal) + anchorOffset;
     }
 
     state.atBottom[paneId] = forceAtBottom || (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40);
@@ -769,12 +880,27 @@ function _renderVirtualWindow(paneId, { targetIdx, forceAtBottom } = {}) {
 // Stats (line count + UTF-8 byte count per pane; toolbar total)
 // ---------------------------------------------------------------------------
 
-const _textEncoder = new TextEncoder();
-
-function _byteSize(text) {
+/**
+ * UTF-8 length of a string without encoding it. Pane statistics count every
+ * received line, and TextEncoder allocated a buffer per line.
+ */
+export function utf8ByteLength(text) {
     if (!text) return 0;
-    return _textEncoder.encode(text).length;
+    let bytes = text.length;
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code < 0x80) continue;
+        if (code < 0x800) bytes += 1;
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length
+            && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+            bytes += 2; // surrogate pair: 2 UTF-16 units, 4 UTF-8 bytes
+            i++;
+        } else bytes += 2; // other BMP characters (lone surrogates encode as U+FFFD)
+    }
+    return bytes;
 }
+
+const _byteSize = utf8ByteLength;
 
 function _formatInt(n) {
     return n.toLocaleString("en-US");
@@ -799,35 +925,107 @@ function _updatePaneStats(paneId) {
         : "";
 }
 
+// Per scope, map each numeric record identity to its loaded-copy count.
+const _recordsBySession = new Map();
+const _ordinalScope = Symbol('export-local record ordinals');
+const _unidentified = new Map(); // paneId -> totals for rows without identity
+let _totalLines = 0;
+let _totalBytes = 0;
+
 function _updateToolbarStats() {
     const el = document.getElementById("toolbar-stats");
-    if (!el) return;
-    let totalLines = 0;
-    let totalBytes = 0;
-    for (const paneId of PANES) {
-        const lines = state.rawLines[paneId];
-        if (!lines) continue;
-        totalLines += lines.length;
-        totalBytes += _paneBytes.get(paneId) || 0;
+    if (el) el.textContent = _totalLines ? `· ${_formatStatsText(_totalLines, _totalBytes)}` : "";
+}
+
+export function originalRecordBytes(paneId, text, meta, bytes, isMerge) {
+    if (Number.isFinite(meta?.originalBytes)) return meta.originalBytes;
+    bytes ??= _byteSize(text);
+    isMerge ??= window.__embedLogMerges?.some(merge => merge?.name === paneId);
+    // Older exports may have a display prefix but no original byte length.
+    if (isMerge && meta?.sourceId) {
+        const prefix = `${PANE_LABELS[meta.sourceId] || meta.sourceId}: `;
+        if (text.startsWith(prefix)) return bytes - _byteSize(prefix);
     }
-    el.textContent = totalLines
-        ? `· ${_formatStatsText(totalLines, totalBytes)}`
-        : "";
+    return bytes;
+}
+
+function _adjustRecord(paneId, text, meta, delta, isMerge, bytes) {
+    const hasSequence = Number.isFinite(meta?.sequence);
+    const key = hasSequence ? meta.sequence : meta?.recordOrdinal;
+    if (!Number.isFinite(key)) return false;
+    const scope = hasSequence ? (meta.sessionId || '') : _ordinalScope;
+    let records = _recordsBySession.get(scope);
+    const refs = records?.get(key) || 0;
+    if (refs === 0) {
+        if (delta < 0) return true;
+        if (!records) _recordsBySession.set(scope, records = new Map());
+        records.set(key, 1);
+        _totalLines++;
+        _totalBytes += originalRecordBytes(paneId, text, meta, bytes, isMerge);
+    } else if (refs + delta === 0) {
+        records.delete(key);
+        if (!records.size) _recordsBySession.delete(scope);
+        _totalLines--;
+        _totalBytes -= originalRecordBytes(paneId, text, meta, bytes, isMerge);
+    } else {
+        records.set(key, refs + delta);
+    }
+    return true;
 }
 
 function _recordPaneBytes(paneId, newLines) {
-    if (!newLines || newLines.length === 0) return;
+    const isMerge = window.__embedLogMerges?.some(merge => merge?.name === paneId) ?? false;
+    const unidentified = _unidentified.get(paneId) || { lines: 0, bytes: 0 };
     let delta = 0;
     for (const line of newLines) {
-        // state.rawLines entries are [ts, rawText, isTx, meta]
-        delta += _byteSize(line && line[1]);
+        const text = (Array.isArray(line) ? line[1] : line?.rawText) || '';
+        const meta = Array.isArray(line) ? line[3] : line;
+        // A pane counts the record as logged, not the colour added for display. A merged
+        // pane shows a source prefix too and keeps counting what it renders.
+        const bytes = !isMerge && Number.isFinite(meta?.originalBytes) ? meta.originalBytes : _byteSize(text);
+        delta += bytes;
+        if (!_adjustRecord(paneId, text, meta, 1, isMerge, bytes)) {
+            const originalBytes = originalRecordBytes(paneId, text, meta, bytes, isMerge);
+            // shortcut: no identity means each copy counts, rather than guessing from text.
+            unidentified.lines++;
+            unidentified.bytes += originalBytes;
+            _totalLines++;
+            _totalBytes += originalBytes;
+        }
     }
     _paneBytes.set(paneId, (_paneBytes.get(paneId) || 0) + delta);
+    if (unidentified.lines) _unidentified.set(paneId, unidentified);
 }
 
-function _resetPaneStats(paneId) {
-    _paneBytes.set(paneId, 0);
-    _updatePaneStats(paneId);
+function _removePaneStats(paneId) {
+    if (!_paneBytes.has(paneId)) return;
+    const isMerge = window.__embedLogMerges?.some(merge => merge?.name === paneId) ?? false;
+    for (const line of state.rawLines[paneId] || []) {
+        const text = (Array.isArray(line) ? line[1] : line?.rawText) || '';
+        const meta = Array.isArray(line) ? line[3] : line;
+        _adjustRecord(paneId, text, meta, -1, isMerge);
+    }
+    const unidentified = _unidentified.get(paneId);
+    if (unidentified) {
+        _totalLines -= unidentified.lines;
+        _totalBytes -= unidentified.bytes;
+        _unidentified.delete(paneId);
+    }
+    _paneBytes.delete(paneId);
+}
+
+export function resetAllLineStats() {
+    _recordsBySession.clear();
+    _unidentified.clear();
+    _paneBytes.clear();
+    _totalLines = _totalBytes = 0;
+    _updateToolbarStats();
+}
+
+export function hydratePaneRows(paneId, rows) {
+    _removePaneStats(paneId);
+    state.rawLines[paneId] = rows;
+    _recordPaneBytes(paneId, rows);
 }
 
 export function refreshStatsUi() {
@@ -851,10 +1049,16 @@ export function appendLineBatch(entries) {
 
     entries.forEach(({ paneId, ts, rawText, isTx, meta = null }) => {
         if (!state.rawLines[paneId]) return;
+        const previous = state.rawLines[paneId].at(-1);
+        const previousMeta = Array.isArray(previous) ? previous[3] : previous;
+        if (Number.isFinite(meta?.sequence) && Number.isFinite(previousMeta?.sequence)
+            && meta.sequence <= previousMeta.sequence
+            && (!meta.sessionId || !previousMeta.sessionId || meta.sessionId === previousMeta.sessionId)) return;
         noteRelativeTimestampCandidate(meta);
-        state.rawLines[paneId].push([ts, rawText, isTx, meta]);
+        const row = [ts, rawText, isTx, meta];
+        state.rawLines[paneId].push(row);
         if (!newByPane.has(paneId)) newByPane.set(paneId, []);
-        newByPane.get(paneId).push([ts, rawText, isTx, meta]);
+        newByPane.get(paneId).push(row);
         touched.add(paneId);
     });
 
@@ -875,7 +1079,7 @@ export function appendLineBatch(entries) {
         if (!state.atBottom[paneId]) state.behindLive[paneId] = true;
 
         const rowH = _measureRowHeight(paneId);
-        const midOrdinal = Math.max(0, Math.floor((logEl.scrollTop + logEl.clientHeight / 2) / rowH));
+        const midOrdinal = _ordinalAtOffset(vp, logEl.scrollTop + logEl.clientHeight / 2, _visibleCount(paneId, vp));
         const targetIdx = state.atBottom[paneId]
             ? lines.length - 1
             : (_rawIndexAt(paneId, vp, midOrdinal) ?? Math.min(lines.length - 1, midOrdinal));
@@ -890,6 +1094,54 @@ export function appendLineBatch(entries) {
         window.__embedLogUpdateTimestampModeUi?.();
         window.applyMarkers?.();
     }
+}
+
+export function updatePaneSearch(paneId) {
+    const search = state.searches[paneId];
+    if (!search) return;
+    // Count and navigate only rows the level filter shows.
+    search.update(state.rawLines[paneId] || [], levelPredicate(paneId), levelFilterVersion(paneId));
+    const bar = document.querySelector(`#pane-${paneId} .filter-bar`);
+    const counter = bar?.querySelector('.search-count');
+    if (counter) {
+        counter.textContent = state.streamGap ? 'Results incomplete' : search.loading ? 'Loading history…'
+            : (search.error ? 'History unavailable' : `${search.cursor + 1} / ${search.matches.length}`);
+        counter.title = state.streamGap ? 'Live updates were missed; Highlight cannot verify the full session.'
+            : search.error || 'Phrase occurrences in the session (case-insensitive)';
+    }
+    bar?.querySelectorAll('.search-controls button').forEach(button => {
+        button.disabled = state.streamGap || search.loading || !!search.error || !search.matches.length;
+    });
+}
+
+export function navigatePaneSearch(paneId, direction) {
+    const search = state.searches[paneId];
+    if (!search || state.streamGap || search.loading || search.error) return;
+    search.update(state.rawLines[paneId] || [], levelPredicate(paneId), levelFilterVersion(paneId));
+    const match = search.move(direction);
+    if (!match) return;
+    state.atBottom[paneId] = false;
+    _scrollPaneToRawIndex(paneId, match.row);
+    document.querySelector(`#log-${paneId} .search-current`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+export function prependPaneHistory(paneId, rows) {
+    if (!rows.length) return;
+    const current = state.rawLines[paneId] || [];
+    const logEl = document.getElementById('log-' + paneId);
+    const vp = _getVirtual(paneId);
+    const rowH = _measureRowHeight(paneId);
+    const target = vp && logEl ? (_rawIndexAt(paneId, vp, _ordinalAtOffset(vp, logEl.scrollTop, _visibleCount(paneId, vp))) || 0) : 0;
+    state.rawLines[paneId] = rows.concat(current);
+    state.selected[paneId] = new Set([...state.selected[paneId]].map(index => index + rows.length));
+    if (Number.isFinite(state.highlightedIdx[paneId])) state.highlightedIdx[paneId] += rows.length;
+    window.__embedLogOnHistoryPrepended?.(paneId, rows.length);
+    if (vp) { vp.windowEl.innerHTML = ''; vp.rendered.clear(); vp.rowHeight = 0; }
+    _recordPaneBytes(paneId, rows);
+    _updatePaneStats(paneId);
+    _updateToolbarStats();
+    if (state.atBottom[paneId]) _renderVirtualWindow(paneId, { forceAtBottom: true });
+    else ensureLineVisible(paneId, target + rows.length, { align: 'top' });
 }
 
 export function rerenderPane(paneId) {
@@ -912,7 +1164,7 @@ export function rerenderPane(paneId) {
     }
 
     const rowH = _measureRowHeight(paneId);
-    const midOrdinal = Math.max(0, Math.floor((logEl.scrollTop + logEl.clientHeight / 2) / rowH));
+    const midOrdinal = _ordinalAtOffset(vp, logEl.scrollTop + logEl.clientHeight / 2, _visibleCount(paneId, vp));
     const targetIdx = state.atBottom[paneId]
         ? lines.length - 1
         : Math.min(lines.length - 1, midOrdinal);
@@ -936,6 +1188,7 @@ export function reanalyzePanePlugins(paneId) {
     lines.forEach(entry => {
         if (!_isRawTuple(entry)) analyzeLinePlugins(paneId, entry);
     });
+    invalidatePaneFilterProjection(paneId);
     rerenderPane(paneId);
 }
 export function setTimestampMode(mode) {
@@ -948,6 +1201,7 @@ export function setTimestampMode(mode) {
     state.syncTabSwitch = false;
 
     PANES.forEach(paneId => {
+        invalidatePaneFilterProjection(paneId);
         const lines = state.rawLines[paneId] || [];
         lines.forEach(entry => {
             if (!_isRawTuple(entry)) applyTimestampModeToLine(entry);
@@ -1014,6 +1268,8 @@ export function scrollPaneToBottom(paneId) {
 }
 export function _linesSetupPane(id) {
     const logEl = document.getElementById("log-" + id);
+    if (!logEl || logEl.dataset.linesInitialized === "1") return;
+    logEl.dataset.linesInitialized = "1";
     if (window.ResizeObserver && logEl.dataset.resizeObserverBound !== "1") {
         logEl.dataset.resizeObserverBound = "1";
         const resizeObserver = new ResizeObserver(() => _scheduleVirtualResizeRefresh());
@@ -1030,18 +1286,39 @@ export function _linesSetupPane(id) {
         const rowH = vp.rowHeight > 0 ? vp.rowHeight : _measureRowHeight(id);
         const totalCount = _visibleCount(id, vp);
         if (!totalCount) return;
-        let midOrdinal = Math.round(viewMid / rowH);
+        let midOrdinal = _ordinalAtOffset(vp, viewMid, totalCount);
         midOrdinal = Math.max(0, Math.min(totalCount - 1, midOrdinal));
 
         const firstOrdinal = Number.isFinite(vp.firstOrdinal) ? vp.firstOrdinal : 0;
         const lastOrdinal = Number.isFinite(vp.lastOrdinal) ? vp.lastOrdinal : firstOrdinal;
+        const firstVisible = _ordinalAtOffset(vp, logEl.scrollTop, totalCount);
+        const lastVisible = _ordinalAtOffset(vp, logEl.scrollTop + logEl.clientHeight, totalCount);
+
+        // A wheel/trackpad fling can move the viewport well outside the prior
+        // overscan window before the next animation frame. Render immediately
+        // in that case: leaving the old absolute rows in place produces a
+        // conspicuous blank pane until another scroll event arrives.
+        if (firstVisible < firstOrdinal || lastVisible > lastOrdinal) {
+            // Keep an already queued frame aligned with this immediate render.
+            vp.pendingOrdinal = midOrdinal;
+            const targetIdx = _rawIndexAt(id, vp, midOrdinal);
+            if (targetIdx !== undefined) _renderVirtualWindow(id, { targetIdx });
+            return;
+        }
+
         const rangeCenter = firstOrdinal + Math.floor((lastOrdinal - firstOrdinal) / 2);
         if (Math.abs(midOrdinal - rangeCenter) > OVERSCAN) {
+            // Coalesce to the newest scroll position. Capturing the first
+            // ordinal while a rAF is pending can render a stale window after a
+            // fast fling, briefly exposing an empty viewport.
+            vp.pendingOrdinal = midOrdinal;
             if (_pendingRaf.has(id)) return;
             _pendingRaf.set(id, true);
             requestAnimationFrame(() => {
                 _pendingRaf.delete(id);
-                const targetIdx = _rawIndexAt(id, vp, midOrdinal);
+                const ordinal = vp.pendingOrdinal;
+                vp.pendingOrdinal = null;
+                const targetIdx = Number.isFinite(ordinal) ? _rawIndexAt(id, vp, ordinal) : undefined;
                 if (targetIdx !== undefined) _renderVirtualWindow(id, { targetIdx });
             });
         }
@@ -1083,10 +1360,18 @@ export function _linesSetupPane(id) {
     // Per-pane wrap toggle
     const wrapBtn = document.querySelector(`#pane-${id} .pane-wrap-btn`);
     if (wrapBtn) {
+        const syncWrap = () => {
+            wrapBtn.classList.toggle("active", !!state.wrap[id]);
+            wrapBtn.setAttribute("aria-pressed", String(!!state.wrap[id]));
+            logEl.classList.toggle("wrap", !!state.wrap[id]);
+            if (state.wrap[id]) logEl.scrollLeft = 0;
+        };
+        syncWrap();
         wrapBtn.addEventListener("click", () => {
             state.wrap[id] = !state.wrap[id];
-            wrapBtn.classList.toggle("active", state.wrap[id]);
-            document.getElementById("log-" + id)?.classList.toggle("wrap", state.wrap[id]);
+            syncWrap();
+            const vp = _getVirtual(id);
+            if (vp) vp.rowHeight = 0;
             // Rows are absolutely positioned assuming a fixed single-line height;
             // wrapping makes row height variable, so force a relayout.
             rerenderPane(id);
@@ -1096,7 +1381,20 @@ export function _linesSetupPane(id) {
     // Per-pane raw download
     const dlBtn = document.querySelector(`#pane-${id} .pane-download-btn`);
     if (dlBtn) {
+        dlBtn.title = window.__embedLogSession?.source_files?.[id]
+            ? "Download full saved source .log (including history before this connection)"
+            : "Download loaded pane logs (not the full server session)";
         dlBtn.addEventListener("click", () => {
+            const session = window.__embedLogSession;
+            const sourceFile = session?.source_files?.[id];
+            if (session?.id && sourceFile) {
+                const filename = sourceFile.split(/[\\/]/).pop();
+                const a = document.createElement("a");
+                a.href = `/sessions/${encodeURIComponent(session.id)}/${encodeURIComponent(filename)}`;
+                a.download = filename;
+                a.click();
+                return;
+            }
             const lines = state.rawLines[id] || [];
             if (!lines.length) return;
             const text = lines.map(entry => {
@@ -1170,18 +1468,25 @@ window.__embedLogRefreshPluginIndicators = refreshPluginIndicators;
 // ---------------------------------------------------------------------------
 
 export function clearPane(paneId) {
+    _removePaneStats(paneId);
     state.rawLines[paneId] = [];
     state.selected[paneId] = new Set();
+    if (state.searches[paneId]) state.searches[paneId] = new PhraseSearch(state.searches[paneId].phrase);
+    updatePaneSearch(paneId);
     const logEl = document.getElementById("log-" + paneId);
     if (logEl) {
         const windowEl = logEl.querySelector(".log-window");
-        if (windowEl) windowEl.innerHTML = "";
+        if (windowEl) {
+            windowEl.innerHTML = "";
+            windowEl.style.removeProperty('--log-width');
+        }
         const spacerEl = logEl.querySelector(".log-spacer");
         if (spacerEl) spacerEl.style.height = "0";
     }
     _virtualPanes.delete(paneId);
     highlightLine(paneId, null);
-    _resetPaneStats(paneId);
+    _updatePaneStats(paneId);
+    _updateToolbarStats();
     hidePluginOverlays();
     state.atBottom[paneId] = true;
     updateJumpBtn(paneId);
@@ -1256,7 +1561,7 @@ export function highlightLine(paneId, div) {
 export function scrollPaneToTs(paneId, numTs, domain = "system", fallbackDeviceTs = null) {
     if (numTs === null) return;
     const lines = state.rawLines[paneId];
-    if (!lines.length) return;
+    if (!Array.isArray(lines) || !lines.length) return;
     if (domain === "system" && fallbackDeviceTs !== null
         && !lines.some((entry, idx) => Number.isFinite(_getCandidateNum(entry, paneId, idx, "system")))) {
         const match = _findNearestCandidate(paneId, fallbackDeviceTs, "device");
@@ -1289,7 +1594,111 @@ function _entryServerLineIdx(entry, paneId, idx) {
     return Number.isFinite(entry?.serverLineIdx) ? entry.serverLineIdx : null;
 }
 
-function _scrollPaneToRawIndex(paneId, rawIdx) {
+/**
+ * Which row a marker belongs to.
+ *
+ * Plain pane: the marker names a line by the server's per-source line index, not by a
+ * position in this pane, because the pane may hold only part of the session (a replay is
+ * bounded, a reconnect brings back only recent records). Rows without a server index
+ * (static reports, old caches) fall back to their position.
+ *
+ * Merged pane: a line index is only unique within one source (A's first line and B's
+ * first line are both 0) and a marker names no source, so the index cannot tell rows
+ * apart. The record itself is the identity: its session sequence when the marker has
+ * one, else its timestamp. Both travel with the row into exports, so leaving the marked
+ * record out of a selection cannot move the marker to another row.
+ */
+const _isMergePane = paneId => window.__embedLogMerges?.some(merge => merge?.name === paneId) ?? false;
+
+function _rowRecord(paneId, rawIdx) {
+    const entry = state.rawLines[paneId]?.[rawIdx];
+    if (entry === undefined) return null;
+    const meta = _isRawTuple(entry) ? (entry[3] || {}) : entry;
+    const num = meta.absNum ?? meta.numTs;
+    return {
+        sequence: Number.isFinite(meta.sequence) ? meta.sequence : null,
+        num: Number.isFinite(num) ? num : null,
+        serverLineIdx: _entryServerLineIdx(entry, paneId, rawIdx),
+    };
+}
+
+function _rowServerId(paneId, rawIdx) {
+    const row = _rowRecord(paneId, rawIdx);
+    return row === null ? null : (row.serverLineIdx ?? rawIdx);
+}
+
+/** Server line index of a row (its position when it has none). */
+export function serverLineIdxOf(paneId, rawIdx) {
+    return _rowServerId(paneId, rawIdx);
+}
+
+// Rows of a merged pane whose time equals a marker's, counted incrementally: new rows are
+// scanned as they arrive and the result is dropped when the rows are replaced (history
+// prepended, pane cleared).
+const _timeMatchCache = new WeakMap(); // marker object -> scan state (never serialized with it)
+function _timeMatches(paneId, marker) {
+    const lines = state.rawLines[paneId] || [];
+    let found = _timeMatchCache.get(marker);
+    if (!found || found.lines !== lines) {
+        found = { lines, scanned: 0, count: 0, index: -1 };
+        _timeMatchCache.set(marker, found);
+    }
+    for (; found.scanned < lines.length; found.scanned++) {
+        if (_rowRecord(paneId, found.scanned)?.num === marker.numTs) {
+            found.count++;
+            found.index = found.scanned;
+        }
+    }
+    return found;
+}
+
+/**
+ * For an export: give an older merged-pane marker the sequence of the record it names, so
+ * the exported page keeps the identity. A marker whose time is shared by several rows, or
+ * by none, cannot be told apart and is marked unresolved: the page will not draw it.
+ */
+export function markerForExport(paneId, marker) {
+    if (!_isMergePane(paneId) || Number.isFinite(marker.sequence)) return marker;
+    const found = _timeMatches(paneId, marker);
+    const sequence = found.count === 1 ? _rowRecord(paneId, found.index)?.sequence : null;
+    return Number.isFinite(sequence) ? { ...marker, sequence } : { ...marker, unresolved: true };
+}
+
+export function markerCoversRow(paneId, marker, rawIdx) {
+    const row = _rowRecord(paneId, rawIdx);
+    if (row === null) return false;
+    if (_isMergePane(paneId) && (row.sequence !== null || row.num !== null)) {
+        if (Number.isFinite(marker.sequence)) return row.sequence === marker.sequence;
+        if (marker.unresolved) return false;
+        // An older marker names no record. Its time is only safe to go by when it belongs
+        // to exactly one row; with a tie between sources it is not drawn at all.
+        const found = _timeMatches(paneId, marker);
+        return found.count === 1 && found.index === rawIdx;
+    }
+    const id = row.serverLineIdx ?? rawIdx;
+    return id >= marker.lineIdx && id <= (marker.endIdx ?? marker.lineIdx);
+}
+
+/** Local index of the row a marker starts on, or null while that line is not loaded. */
+export function markerRawIndex(paneId, marker) {
+    const lines = state.rawLines[paneId] || [];
+    for (let i = 0; i < lines.length; i++) {
+        if (markerCoversRow(paneId, marker, i)) return i;
+    }
+    return null;
+}
+
+// A time-sync target can be a hidden row (filtered out or an erased console
+// redraw); use the next visible row instead so the pane still scrolls.
+function _visibleRawIndexNear(paneId, rawIdx) {
+    const vp = _getVirtual(paneId);
+    if (!vp) return rawIdx;
+    return _rawIndexAt(paneId, vp, _ordinalForRawIndex(paneId, vp, rawIdx));
+}
+
+function _scrollPaneToRawIndex(paneId, requestedIdx) {
+    const rawIdx = _visibleRawIndexNear(paneId, requestedIdx);
+    if (rawIdx === undefined) return;
     _renderVirtualWindow(paneId, { targetIdx: rawIdx });
     const div = getRenderedLineElement(paneId, rawIdx);
     if (!div) return;
@@ -1299,6 +1708,28 @@ function _scrollPaneToRawIndex(paneId, rawIdx) {
     state.atBottom[paneId] = false;
     updateJumpBtn(paneId);
     highlightLine(paneId, div);
+}
+
+function _findNearestTraceLine(paneId, traceSource, traceNs) {
+    const lines = state.rawLines[paneId] || [];
+    let best = null;
+    for (let idx = 0; idx < lines.length; idx++) {
+        const entry = lines[idx];
+        const line = _isRawTuple(entry) ? getLine(paneId, idx) : entry;
+        if (!line || line.traceSource !== traceSource || !Number.isFinite(line.traceNs)) continue;
+        const distance = Math.abs(line.traceNs - traceNs);
+        if (!best || distance < best.distance) best = { idx, num: line.traceNs, distance };
+    }
+    return best;
+}
+
+export function scrollPaneToTraceNs(paneId, traceSource, traceNs) {
+    const match = _findNearestTraceLine(paneId, traceSource, traceNs);
+    if (!match) return false;
+    const rawIdx = _visibleRawIndexNear(paneId, match.idx);
+    if (rawIdx === undefined) return false;
+    _scrollPaneToRawIndex(paneId, rawIdx);
+    return getRenderedLineElement(paneId, rawIdx) !== null;
 }
 
 export function scrollPaneToLineIdx(paneId, lineIdx, fallbackNumTs = null) {
@@ -1403,6 +1834,7 @@ export function onLineClick(paneId, lineOrNum, div) {
     state.syncTabSwitch = true;
     highlightLine(paneId, activeDiv);
     syncPanes(paneId, anchor, activeDiv, line);
+    window.dispatchEvent(new CustomEvent('embed-log:line-click', { detail: { paneId, line, div: activeDiv } }));
 }
 
 // Sync all OTHER panes in the active tab to the resolved anchor, mirroring
@@ -1418,9 +1850,14 @@ export function syncPanes(fromId, anchor, clickedDiv, clickedLine = null) {
     activePanes.forEach(toId => {
         if (toId === fromId) return;
         const lines = state.rawLines[toId];
-        if (!lines.length) return;
+        if (!Array.isArray(lines) || !lines.length) return;
 
-        let target = _findNearestCandidate(toId, anchor.numTs, anchor.domain);
+        const traceSource = anchor && typeof anchor.traceSource === "string" ? anchor.traceSource : null;
+        const traceNs = anchor && Number.isFinite(anchor.traceNs) ? anchor.traceNs : null;
+        let target = traceSource !== null && traceNs !== null
+            ? _findNearestTraceLine(toId, traceSource, traceNs)
+            : null;
+        if (!target) target = _findNearestCandidate(toId, anchor.numTs, anchor.domain);
         // A clicked line can carry both clocks. If a target pane has no system
         // timestamp for this moment, use the clicked device timestamp locally.
         if (!target && anchor.domain === "system" && clickedLine) {
@@ -1428,7 +1865,8 @@ export function syncPanes(fromId, anchor, clickedDiv, clickedLine = null) {
             if (device) target = _findNearestCandidate(toId, device.num, "device");
         }
         if (!target) return;
-        const lo = target.idx;
+        const lo = _visibleRawIndexNear(toId, target.idx);
+        if (lo === undefined) return;
 
         _renderVirtualWindow(toId, { targetIdx: lo });
         const targetDiv = getRenderedLineElement(toId, lo);

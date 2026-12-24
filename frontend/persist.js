@@ -9,13 +9,18 @@ const STORAGE_KEY_SUFFIX = ':v1';
 const LAST_SESSION_KEY = 'embed-log:last-session-id';
 const MAX_LINES_PER_PANE = 1500;
 const SAVE_DEBOUNCE_MS = 500;
+// Live panes append every frame, so a pure debounce would never fire while
+// logs stream. Save at least this often while changes keep coming.
+const SAVE_MAX_WAIT_MS = 2000;
 
 let _storageKey = `${STORAGE_KEY_PREFIX}default${STORAGE_KEY_SUFFIX}`;
 let _hasSessionInfo = false;
 let _currentSessionId = null;
 let _restoreDone = false;
+let _skipCachedLines = false;
 let _restoring = false;
 let _saveTimer = null;
+let _firstPendingAt = 0;
 
 function _safeJsonParse(text) {
     try { return JSON.parse(text); } catch { return null; }
@@ -26,12 +31,21 @@ function _snapshot() {
     PANES.forEach(paneId => {
         const src = state.rawLines[paneId] || [];
         const start = Math.max(0, src.length - MAX_LINES_PER_PANE);
-        const sliced = src.slice(start).map((_, offset) => {
+        const sliced = src.slice(start).map((entry, offset) => {
+            if (Array.isArray(entry)) return _snapshotTuple(entry);
             const line = getLine(paneId, start + offset);
             return {
                 ts: line?.ts ?? '',
                 text: line?.rawText ?? '',
                 isTx: !!line?.isTx,
+                sequence: Number.isFinite(line?.sequence) ? line.sequence : null,
+                sessionId: line?.sessionId ?? null,
+                lineIdx: line?.serverLineIdx ?? null,
+                sourceId: line?.sourceId ?? null,
+                originalBytes: line?.originalBytes,
+                traceSource: line?.traceSource ?? null,
+                traceNs: Number.isFinite(line?.traceNs) ? line.traceNs : null,
+                level: line?.level ?? null,
                 absTs: line?.absTs ?? null,
                 absNum: Number.isFinite(line?.absNum) ? line.absNum : null,
                 relTs: line?.relTs ?? null,
@@ -49,6 +63,32 @@ function _snapshot() {
         panePluginUiState: getPanePluginUiState(),
         lines,
         savedAt: Date.now(),
+    };
+}
+
+const _finiteOrNull = value => (Number.isFinite(value) ? value : null);
+
+// Compact rows ([ts, rawText, isTx, meta]) are saved as they are. Building the
+// full line object would parse ANSI and run plugins for every saved row and
+// keep the object in memory, though most rows are never displayed.
+function _snapshotTuple([ts, text, isTx, meta]) {
+    const m = meta && typeof meta === 'object' ? meta : {};
+    return {
+        ts: ts ?? '',
+        text: text ?? '',
+        isTx: !!isTx,
+        sequence: _finiteOrNull(m.sequence),
+        sessionId: m.sessionId || null,
+        lineIdx: _finiteOrNull(m.lineIdx),
+        sourceId: m.sourceId || null,
+        originalBytes: _finiteOrNull(m.originalBytes),
+        traceSource: typeof m.traceSource === 'string' && m.traceSource ? m.traceSource : null,
+        traceNs: _finiteOrNull(m.traceNs),
+        level: typeof m.level === 'string' && m.level ? m.level : null,
+        absTs: m.absTs ?? null,
+        absNum: _finiteOrNull(m.absNum),
+        relTs: m.relTs ?? null,
+        relNum: _finiteOrNull(m.relNum),
     };
 }
 
@@ -90,16 +130,25 @@ function _restoreIfPossible() {
     }
     replacePanePluginUiState(snap.panePluginUiState);
 
-    // Refill panes that are currently empty.
-    const byPane = snap.lines && typeof snap.lines === 'object' ? snap.lines : {};
+    // After a gap, cached later sequences could suppress missing lines in recent replay.
+    const byPane = !_skipCachedLines && !state.streamGap && snap.lines && typeof snap.lines === 'object' ? snap.lines : {};
     Object.entries(byPane).forEach(([paneId, entries]) => {
         if (!PANES.includes(paneId)) return;
         if (!Array.isArray(entries) || entries.length === 0) return;
+        // Legacy cache lacks replay identity; refill from the server, not guessed offsets.
+        if (entries.some(e => !Number.isFinite(e.sequence) || e.sessionId !== _currentSessionId)) return;
         if ((state.rawLines[paneId] || []).length > 0) return; // avoid duplicates
 
         state.atBottom[paneId] = false;
         entries.forEach(e => {
             appendLine(paneId, e.ts || '', e.text || '', !!e.isTx, {
+                sequence: e.sequence,
+                sessionId: e.sessionId,
+                lineIdx: e.lineIdx ?? null,
+                originalBytes: e.originalBytes,
+                ...(e.sourceId ? { sourceId: e.sourceId } : {}),
+                ...(e.traceSource ? { traceSource: e.traceSource, traceNs: e.traceNs } : {}),
+                ...(e.level ? { level: e.level } : {}),
                 absTs: e.absTs ?? null,
                 absNum: e.absNum ?? null,
                 relTs: e.relTs ?? null,
@@ -127,11 +176,17 @@ function _restoreIfPossible() {
 }
 
 window.__embedLogSchedulePersist = function __embedLogSchedulePersist() {
+    const now = Date.now();
+    if (_saveTimer === null) _firstPendingAt = now;
     clearTimeout(_saveTimer);
-    _saveTimer = setTimeout(_saveNow, SAVE_DEBOUNCE_MS);
+    const delay = Math.min(SAVE_DEBOUNCE_MS, Math.max(0, _firstPendingAt + SAVE_MAX_WAIT_MS - now));
+    _saveTimer = setTimeout(() => {
+        _saveTimer = null;
+        _saveNow();
+    }, delay);
 };
 
-window.__embedLogSetSession = function __embedLogSetSession(session) {
+window.__embedLogSetSession = function __embedLogSetSession(session, { skipCachedLines = false } = {}) {
     _hasSessionInfo = true;
     const sessionId = session && session.id ? String(session.id) : 'default';
 
@@ -154,6 +209,7 @@ window.__embedLogSetSession = function __embedLogSetSession(session) {
 
     _currentSessionId = sessionId;
     _storageKey = `${STORAGE_KEY_PREFIX}${sessionId}${STORAGE_KEY_SUFFIX}`;
+    _skipCachedLines = skipCachedLines;
     _restoreDone = false;
 
     try { localStorage.setItem(LAST_SESSION_KEY, sessionId); } catch {}
@@ -165,6 +221,7 @@ window.__embedLogAfterConfig = function __embedLogAfterConfig() {
 
 window.__embedLogClearCache = function __embedLogClearCache() {
     clearTimeout(_saveTimer);
+    _saveTimer = null;
     try {
         const keys = [];
         for (let i = 0; i < localStorage.length; i++) {

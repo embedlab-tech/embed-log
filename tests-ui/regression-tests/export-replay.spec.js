@@ -2,14 +2,14 @@ import { expect, test } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { collectPageErrors, openHtmlFile, saveDownload, waitForLineContaining, waitForRangePair, waitForSourceTestLine } from './helpers.js';
 
 async function openMore(page, paneId) {
   await page.locator(`#more-toggle-${paneId}`).click();
 }
 
-function generateMergedHtml(htmlPath, logPath) {
+function generateMergedHtml(htmlPath, logPath, overrides = {}) {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
   const logsDir = path.join(path.dirname(htmlPath), 'recorded-sessions');
   const sessionId = 'large-export';
@@ -23,6 +23,7 @@ function generateMergedHtml(htmlPath, logPath) {
     pane_labels: { A: 'SENSOR' },
     source_files: { A: logPath },
     combined_file: path.join(sessionDir, 'combined.jsonl'),
+    ...overrides,
   }, null, 2));
   execFileSync('cargo', [
     'run', '--quiet', '--package', 'embed-log-cli', '--bin', 'embed-log', '--',
@@ -158,7 +159,18 @@ test.describe('HTML export replay', () => {
       }).toBe(2999);
       await expect.poll(renderedCount).toBeLessThan(250);
 
-      await log.evaluate(el => { el.scrollTop = el.scrollHeight / 2; });
+      // A large jump must synchronously materialize the viewport. Waiting for
+      // another scroll/rAF used to leave a blank pane after a trackpad fling.
+      const immediateMiddle = await log.evaluate(el => {
+        el.scrollTop = el.scrollHeight / 2;
+        el.dispatchEvent(new Event('scroll'));
+        return [...el.querySelectorAll('.log-line')]
+          .map(node => Number(node.dataset.idx))
+          .filter(Number.isFinite);
+      });
+      expect(Math.min(...immediateMiddle)).toBeLessThanOrEqual(1500);
+      expect(Math.max(...immediateMiddle)).toBeGreaterThanOrEqual(1500);
+
       await expect.poll(async () => {
         const indices = await log.locator('.log-line').evaluateAll(nodes =>
           nodes.map(n => parseInt(n.dataset.idx, 10)).filter(Number.isFinite)
@@ -216,13 +228,16 @@ test.describe('HTML export replay', () => {
 
       await exported.setViewportSize({ width: 700, height: 600 });
       const narrowToolbarBox = await exported.locator('#toolbar').boundingBox();
-      const narrowTops = await exported.locator('#toolbar > button, #toolbar .toolbar-left > button, #toolbar .toolbar-right > button').evaluateAll(buttons => {
+      const narrowCenters = await exported.locator('#toolbar > button, #toolbar .toolbar-left > button, #toolbar .toolbar-right > button').evaluateAll(buttons => {
         return buttons.filter(button => getComputedStyle(button).display !== 'none')
-          .map(button => Math.round(button.getBoundingClientRect().top));
+          .map(button => {
+            const { top, height } = button.getBoundingClientRect();
+            return top + height / 2;
+          });
       });
       expect(narrowToolbarBox).toBeTruthy();
-      expect(narrowTops.length).toBeGreaterThan(0);
-      expect(Math.max(...narrowTops) - Math.min(...narrowTops)).toBeLessThanOrEqual(1);
+      expect(narrowCenters.length).toBeGreaterThan(0);
+      expect(Math.max(...narrowCenters) - Math.min(...narrowCenters)).toBeLessThanOrEqual(1);
 
       await exported.locator('#btn-unwrap').click();
       await expect(exported.locator('#btn-unwrap')).toHaveClass(/active/);
@@ -293,5 +308,87 @@ test('repeated Export captures newer log content that arrived after first export
 
   expect(html2).toContain('TEST src=SENSOR_A');
   expect(count2).toBeGreaterThan(count1);
+});
+
+for (const canonical of [true, false]) {
+  test(`overlapping merges hydrate original toolbar totals (${canonical ? 'canonical' : 'legacy'} logs)`, async ({ browser }, testInfo) => {
+    const htmlPath = testInfo.outputPath('overlapping-merges.html');
+    const sessionDir = path.join(path.dirname(htmlPath), 'recorded-sessions', 'large-export');
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const sourceFiles = {};
+    const records = [['A', 'alpha'], ['B', 'βeta'], ['B', 'βeta'], ['C', '雪cat']];
+    for (const [source, message] of records) {
+      sourceFiles[source] = path.join(sessionDir, `${source}.log`);
+      fs.appendFileSync(sourceFiles[source], `[2026-04-22T10:11:00.000+00:00] ${message}\n`);
+    }
+    if (canonical) {
+      fs.writeFileSync(path.join(sessionDir, 'combined.jsonl'), records.map(([source_id, message], i) =>
+        JSON.stringify({ sequence: i + 1, source_id, message, session_id: 'large-export' }) + '\n').join(''));
+    }
+    generateMergedHtml(htmlPath, sourceFiles.A, {
+      tabs: [{ label: 'First', panes: ['AB'] }, { label: 'Second', panes: ['A', 'BC'] }],
+      source_files: sourceFiles,
+      pane_labels: { B: 'Βήτα', C: '雪' },
+      merges: [{ name: 'AB', of: ['A', 'B'] }, { name: 'BC', of: ['B', 'C'] }],
+    });
+    const exported = await openHtmlFile(browser, htmlPath);
+    try {
+      const total = exported.locator('#toolbar-stats');
+      await expect(total).toHaveText('· 4 lines · 21 B');
+      await expect(exported.locator('.pane-stats[data-pane-stats="AB"]')).toHaveText('3 lines · 38 B');
+      await exported.evaluate(() => clearPane('AB'));
+      await expect(total).toHaveText('· 4 lines · 21 B');
+      await exported.evaluate(() => clearPane('BC'));
+      await expect(total).toHaveText('· 1 lines · 5 B');
+    } finally {
+      await exported.close();
+    }
+  });
+}
+
+test('50 MB merged export keeps complete compact data and bounded DOM', async ({ browser }, testInfo) => {
+  test.setTimeout(120_000);
+  const htmlPath = testInfo.outputPath('large-merged.html');
+  const sessionDir = path.join(path.dirname(htmlPath), 'recorded-sessions', 'large-export');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const sourceFiles = Object.fromEntries(['A', 'B'].map(id => [id, path.join(sessionDir, `${id}.log`)]));
+  for (const file of Object.values(sourceFiles)) fs.writeFileSync(file, 'legacy source log\n');
+  const records = Array.from({ length: 40_000 }, (_, index) => JSON.stringify({
+    sequence: index + 1,
+    source_id: index % 2 ? 'B' : 'A',
+    timestamp: '[2026-01-01 00:00:00.000]',
+    absTs: '[2026-01-01 00:00:00.000]',
+    absNum: 1767225600000 + index,
+    message: `row=${index} ${index === 39_999 ? 'RARE_MATCH ' : ''}${'x'.repeat(520)}`,
+  }));
+  fs.writeFileSync(path.join(sessionDir, 'combined.jsonl'), `${records.join('\n')}\n`);
+  generateMergedHtml(htmlPath, sourceFiles.A, {
+    tabs: [{ label: 'Sources', panes: ['A', 'B'] }, { label: 'Merged', panes: ['ALL'] }],
+    source_files: sourceFiles,
+    pane_labels: { A: 'ALPHA', B: 'BETA', ALL: 'Combined' },
+    merges: [{ name: 'ALL', of: ['A', 'B'] }],
+  });
+  expect(fs.statSync(htmlPath).size).toBeGreaterThan(50_000_000);
+  const exported = await browser.newPage();
+  try {
+    const errors = collectPageErrors(exported);
+    await exported.goto(pathToFileURL(htmlPath).href);
+    const storage = await exported.evaluate(() => ({
+      counts: Object.fromEntries(Object.entries(state.rawLines).map(([id, lines]) => [id, lines.length])),
+      compactCount: state.rawLines.ALL.filter(Array.isArray).length,
+    }));
+    expect(storage.counts).toMatchObject({ A: 20_000, B: 20_000, ALL: 40_000 });
+    expect(storage.compactCount).toBeGreaterThan(39_000);
+    await expect(exported.locator('script[type="application/json"][data-pane]')).toHaveCount(0);
+    expect(await exported.locator('.log-line').count()).toBeLessThan(300);
+    await exported.getByRole('button', { name: 'Merged', exact: true }).click();
+    await expect(exported.locator('#log-ALL [data-idx="39999"]')).toContainText('BETA: row=39999 RARE_MATCH');
+    await exported.locator('.filter-input[data-pane="ALL"]').fill('RARE_MATCH');
+    await expect(exported.locator('#log-ALL [data-idx="39999"]')).toBeVisible();
+    expect(await exported.locator('#log-ALL .log-line').count()).toBeLessThan(250);
+    expect(errors).toEqual([]);
+  } finally {
+    await exported.close();
+  }
 });
 });

@@ -6,6 +6,8 @@ This document describes the current Rust implementation.
 
 All source writers share one commit lock. Within that serialized section Embed-log selects the active session, assigns its next global `sequence`, appends `combined.jsonl`, updates replay, matches temporary watches, and publishes the live record. Combined-file, replay, and live log-record order therefore agree even when sources emit concurrently. Titled rotation takes the same lock while swapping paths/session state and resets global sequence to 1 and source-local line counters to 0.
 
+Each session lazily opens and reuses one append handle for `combined.jsonl`. JSON and its terminating newline are submitted together, without a user-space buffer that could hide published records from readers or exports. Replacing the session manager on rotation closes the old handle. This does not add an `fsync` durability guarantee.
+
 ## High-level shape
 
 ```text
@@ -107,6 +109,14 @@ writer task
        └─ Control WebSocket clients use `/api/v1/control` for subscribe, inject, TX, and markers
 ```
 
+## Browser phrase highlighting
+
+Each pane keeps its existing regex filter. Enable **Highlight** beside it to find a literal, case-insensitive phrase in message text without hiding surrounding lines. The counter counts non-overlapping occurrences, including multiple matches in one line; `0 / total` means no occurrence is selected yet. Use the arrows, Enter/F3, or Shift+Enter/Shift+F3 to navigate, wrapping at either end. Middle-click synchronization remains available.
+
+In live sessions, the first nonempty Highlight query explicitly reads the session's `combined.jsonl` through the existing session-file endpoint, filling history older than the bounded WebSocket replay. Virtual merges select their physical member sources. Loading/errors are shown instead of a misleading partial total. Live appends extend the index; reconnects and session changes invalidate the history snapshot. Clearing a pane clears its current index; changing the Highlight query reloads session history. Full-history search necessarily uses memory proportional to that pane's session size, but keeps virtual rendering and compact tuples; it is not loaded until requested.
+
+Locally imported `.log` files and standalone HTML search all records included in that file/export, without fetching live history. Highlighting operates on text nodes, preserving ANSI spans and escaping user/log text rather than rewriting HTML markup. Timestamps are excluded from phrase matching.
+
 ## Source types
 
 | Config `type` | Implementation | Notes |
@@ -128,9 +138,10 @@ bytes/datagram ──▶ StreamParser::feed(&[u8]) ──▶ Vec<String>
 | `text` | UART, UDP, file | UTF-8-ish line splitting with buffering. |
 | `hex-coap` | UART, UDP, file | Replaces textual hexadecimal CoAP packets with a readable decode. |
 | `slip-coap` | UART only | Decodes SLIP-framed UDP datagrams carrying CoAP messages. |
-| `zephyr-dict` | Any source | Decodes Zephyr dictionary-logging binary messages against `parser.database`. |
+| `zephyr-dict` | Any source | Decodes standard Zephyr v3 dictionary binary records, preserving console text between records. Requires `parser.database`. |
+| `zephyr-dict-hex` | Any source | Existing ASCII HEX dictionary decoder (including `##ZLOGV1##`); requires `parser.database`. |
 
-Config validation rejects `slip-coap` on non-UART sources and `zephyr-dict` without `parser.database` set.
+Config validation rejects `slip-coap` on non-UART sources and either dictionary parser without `parser.database` set.
 
 ## HTTP/WebSocket API
 
@@ -150,6 +161,8 @@ The Axum server serves API routes first, then static frontend assets from `front
 | `/api/sessions` | `GET` | List sessions under logs root. |
 | `/api/stats` | `GET` | Runtime counters and WebSocket/replay state. |
 | `/sessions/{session_id}/{filename}` | `GET` | Serve session artifacts such as logs, `manifest.json`, `session.html`. |
+
+In a live physical-source pane, **Download** fetches the complete saved source `.log` from the current session, including history older than the browser replay buffer. Downloads stream the on-disk bytes unchanged (ANSI, whitespace and line endings included); this is the persisted log, not a serial-wire capture. A live file includes bytes written so far, not future records. Virtual merged panes and offline HTML keep the loaded-data download because there is no original merged `.log` file.
 
 WebSocket commands currently handled by the server:
 
@@ -178,6 +191,8 @@ logs/
 
 Session HTML is self-contained: log data, CSS, JS, plugin metadata/scripts, markers, and static profile are embedded into one file. New exports read the complete newline-terminated prefix of canonical `combined.jsonl`, render behind the per-session lock, and rename a flushed temporary file into place. A failed export therefore leaves the previous complete report intact.
 
+For large sessions, export reads a size-bounded snapshot of canonical JSONL one record at a time and skips physical `.log` parsing entirely; source logs remain a fallback only when the canonical file is absent. Compact pane JSON is serialized incrementally instead of building another full pane-sized JSON tree. The offline viewer keeps compact arrays and virtualized rows, then removes the redundant embedded JSON tags after hydration.
+
 ## Frontend architecture
 
 The browser viewer is plain ES modules in `frontend/`. It supports:
@@ -186,6 +201,17 @@ The browser viewer is plain ES modules in `frontend/`. It supports:
 - static exported HTML, where module imports/exports are stripped and data is bootstrapped inline
 
 The terminal UI is a separate Rust client in `crates/embed-log-tui`.
+
+### Pane layout (browser)
+
+Each view (tab) shows the panes the configuration gives it, 1 to 3 side by side (the TUI splits two by the splitter ratio and three equally; `h`/`l` move focus). In the browser the user can rearrange them:
+
+- **Swap** two panes (also across views) from the popup that opens when hovering a tab label.
+- **Remove** a pane from a view with the `✕` in its header or in the tab popup. A view keeps at least one pane.
+- **Add** a pane from the popup: a hidden pane, or one moved over from another view that keeps at least one pane.
+- **Reset layout** (shown in the popup once the layout differs) returns to the configured views.
+
+This only changes the layout. A removed pane is parked in a hidden `#hidden-panes` element, keeps receiving and storing its lines, and shows its full history when it is added back; the source keeps recording. A pane lives in one view at a time. In the live viewer the layout is saved in `localStorage`, keyed by the configured views and panes, so it survives a reload and a new session, and is dropped when the configuration changes. It is a UI preference only: it does not touch the session recording or the configuration summary. In UNWRAP mode every pane is shown, and the remove buttons are hidden.
 
 Important files:
 

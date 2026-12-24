@@ -15,13 +15,15 @@
         <div class="sep"></div>
         <button id="btn-clear" title="Clear the current view without deleting the saved session">Clear</button>
         <button id="btn-export"   title="Export current session as a self-contained HTML file">Export HTML</button>
-        <button id="btn-unwrap"  title="Unwrap multi-pane tabs into single-pane tabs">Unwrap</button>
+        <button id="btn-unwrap"  title="Show every pane of multi-pane tabs as a separate tab" aria-pressed="false">Split tabs</button>
         <button id="btn-timestamp-mode" title="Switch timestamps">Absolute</button>
+        <button id="layout-copy" title="Copy the present layout as ui.tabs YAML">Copy layout as YAML</button>
+        <button id="layout-reset" title="Return to the layout from the configuration" hidden>Reset layout</button>
         <div class="sep"></div>
         <button id="btn-theme" title="Toggle light / dark theme">🌙</button>
     </div>
-    <button id="btn-jump-all" title="Jump every pane to its latest line and keep tab switches live (Shift+L)" class="btn-live">Live</button>
     <div class="toolbar-group toolbar-right">
+        <button id="btn-jump-all" title="Jump every pane to its latest line and keep tab switches live (Shift+L)" class="btn-live">Live</button>
         <div id="toolbar-stats" class="toolbar-stats"></div>
         <div id="ws-status" class="disconnected">WS: disconnected</div>
         <div id="marker-nav" class="marker-nav" style="display:none">

@@ -1,5 +1,15 @@
 import { state, TABS, PANES, paneLabel } from './state.js';
-import { rerenderPane, reanalyzePanePlugins, setTimestampMode, canDisplayTimestampMode, hidePluginOverlays } from './lines.js';
+import {
+    windowSpaceFindView, windowSpaceHiddenViews, windowSpaceCanRemove,
+    windowSpaceSwapViews, windowSpaceRemoveView, windowSpaceAddView,
+    windowSpaceResetLayout, windowSpaceIsCustom, windowSpaceApplySaved,
+    windowSpaceRefreshControls, windowSpaceViewIds, windowSpaceViewTitle, windowSpaceLayoutYaml,
+} from './windowSpace.js';
+import { rerenderPane, scrollPaneToBottom, reanalyzePanePlugins, setTimestampMode, canDisplayTimestampMode, hidePluginOverlays, updatePaneSearch, navigatePaneSearch } from './lines.js';
+import { PhraseSearch } from './search.js';
+import {
+    countLevels, hiddenLevelCount, hiddenLevels, paneLevelDefs, setLevelVisible, showAllLevels,
+} from './levels.js';
 import { rebuildLayout } from './tabcreate.js';
 import { getPanePluginSettings, setPanePluginSetting } from './pluginRuntime.js';
 
@@ -26,10 +36,10 @@ document.getElementById("btn-unwrap")?.addEventListener("click", () => {
     const btn = document.getElementById("btn-unwrap");
     if (btn) {
         btn.classList.toggle("active", state.unwrap);
-        btn.textContent = state.unwrap ? "Wrap" : "Unwrap";
+        btn.setAttribute("aria-pressed", String(state.unwrap));
         btn.title = state.unwrap
-            ? "Wrap single-pane tabs back into tab groups"
-            : "Unwrap multi-pane tabs into single-pane tabs";
+            ? "Panes are shown as separate tabs. Click to group them back into their tabs"
+            : "Show every pane of multi-pane tabs as a separate tab";
     }
     rebuildLayout(wasUnwrapped);
 });
@@ -64,6 +74,33 @@ document.getElementById("btn-unwrap")?.addEventListener("click", () => {
     window.__embedLogUpdateTimestampModeUi = update;
     update();
 })();
+// ---------------------------------------------------------------------------
+// Settings panel — read-only effective configuration (never raw YAML).
+// ---------------------------------------------------------------------------
+(function () {
+    const panel = document.getElementById("settings-panel");
+    if (!panel) return;
+    const btn = document.createElement("button");
+    btn.id = "btn-runtime-config";
+    btn.textContent = "Configuration";
+    btn.title = "View runtime configuration summary (requires a live server)";
+    const dialog = document.createElement("dialog");
+    dialog.className = "runtime-config-dialog";
+    dialog.setAttribute("aria-labelledby", "runtime-config-title");
+    dialog.innerHTML = '<h2 id="runtime-config-title">Runtime configuration (read-only)</h2><pre></pre><button type="button">Close</button>';
+    const update = () => {
+        const config = window.__embedLogRuntimeConfig;
+        btn.disabled = !config;
+        dialog.querySelector("pre").textContent = config ? JSON.stringify(config, null, 2) : "Configuration unavailable from this server.";
+    };
+    window.__embedLogUpdateRuntimeConfig = update;
+    btn.addEventListener("click", () => { update(); dialog.showModal(); });
+    dialog.querySelector("button").addEventListener("click", () => dialog.close());
+    panel.appendChild(btn);
+    document.body.appendChild(dialog);
+    update();
+})();
+
 // ---------------------------------------------------------------------------
 // Settings panel — clear cached session (localStorage restore cache)
 // ---------------------------------------------------------------------------
@@ -159,91 +196,186 @@ document.getElementById("btn-unwrap")?.addEventListener("click", () => {
 })();
 
 // ---------------------------------------------------------------------------
-// Pane swapping (dynamic layout)
+// Layout actions live in windowSpace.js; these are the menu-facing aliases.
 // ---------------------------------------------------------------------------
-function _findPaneLocation(paneId) {
-    for (let tabIdx = 0; tabIdx < TABS.length; tabIdx++) {
-        const paneIdx = TABS[tabIdx].panes.indexOf(paneId);
-        if (paneIdx !== -1) return { tabIdx, paneIdx };
+export function refreshPaneControls() {
+    if (typeof windowSpaceRefreshControls === "function") windowSpaceRefreshControls();
+}
+
+window.__embedLogApplySavedLayout = function __embedLogApplySavedLayout() {
+    if (typeof windowSpaceApplySaved === "function") windowSpaceApplySaved();
+};
+
+document.getElementById("layout-reset")?.addEventListener("click", () => {
+    windowSpaceResetLayout();
+});
+
+document.getElementById("layout-copy")?.addEventListener("click", async () => {
+    let text;
+    try {
+        text = windowSpaceLayoutYaml();
+    } catch (error) {
+        alert(error?.message || "Cannot copy this layout as YAML.");
+        return;
     }
-    return null;
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return;
+        } catch (_) {}
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try { document.execCommand("copy"); } finally { ta.remove(); }
+});
+
+// One custom listbox open at a time; a click anywhere else closes it.
+let _openMenuSelect = null;
+function _closeMenuSelect() {
+    if (!_openMenuSelect) return;
+    _openMenuSelect.menu.hidden = true;
+    _openMenuSelect.trigger.setAttribute("aria-expanded", "false");
+    _openMenuSelect = null;
 }
+document.addEventListener("pointerdown", event => {
+    if (_openMenuSelect && !_openMenuSelect.wrap.contains(event.target)) _closeMenuSelect();
+});
+window.addEventListener("resize", _closeMenuSelect);
 
-function _rebuildTabContent(tabIdx, paneElMap) {
-    const tabContent = document.getElementById("tab-content-" + tabIdx);
-    if (!tabContent) return;
+/**
+ * Custom listbox instead of <select>, in the look of the other dropdowns.
+ * groups: [{ label?, items: [{ value, name, detail? }] }]; onPick(value) runs on choice.
+ */
+function _createMenuSelect({ placeholder, ariaLabel, groups, onPick, disabled = false, title = "" }) {
+    const wrap = document.createElement("div");
+    wrap.className = "dictionary-choice dd-block";
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "dd-trigger";
+    trigger.setAttribute("role", "combobox");
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("aria-label", ariaLabel);
+    trigger.disabled = disabled;
+    trigger.title = title;
+    const text = document.createElement("span");
+    text.className = "dd-trigger-name dd-placeholder";
+    text.textContent = placeholder;
+    const caret = document.createElement("span");
+    caret.className = "dd-caret";
+    caret.textContent = "▾";
+    trigger.append(text, caret);
 
-    const paneIds = TABS[tabIdx].panes;
-    const paneEls = paneIds
-        .map(paneId => paneElMap[paneId] || document.getElementById("pane-" + paneId))
-        .filter(Boolean);
-
-    tabContent.innerHTML = "";
-    paneEls.forEach((paneEl, i) => {
-        if (i > 0) {
-            const splitter = document.createElement("div");
-            splitter.className = "splitter";
-            tabContent.appendChild(splitter);
+    const menu = document.createElement("ul");
+    menu.className = "dd-menu";
+    menu.setAttribute("role", "listbox");
+    menu.hidden = true;
+    groups.forEach(group => {
+        if (group.label) {
+            const heading = document.createElement("li");
+            heading.className = "dd-group";
+            heading.setAttribute("role", "presentation");
+            heading.textContent = group.label;
+            menu.appendChild(heading);
         }
-        // Reset manual split sizing so the new placement lays out cleanly.
-        paneEl.style.width = "";
-        paneEl.style.flex = "";
-        tabContent.appendChild(paneEl);
+        group.items.forEach(item => {
+            const option = document.createElement("li");
+            option.className = "dd-option";
+            option.setAttribute("role", "option");
+            option.tabIndex = -1;
+            option.dataset.value = item.value;
+            const top = document.createElement("span");
+            top.className = "dd-option-top";
+            const name = document.createElement("span");
+            name.className = "dd-option-name";
+            name.textContent = item.name;
+            top.appendChild(name);
+            if (item.detail) {
+                const detail = document.createElement("span");
+                detail.className = "dd-option-build";
+                detail.textContent = item.detail;
+                top.appendChild(detail);
+            }
+            option.appendChild(top);
+            menu.appendChild(option);
+        });
     });
-}
+    wrap.append(trigger, menu);
 
-function _pulsePane(paneId) {
-    const el = document.getElementById("pane-" + paneId);
-    if (!el) return;
-    el.classList.remove("swap-anim");
-    // Force reflow so repeated swaps retrigger animation
-    void el.offsetWidth;
-    el.classList.add("swap-anim");
-    setTimeout(() => el.classList.remove("swap-anim"), 320);
-}
-
-function _swapPanes(a, b) {
-    if (!a || !b || a === b) return;
-    const locA = _findPaneLocation(a);
-    const locB = _findPaneLocation(b);
-    if (!locA || !locB) return;
-
-    // Snapshot pane DOM nodes BEFORE any tab content is rebuilt.
-    const paneElMap = {};
-    PANES.forEach(id => {
-        const el = document.getElementById("pane-" + id);
-        if (el) paneElMap[id] = el;
+    const options = () => [...menu.querySelectorAll('[role="option"]')];
+    const focusAt = index => {
+        const list = options();
+        if (list.length) list[Math.max(0, Math.min(list.length - 1, index))].focus();
+    };
+    const open = () => {
+        if (trigger.disabled) return;
+        _closeMenuSelect();
+        const box = trigger.getBoundingClientRect();
+        Object.assign(menu.style, { left: `${box.left}px`, top: `${box.bottom + 2}px`, minWidth: `${box.width}px` });
+        menu.hidden = false;
+        trigger.setAttribute("aria-expanded", "true");
+        _openMenuSelect = { wrap, menu, trigger };
+        focusAt(0);
+    };
+    trigger.addEventListener("click", () => (_openMenuSelect?.trigger === trigger ? _closeMenuSelect() : open()));
+    trigger.addEventListener("keydown", event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); open(); }
     });
-
-    TABS[locA.tabIdx].panes[locA.paneIdx] = b;
-    TABS[locB.tabIdx].panes[locB.paneIdx] = a;
-
-    [...new Set([locA.tabIdx, locB.tabIdx])].forEach(tabIdx => _rebuildTabContent(tabIdx, paneElMap));
-    _pulsePane(a);
-    _pulsePane(b);
-    window.__embedLogSchedulePersist?.();
-}
-
-function _buildSwapTargetOptions(select, fromPaneId) {
-    select.innerHTML = "";
-    const placeholder = document.createElement("option");
-    placeholder.value = "";
-    placeholder.textContent = "swap with…";
-    placeholder.selected = true;
-    select.appendChild(placeholder);
-
-    PANES.forEach(otherId => {
-        if (otherId === fromPaneId) return;
-        const loc = _findPaneLocation(otherId);
-        const tabLabel = loc ? TABS[loc.tabIdx].label : "?";
-        const opt = document.createElement("option");
-        opt.value = otherId;
-        opt.textContent = `${paneLabel(otherId)} · ${tabLabel}`;
-        select.appendChild(opt);
+    menu.addEventListener("click", event => {
+        const option = event.target.closest('[role="option"]');
+        if (!option) return;
+        _closeMenuSelect();
+        onPick(option.dataset.value);
     });
+    menu.addEventListener("keydown", event => {
+        const list = options();
+        const at = list.indexOf(document.activeElement);
+        if (event.key === "ArrowDown") { event.preventDefault(); focusAt(at + 1); }
+        else if (event.key === "ArrowUp") { event.preventDefault(); focusAt(at - 1); }
+        else if (event.key === "Home") { event.preventDefault(); focusAt(0); }
+        else if (event.key === "End") { event.preventDefault(); focusAt(list.length - 1); }
+        else if ((event.key === "Enter" || event.key === " ") && at >= 0) {
+            event.preventDefault();
+            _closeMenuSelect();
+            onPick(list[at].dataset.value);
+        } else if (event.key === "Escape") { event.preventDefault(); _closeMenuSelect(); trigger.focus(); }
+        else if (event.key === "Tab") _closeMenuSelect();
+    });
+    return wrap;
 }
 
-// Hover popup on tab labels — compact place for pane-swap controls.
+function _viewName(id) {
+    return windowSpaceViewTitle(id) || paneLabel(id);
+}
+
+function _swapTargetGroups(fromPaneId) {
+    // Swapping is between views that are in a view; hidden ones are brought back with "Add".
+    const items = windowSpaceViewIds().filter(id => id !== fromPaneId && windowSpaceFindView(id)).map(id => ({
+        value: id,
+        name: _viewName(id),
+        detail: TABS[windowSpaceFindView(id).tabIdx].label,
+    }));
+    return items.length ? [{ items }] : [];
+}
+
+function _addPaneGroups(tabIdx) {
+    const hidden = windowSpaceHiddenViews().map(id => ({ value: id, name: _viewName(id) }));
+    const movable = windowSpaceViewIds().filter(id => {
+        const loc = windowSpaceFindView(id);
+        return loc && loc.tabIdx !== tabIdx && windowSpaceCanRemove(id);
+    }).map(id => ({ value: id, name: _viewName(id), detail: TABS[windowSpaceFindView(id).tabIdx].label }));
+    return [
+        ...(hidden.length ? [{ label: "Hidden", items: hidden }] : []),
+        ...(movable.length ? [{ label: "Move from another view", items: movable }] : []),
+    ];
+}
+
+// Hover popup on tab labels — compact place for pane controls (swap, add, remove).
 (function _setupTabSwapPopup() {
     const tabBar = document.getElementById("tab-bar");
     if (!tabBar) return;
@@ -255,6 +387,7 @@ function _buildSwapTargetOptions(select, fromPaneId) {
     let hideTimer = null;
 
     function hideMenu() {
+        _closeMenuSelect();
         menu.classList.remove("open");
     }
 
@@ -267,16 +400,28 @@ function _buildSwapTargetOptions(select, fromPaneId) {
         clearTimeout(hideTimer);
     }
 
-    function showForButton(btn) {
+    function showForButton(btn, open = true) {
+        // Older static reports do not embed the window space: no layout editing there.
+        if (typeof windowSpaceFindView !== "function") {
+            hideMenu();
+            return;
+        }
+        // In UNWRAP mode a tab is one pane and data-tab-idx is the pane's index, not a
+        // view's: the menu would edit the wrong group. The layout is edited when grouped.
+        if (state.unwrap) {
+            hideMenu();
+            return;
+        }
         const tabIdx = Number(btn.dataset.tabIdx);
         if (!Number.isInteger(tabIdx) || !TABS[tabIdx]) return;
 
         const panes = TABS[tabIdx].panes;
+        _closeMenuSelect();
         menu.innerHTML = "";
 
         const title = document.createElement("div");
         title.className = "tab-swap-title";
-        title.textContent = `Swap panes in “${TABS[tabIdx].label}”`;
+        title.textContent = `Panes in “${TABS[tabIdx].label}”`;
         menu.appendChild(title);
 
         panes.forEach(paneId => {
@@ -285,28 +430,97 @@ function _buildSwapTargetOptions(select, fromPaneId) {
 
             const name = document.createElement("span");
             name.className = "tab-swap-pane-name";
-            name.textContent = paneLabel(paneId);
+            name.textContent = _viewName(paneId);
 
-            const select = document.createElement("select");
-            select.className = "tab-swap-select";
-            _buildSwapTargetOptions(select, paneId);
-            select.addEventListener("change", () => {
-                const target = select.value;
-                if (!target) return;
-                _swapPanes(paneId, target);
-                showForButton(btn); // refresh options + tab membership labels
+            const swapGroups = _swapTargetGroups(paneId);
+            const select = _createMenuSelect({
+                placeholder: "swap with…",
+                ariaLabel: `Swap ${_viewName(paneId)} with`,
+                groups: swapGroups,
+                disabled: !swapGroups.length,
+                onPick: target => {
+                    windowSpaceSwapViews(paneId, target);
+                    showForButton(btn); // refresh options + tab membership labels
+                },
+            });
+
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "tab-swap-remove";
+            remove.textContent = "✕";
+            remove.disabled = !windowSpaceCanRemove(paneId);
+            remove.title = remove.disabled
+                ? "A view keeps at least one pane"
+                : "Remove from this view (the source keeps recording)";
+            remove.setAttribute("aria-label", `Remove ${_viewName(paneId)} from this view`);
+            remove.addEventListener("click", () => {
+                windowSpaceRemoveView(paneId);
+                showForButton(btn);
             });
 
             row.appendChild(name);
             row.appendChild(select);
+            row.appendChild(remove);
             menu.appendChild(row);
         });
 
-        const rect = btn.getBoundingClientRect();
-        menu.style.left = `${Math.max(8, rect.left)}px`;
-        menu.style.top = `${rect.bottom + 6}px`;
-        menu.classList.add("open");
+        const addRow = document.createElement("div");
+        addRow.className = "tab-swap-row tab-add-row";
+        const addLabel = document.createElement("span");
+        addLabel.className = "tab-swap-pane-name";
+        addLabel.textContent = "Add";
+        const addGroups = _addPaneGroups(tabIdx);
+        const addSelect = _createMenuSelect({
+            placeholder: "add pane…",
+            ariaLabel: `Add a pane to ${TABS[tabIdx].label}`,
+            groups: addGroups,
+            disabled: !addGroups.length,
+            title: addGroups.length ? "" : "Every source is already in this view",
+            onPick: value => {
+                windowSpaceAddView(tabIdx, value);
+                showForButton(btn);
+            },
+        });
+        addRow.append(addLabel, addSelect);
+        menu.appendChild(addRow);
+
+        const closed = windowSpaceHiddenViews();
+        if (closed.length) {
+            const direct = document.createElement("div");
+            direct.className = "tab-closed-views";
+            closed.forEach(id => {
+                const add = document.createElement("button");
+                add.type = "button";
+                add.className = "tab-add-view";
+                add.dataset.addView = id;
+                add.textContent = `+ ${_viewName(id)}`;
+                add.title = `Add ${_viewName(id)} to this view`;
+                add.setAttribute("aria-label", `Add ${_viewName(id)} to this view`);
+                add.addEventListener("click", () => {
+                    windowSpaceAddView(tabIdx, id);
+                    showForButton(btn);
+                });
+                direct.appendChild(add);
+            });
+            menu.appendChild(direct);
+        }
+
+        if (open) {
+            const rect = btn.getBoundingClientRect();
+            menu.style.left = `${Math.max(8, rect.left)}px`;
+            menu.style.top = `${rect.bottom + 6}px`;
+            menu.classList.add("open");
+        }
     }
+
+    window.__embedLogRefreshClosedViews = function __embedLogRefreshClosedViews() {
+        if (state.unwrap) return;
+        const activeBtn = tabBar.querySelector(`.tab-btn[data-tab-idx="${state.activeTab}"]`);
+        if (!activeBtn || !TABS[state.activeTab]) return;
+        const wasOpen = menu.classList.contains("open");
+        showForButton(activeBtn, false);
+        if (wasOpen) menu.classList.add("open");
+    };
 
     tabBar.addEventListener("mouseover", ev => {
         const btn = ev.target.closest(".tab-btn");
@@ -324,15 +538,178 @@ function _buildSwapTargetOptions(select, fromPaneId) {
 
     menu.addEventListener("mouseenter", cancelHide);
     menu.addEventListener("mouseleave", scheduleHide);
+    // A dropdown inside the popup can close under the pointer without a mouseleave;
+    // the popup would then stay open. Any move away from it and the tab bar hides it.
+    document.addEventListener("mousemove", ev => {
+        if (!menu.classList.contains("open")) return;
+        if (menu.contains(ev.target) || tabBar.contains(ev.target)) return;
+        scheduleHide();
+    });
 })();
 
 // ---------------------------------------------------------------------------
 // Filter inputs
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Per-pane log level filter ("Levels" button next to Highlight)
+// ---------------------------------------------------------------------------
+const _levelControlRefreshers = new Map(); // paneId -> refresh button label/visibility
+
+function _closeLevelMenus(except = null) {
+    document.querySelectorAll('.level-filter').forEach(wrap => {
+        if (wrap === except) return;
+        const menu = wrap.querySelector('.level-menu');
+        if (menu && !menu.hidden) {
+            menu.hidden = true;
+            wrap.querySelector('.level-mode')?.setAttribute('aria-expanded', 'false');
+        }
+    });
+}
+document.addEventListener('click', event => {
+    _closeLevelMenus(event.target.closest?.('.level-filter') || null);
+});
+
+function _setupLevelControl(id, after) {
+    const wrap = document.createElement('span');
+    wrap.className = 'level-filter';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'level-mode';
+    button.setAttribute('aria-haspopup', 'true');
+    button.setAttribute('aria-expanded', 'false');
+    const menu = document.createElement('div');
+    menu.className = 'level-menu';
+    menu.hidden = true;
+    menu.setAttribute('role', 'group');
+    menu.setAttribute('aria-label', 'Visible log levels');
+    wrap.append(button, menu);
+    after.after(wrap);
+
+    const refreshButton = () => {
+        const defs = paneLevelDefs(id);
+        wrap.hidden = defs.length === 0;
+        const hidden = hiddenLevelCount(id);
+        button.textContent = hidden ? `Levels ${defs.length - hidden}/${defs.length}` : 'Levels';
+        button.classList.toggle('filtered', hidden > 0);
+        button.title = hidden
+            ? `${hidden} log level${hidden === 1 ? '' : 's'} hidden in this pane`
+            : 'Choose which log levels this pane shows';
+    };
+    const applyChange = () => {
+        refreshButton();
+        rerenderPane(id);
+        updatePaneSearch(id);
+    };
+    const renderMenu = () => {
+        const defs = paneLevelDefs(id);
+        const counts = countLevels(id, state.rawLines[id] || []);
+        const hidden = hiddenLevels(id);
+        menu.replaceChildren();
+        for (const def of defs) {
+            const label = document.createElement('label');
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.checked = !hidden.has(def.id);
+            box.dataset.level = def.id;
+            box.addEventListener('change', () => {
+                setLevelVisible(id, def.id, box.checked);
+                applyChange();
+            });
+            const name = document.createElement('span');
+            name.className = 'level-name';
+            name.textContent = def.label;
+            const count = document.createElement('span');
+            count.className = 'level-count';
+            count.textContent = (counts.get(def.id) || 0).toLocaleString();
+            label.append(box, name, count);
+            menu.append(label);
+        }
+        const all = document.createElement('button');
+        all.type = 'button';
+        all.className = 'level-show-all';
+        all.textContent = 'Show all';
+        all.addEventListener('click', () => {
+            showAllLevels(id);
+            applyChange();
+            renderMenu();
+        });
+        menu.append(all);
+    };
+    button.addEventListener('click', () => {
+        if (menu.hidden) {
+            renderMenu();
+            menu.hidden = false;
+            button.setAttribute('aria-expanded', 'true');
+            menu.querySelector('input')?.focus();
+        } else {
+            menu.hidden = true;
+            button.setAttribute('aria-expanded', 'false');
+        }
+    });
+    menu.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        menu.hidden = true;
+        button.setAttribute('aria-expanded', 'false');
+        button.focus();
+    });
+    _levelControlRefreshers.set(id, refreshButton);
+    refreshButton();
+}
+
+// Level definitions arrive with the server config, possibly after panes exist.
+window.__embedLogRefreshLevelControls = () => {
+    for (const refresh of _levelControlRefreshers.values()) refresh();
+};
+
+const FILTER_INPUT_DEBOUNCE_MS = 150;
+
 export function _uiSetupPane(id) {
     const input = document.querySelector(`.filter-input[data-pane="${id}"]`);
-    if (input) {
-        input.addEventListener("input", () => {
+    if (input && !input.dataset.searchInitialized) {
+        input.dataset.searchInitialized = 'true';
+        const mode = document.createElement('button');
+        mode.type = 'button';
+        mode.className = 'search-mode';
+        mode.textContent = 'Highlight';
+        mode.setAttribute('aria-pressed', String(!!state.searches[id]));
+        mode.title = 'Find and count a literal phrase without hiding surrounding lines';
+        const controls = document.createElement('span');
+        controls.className = 'search-controls';
+        controls.hidden = !state.searches[id];
+        controls.innerHTML = '<button type="button" class="search-prev" aria-label="Previous match" title="Previous match (Shift+Enter)">▲</button><span class="search-count" role="status" aria-live="polite"></span><button type="button" class="search-next" aria-label="Next match" title="Next match (Enter)">▼</button>';
+        input.after(mode, controls);
+        input.setAttribute('aria-label', 'Filter or highlight phrase');
+        controls.querySelector('.search-prev').addEventListener('click', () => navigate(-1));
+        controls.querySelector('.search-next').addEventListener('click', () => navigate(1));
+        input.addEventListener('keydown', event => {
+            if (event.isComposing) return;
+            if (state.searches[id] && (event.key === 'Enter' || event.key === 'F3')) {
+                event.preventDefault();
+                navigate(event.shiftKey ? -1 : 1);
+            } else if (event.key === 'Enter') {
+                flushPendingApply();
+            }
+        });
+        const apply = async () => {
+            if (mode.getAttribute('aria-pressed') === 'true') {
+                state.filters[id] = null;
+                input.classList.remove('invalid');
+                input.placeholder = 'Highlight phrase…';
+                const search = new PhraseSearch(input.value);
+                state.searches[id] = search;
+                search.loading = !!search.phrase && !!window.__embedLogLoadSearchHistory;
+                rerenderPane(id);
+                if (search.loading) {
+                    try { await window.__embedLogLoadSearchHistory(id); }
+                    catch (error) { search.error = error.message; }
+                    search.loading = false;
+                    if (state.searches[id] === search) rerenderPane(id);
+                }
+                return;
+            }
+            state.searches[id] = null;
+            input.placeholder = 'Filter (regex)…';
             const val = input.value.trim();
             if (!val) {
                 state.filters[id] = null;
@@ -349,7 +726,46 @@ export function _uiSetupPane(id) {
                 }
             }
             rerenderPane(id);
+        };
+        // Filtering or highlighting scans every line of the pane, so apply it
+        // once typing pauses rather than on every keystroke.
+        let pendingApply = null;
+        let applying = null;
+        const sessionId = () => window.__embedLogSession?.id;
+        let pendingSession;
+        function flushPendingApply() {
+            if (pendingApply !== null) {
+                clearTimeout(pendingApply);
+                pendingApply = null;
+                if (input.isConnected && pendingSession === sessionId()) applying = apply();
+            }
+        }
+        async function navigate(direction) {
+            if (!input.isConnected) return;
+            flushPendingApply();
+            const search = state.searches[id];
+            const value = input.value;
+            const session = sessionId();
+            if (search?.loading) await applying;
+            if (input.isConnected && session === sessionId() && input.value === value && state.searches[id] === search) {
+                navigatePaneSearch(id, direction);
+            }
+        }
+        input.addEventListener('input', () => {
+            clearTimeout(pendingApply);
+            pendingSession = sessionId();
+            pendingApply = setTimeout(flushPendingApply, FILTER_INPUT_DEBOUNCE_MS);
         });
+        mode.addEventListener('click', () => {
+            clearTimeout(pendingApply);
+            pendingApply = null;
+            const enabled = mode.getAttribute('aria-pressed') !== 'true';
+            mode.setAttribute('aria-pressed', String(enabled));
+            controls.hidden = !enabled;
+            applying = apply();
+        });
+        _setupLevelControl(id, controls);
+        updatePaneSearch(id);
     }
 
 
@@ -517,92 +933,3 @@ export function _uiSetupTxPane(id) {
 if (window.__embedLogProfile?.capabilities?.tx) {
     PANES.forEach(_uiSetupTxPane);
 }
-
-// ---------------------------------------------------------------------------
-// Splitter drag — delegated, with pointer + mouse + touch fallback
-// (Safari/macOS trackpad friendly)
-// ---------------------------------------------------------------------------
-(function setupSplitterDrag() {
-    function findNeighborPanes(splitter) {
-        const tabContent = splitter.parentElement;
-        let paneLeft = null, paneRight = null, passed = false;
-        for (const child of tabContent.children) {
-            if (child === splitter) { passed = true; continue; }
-            if (child.classList.contains("pane")) {
-                if (!passed) paneLeft = child;
-                else if (!paneRight) paneRight = child;
-            }
-        }
-        return { tabContent, paneLeft, paneRight };
-    }
-
-    function eventX(ev) {
-        if (ev.touches && ev.touches[0]) return ev.touches[0].clientX;
-        if (ev.changedTouches && ev.changedTouches[0]) return ev.changedTouches[0].clientX;
-        return ev.clientX;
-    }
-
-    function startDrag(splitter, ev) {
-        const { tabContent, paneLeft, paneRight } = findNeighborPanes(splitter);
-        if (!paneLeft || !paneRight) return;
-
-        ev.preventDefault();
-        splitter.classList.add("dragging");
-        document.body.style.cursor = "col-resize";
-
-        const startX = eventX(ev);
-        const startLeftW = paneLeft.getBoundingClientRect().width;
-        const totalW = tabContent.getBoundingClientRect().width - splitter.offsetWidth;
-
-        function onMove(moveEv) {
-            moveEv.preventDefault();
-            const x = eventX(moveEv);
-            const newLeft = Math.min(Math.max(startLeftW + x - startX, 120), totalW - 120);
-            paneLeft.style.flex = "none";
-            paneRight.style.flex = "none";
-            paneLeft.style.width = newLeft + "px";
-            paneRight.style.width = (totalW - newLeft) + "px";
-        }
-
-        function onEnd() {
-            splitter.classList.remove("dragging");
-            document.body.style.cursor = "";
-            window.removeEventListener("pointermove", onMove);
-            window.removeEventListener("pointerup", onEnd);
-            window.removeEventListener("pointercancel", onEnd);
-            window.removeEventListener("mousemove", onMove);
-            window.removeEventListener("mouseup", onEnd);
-            window.removeEventListener("touchmove", onMove);
-            window.removeEventListener("touchend", onEnd);
-            window.removeEventListener("touchcancel", onEnd);
-        }
-
-        // Register all move/end listeners; whichever event model fires will work.
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onEnd);
-        window.addEventListener("pointercancel", onEnd);
-        window.addEventListener("mousemove", onMove);
-        window.addEventListener("mouseup", onEnd);
-        window.addEventListener("touchmove", onMove, { passive: false });
-        window.addEventListener("touchend", onEnd);
-        window.addEventListener("touchcancel", onEnd);
-    }
-
-    document.addEventListener("pointerdown", ev => {
-        const splitter = ev.target.closest(".splitter");
-        if (!splitter) return;
-        startDrag(splitter, ev);
-    });
-
-    document.addEventListener("mousedown", ev => {
-        const splitter = ev.target.closest(".splitter");
-        if (!splitter) return;
-        startDrag(splitter, ev);
-    });
-
-    document.addEventListener("touchstart", ev => {
-        const splitter = ev.target.closest(".splitter");
-        if (!splitter) return;
-        startDrag(splitter, ev);
-    }, { passive: false });
-})();

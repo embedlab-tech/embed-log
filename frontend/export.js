@@ -7,7 +7,7 @@ import {
 const STATIC_EXPORT_PROFILE =
     typeof STATIC_PROFILE !== 'undefined' ? STATIC_PROFILE : window.__embedLogProfile;
 
-import { renderPaneWindow, updateJumpBtn, getLine } from './lines.js';
+import { renderPaneWindow, updateJumpBtn, getLine, hydratePaneRows, refreshStatsUi, markerForExport } from './lines.js';
 
 import { state, TABS, PANES, PANE_LABELS } from './state.js';
 import { isEditableTarget, isComposingEvent } from './keyboard.js';
@@ -34,10 +34,11 @@ export async function exportHtmlSnapshot(options = {}) {
         // whatever the browser has cached from a previous page load.
         // ------------------------------------------------------------------
         const ASSETS = [
-            "profile.js", "renderPane.js", "renderToolbar.js", "viewer.css",
+            "profile.js", "keyboard.js", "windowSpace.js", "renderPane.js", "renderToolbar.js", "viewer.css",
             "pluginRuntime.js", "state.js", "themes.js", "settings.js", "fontsize.js",
-            "ansi.js", "timeSync.js", "lines.js", "tabs.js", "tabcreate.js",
+            "ansi.js", "levels.js", "search.js", "timeSync.js", "lines.js", "tabs.js", "tabcreate.js",
             "ui.js", "export.js", "postprocess.js", "selection.js", "tsparse.js", "import.js",
+            "traceData.js", "traceConfig.js", "timeline.js", "tracePanels.js", "trace.js",
         ];
 
 
@@ -66,8 +67,9 @@ export async function exportHtmlSnapshot(options = {}) {
             const src = await r.text();
             return a.endsWith(".js") ? _escJs(_stripModuleSyntax(src)) : src;
         }));
-        const [profileJs, renderPaneJs, renderToolbarJs, css, pluginRuntimeJs, stateJs, themesJs, settingsJs, fontsizeJs,
-               ansiJs, linesJs, tabsJs, tabcreateJs, uiJs, exportJs, postprocessJs, selectionJs, tsparseJs, importJs] = texts;
+        const [profileJs, keyboardJs, windowSpaceJs, renderPaneJs, renderToolbarJs, css, pluginRuntimeJs, stateJs, themesJs, settingsJs, fontsizeJs,
+               ansiJs, levelsJs, searchJs, timeSyncJs, linesJs, tabsJs, tabcreateJs, uiJs, exportJs, postprocessJs, selectionJs, tsparseJs, importJs,
+               traceDataJs, traceConfigJs, traceTimelineJs, tracePanelsJs, traceJs] = texts;
 
 
         // ------------------------------------------------------------------
@@ -112,6 +114,9 @@ export async function exportHtmlSnapshot(options = {}) {
             `window.__embedLogFrontendPlugins = ${_safeJson(Object.fromEntries(activePluginNames.map(name => [name, frontendPlugins[name]])))};\n` +
             `window.__embedLogPanePlugins = ${_safeJson(panePlugins)};\n` +
             `window.__embedLogPluginScripts = ${_safeJson(pluginScripts)};\n` +
+            `window.__embedLogMerges = ${_safeJson(window.__embedLogMerges || [])};\n` +
+            `window.__embedLogTimelines = ${_safeJson(window.__embedLogTimelines || [])};\n` +
+            (window.__embedLogSourceLevels ? `window.__embedLogSourceLevels = ${_safeJson(window.__embedLogSourceLevels)};\n` : "") +
             `window.__embedLogInitialPanePluginUiState = ${_safeJson(panePluginUiState)};\n` +
             `window.__embedLogInitialThemeState = ${_safeJson(themeState)};\n` +
             `window.__embedLogInitialTimestampMode = ${_safeJson(state.timestampMode === "hidden" ? state.sessionTimestampMode : state.timestampMode)};\n` +
@@ -136,14 +141,25 @@ export async function exportHtmlSnapshot(options = {}) {
         }
 
         // Compact tuple: [ts, text, isTx, meta|null]
-        function _compactEntry(line) {
+        function _compactEntry(line, text) {
             if (Array.isArray(line)) return line;
             const meta = {};
             if (line.absTs != null) meta.absTs = line.absTs;
             if (Number.isFinite(line.absNum)) meta.absNum = line.absNum;
             if (line.relTs != null) meta.relTs = line.relTs;
             if (Number.isFinite(line.relNum)) meta.relNum = line.relNum;
-            return [line.ts, _rawOf(line), line.isTx, Object.keys(meta).length ? meta : null];
+            if (line.sourceId) meta.sourceId = line.sourceId;
+            if (line.level) meta.level = line.level;
+            if (line.sessionId) meta.sessionId = line.sessionId;
+            // Markers name server line indexes; without it the page would use positions.
+            const lineIdx = line.serverLineIdx ?? line.lineIdx;
+            if (Number.isFinite(lineIdx)) meta.lineIdx = lineIdx;
+            if (Number.isFinite(line.sequence)) meta.sequence = line.sequence;
+            if (Number.isFinite(line.recordOrdinal)) meta.recordOrdinal = line.recordOrdinal;
+            if (Number.isFinite(line.originalBytes)) meta.originalBytes = line.originalBytes;
+            if (line.traceSource) meta.traceSource = line.traceSource;
+            if (Number.isFinite(line.traceNs)) meta.traceNs = line.traceNs;
+            return [line.ts, text ?? _rawOf(line), line.isTx, Object.keys(meta).length ? meta : null];
         }
 
         const logData = options.logData || {};
@@ -152,20 +168,13 @@ export async function exportHtmlSnapshot(options = {}) {
             PANES.forEach(id => {
                 const lines = state.rawLines[id] || [];
                 if (!lines.length) return;
-                paneDataTags += `<script type="application/json" data-pane="${id}">${_safeJson(lines.map(_compactEntry))}</script>\n`;
+                paneDataTags += `<script type="application/json" data-pane="${id}">${_safeJson(lines.map(line => _compactEntry(line)))}</script>\n`;
             });
         } else {
             // Custom logData passed in (e.g. from selection export)
             Object.entries(options.logData).forEach(([paneId, entries]) => {
                 if (!entries || !entries.length) return;
-                paneDataTags += `<script type="application/json" data-pane="${paneId}">${_safeJson(entries.map(e => {
-                    const meta = {};
-                    if (e.absTs != null) meta.absTs = e.absTs;
-                    if (Number.isFinite(e.absNum)) meta.absNum = e.absNum;
-                    if (e.relTs != null) meta.relTs = e.relTs;
-                    if (Number.isFinite(e.relNum)) meta.relNum = e.relNum;
-                    return [e.ts, e.text, e.isTx, Object.keys(meta).length ? meta : null];
-                }))}</script>\n`;
+                paneDataTags += `<script type="application/json" data-pane="${paneId}">${_safeJson(entries.map(e => _compactEntry(e, e.text)))}</script>\n`;
             });
         }
         // ------------------------------------------------------------------
@@ -184,6 +193,11 @@ export async function exportHtmlSnapshot(options = {}) {
             return `    <div class="tab-content" id="tab-content-${i}">\n${inner}\n    </div>`;
         }).join("\n");
 
+        // Panes removed from every view are still in PANES, so the page can add them
+        // back: give them elements, parked out of sight like in the live viewer.
+        const hiddenPanesHtml = PANES.filter(id => !TABS.some(tab => tab.panes.includes(id)))
+            .map(id => _paneHtml(id)).join("\n");
+
         // ------------------------------------------------------------------
         // Bootstrap: lazy hydration via compact JSON + windowed rendering
         // ------------------------------------------------------------------
@@ -191,13 +205,16 @@ export async function exportHtmlSnapshot(options = {}) {
         const bootstrapJs = `(function () {
     "use strict";
     window.wsSend = function () {};
+    if (typeof rebuildLayout === "function") {
+        rebuildLayout();
+    }
     if (typeof hydratePanesFromJson === "function") {
         hydratePanesFromJson();
     }
     if (typeof window.__embedLogUpdateTimestampModeUi === "function") {
         window.__embedLogUpdateTimestampModeUi();
     }
-    var _markers = ${_safeJson(Object.values(state.markers).flat() || [])};
+    var _markers = ${_safeJson(Object.entries(state.markers).flatMap(([paneId, list]) => (list || []).map(marker => markerForExport(paneId, marker))))};
     if (_markers.length) {
         state.markers = {};
         _markers.forEach(function (m) {
@@ -217,7 +234,7 @@ export async function exportHtmlSnapshot(options = {}) {
         var flat = [];
         Object.keys(state.markers).forEach(function (pid) {
             (state.markers[pid] || []).forEach(function (mk) {
-                flat.push({ paneId: pid, lineIdx: mk.lineIdx, numTs: mk.numTs });
+                flat.push(Object.assign({}, mk, { paneId: pid }));
             });
         });
         flat.sort(function (a, b) { return (a.numTs || 0) - (b.numTs || 0); });
@@ -228,8 +245,11 @@ export async function exportHtmlSnapshot(options = {}) {
             if (TABS[t].panes.indexOf(target.paneId) >= 0) { tabIdx = t; break; }
         }
         if (tabIdx >= 0 && typeof switchTab === 'function') switchTab(tabIdx);
-        if (typeof ensureLineVisible === 'function') ensureLineVisible(target.paneId, target.lineIdx, { align: 'center' });
-        var div = document.querySelector('#log-' + target.paneId + ' [data-idx="' + target.lineIdx + '"]');
+        // Markers name server line indexes; find the row that holds that line.
+        var rawIdx = typeof markerRawIndex === 'function' ? markerRawIndex(target.paneId, target) : target.lineIdx;
+        if (rawIdx === null) return;
+        if (typeof ensureLineVisible === 'function') ensureLineVisible(target.paneId, rawIdx, { align: 'center' });
+        var div = document.querySelector('#log-' + target.paneId + ' [data-idx="' + rawIdx + '"]');
         if (!div) return;
         var logEl = document.getElementById('log-' + target.paneId);
         if (!logEl) return;
@@ -261,7 +281,7 @@ export async function exportHtmlSnapshot(options = {}) {
     <div class="download-raw-head">Download raw logs</div>
     <div class="download-raw-body">
         <button id="btn-download-merged" class="download-raw-opt">Merged (.log) — all panes interleaved</button>
-        <button id="btn-download-split" class="download-raw-opt">Per pane (.log files) — one file per source</button>
+        <button id="btn-download-split" class="download-raw-opt">Per pane (.zip) — all sources</button>
     </div>
 </div>
 
@@ -269,20 +289,28 @@ export async function exportHtmlSnapshot(options = {}) {
 
 <div id="container">
 ${tabContentsHtml}
+<div id="hidden-panes">
+${hiddenPanesHtml}
+</div>
 </div>
 
 <script>${configJs}</script>
 ${paneDataTags}
 <script>${profileJs}</script>
+<script>${keyboardJs}</script>
 <script>${renderPaneJs}</script>
 <script>${renderToolbarJs}</script>
 <script>${pluginRuntimeJs}</script>
 ${pluginScriptTags}
 <script>${stateJs}</script>
+<script>${windowSpaceJs}</script>
 <script>${themesJs}</script>
 <script>${settingsJs}</script>
 <script>${fontsizeJs}</script>
 <script>${ansiJs}</script>
+<script>${levelsJs}</script>
+<script>${searchJs}</script>
+<script>${timeSyncJs}</script>
 <script>${linesJs}</script>
 <script>${tabsJs}</script>
 <script>${tabcreateJs}</script>
@@ -292,6 +320,11 @@ ${pluginScriptTags}
 <script>${selectionJs}</script>
 <script>${tsparseJs}</script>
 <script>${importJs}</script>
+<script>${traceDataJs}</script>
+<script>${traceConfigJs}</script>
+<script>${traceTimelineJs}</script>
+<script>${tracePanelsJs}</script>
+<script>${traceJs}</script>
 <script>${bootstrapJs}</script>
 </body>
 </html>`;
@@ -422,22 +455,119 @@ function downloadRawMerged() {
 // ---------------------------------------------------------------------------
 // Download raw — popup menu (merged or per pane)
 // ---------------------------------------------------------------------------
-function downloadRawSplit() {
-    PANES.forEach(id => {
-        const lines = state.rawLines[id] || [];
-        if (!lines.length) return;
-        const text = lines.map((_, idx) => {
-            const line = getLine(id, idx);
-            return line ? `[${line.ts}] ${_cleanMessage(line.rawText)}` : "";
-        }).filter(Boolean).join("\n");
-        const blob = new Blob([text + "\n"], { type: "text/plain" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
+async function downloadRawSplit() {
+    const files = [];
+    const names = new Set();
+    try {
+        for (const id of PANES) {
+            const session = window.__embedLogSession;
+            const sourceFile = session?.source_files?.[id];
+            if (session?.id && sourceFile) {
+                const filename = sourceFile.split(/[\\/]/).pop();
+                const response = await fetch(`/sessions/${encodeURIComponent(session.id)}/${encodeURIComponent(filename)}`);
+                if (!response.ok) throw new Error(`Cannot read saved logs for ${id}: HTTP ${response.status}`);
+                files.push({ name: _zipEntryName(id, names), data: new Uint8Array(await response.arrayBuffer()) });
+                continue;
+            }
+            const lines = state.rawLines[id] || [];
+            if (!lines.length) continue;
+            const text = lines.map((_, idx) => {
+                const line = getLine(id, idx);
+                return line ? `[${line.ts}] ${_cleanMessage(line.rawText)}` : "";
+            }).filter(Boolean).join("\n");
+            files.push({ name: _zipEntryName(id, names), data: new TextEncoder().encode(text + '\n') });
+        }
+        if (!files.length) return;
+        const url = URL.createObjectURL(_zipLogs(files));
+        const a = document.createElement('a');
         a.href = url;
-        a.download = `${id}.log`;
+        a.download = 'embed-log-panes.zip';
         a.click();
-        URL.revokeObjectURL(url);
-    });
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+        alert(`Unable to download logs: ${error.message}`);
+    }
+}
+
+// Readable, portable file name for a pane inside the ZIP: whitespace becomes
+// "_", characters that are invalid on Windows/macOS/Linux become "_", Windows
+// device names get a "_" suffix, and remaining (case-insensitive) collisions
+// get a numeric suffix.
+function _zipEntryName(paneId, used) {
+    const base = String(paneId)
+        .replace(/\s+/g, "_")
+        .replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, "_")
+        .replace(/^\.+/, "_") || "pane";
+    // Windows refuses device names as file names, even with an extension.
+    const safeBase = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(base) ? `${base}_` : base;
+    let name = `${safeBase}.log`;
+    for (let n = 2; used.has(name.toLowerCase()); n++) name = `${safeBase}_${n}.log`;
+    used.add(name.toLowerCase());
+    return name;
+}
+
+// Table-driven CRC-32 (IEEE 802.3): about 8x faster than the bitwise loop,
+// which matters because hashing runs on the UI thread.
+let _crcTable = null;
+function _crc32(data) {
+    if (!_crcTable) {
+        _crcTable = new Uint32Array(256);
+        for (let n = 0; n < 256; n++) {
+            let c = n;
+            for (let bit = 0; bit < 8; bit++) c = (c >>> 1) ^ ((c & 1) ? 0xedb88320 : 0);
+            _crcTable[n] = c >>> 0;
+        }
+    }
+    let crc = 0xffffffff;
+    for (let i = 0; i < data.length; i++) crc = _crcTable[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
+// Stored ZIP needs no external library and works in offline HTML exports.
+function _zipLogs(files) {
+    const parts = [], directory = [];
+    let offset = 0, directorySize = 0;
+    if (files.length > 65535) throw new Error('Too many panes for ZIP');
+    for (const { name, data } of files) {
+        const filename = new TextEncoder().encode(name);
+        // shortcut: classic ZIP is limited to 4 GiB; use ZIP64 for larger browser exports.
+        if (filename.length > 65535 || offset + data.length + filename.length + 30 > 0xffffffff) {
+            throw new Error('Logs exceed the 4 GiB ZIP limit');
+        }
+        const crc = _crc32(data);
+        const local = new Uint8Array(30), lv = new DataView(local.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(6, 0x800, true);
+        lv.setUint16(12, 33, true); // 1980-01-01
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, data.length, true);
+        lv.setUint32(22, data.length, true);
+        lv.setUint16(26, filename.length, true);
+        parts.push(local, filename, data);
+        const central = new Uint8Array(46), cv = new DataView(central.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x800, true);
+        cv.setUint16(14, 33, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, data.length, true);
+        cv.setUint32(24, data.length, true);
+        cv.setUint16(28, filename.length, true);
+        cv.setUint32(42, offset, true);
+        directory.push(central, filename);
+        offset += local.length + filename.length + data.length;
+        directorySize += central.length + filename.length;
+    }
+    if (offset + directorySize + 22 > 0xffffffff) throw new Error('Logs exceed the 4 GiB ZIP limit');
+    const end = new Uint8Array(22), ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, files.length, true);
+    ev.setUint16(10, files.length, true);
+    ev.setUint32(12, directorySize, true);
+    ev.setUint32(16, offset, true);
+    return new Blob([...parts, ...directory, end], { type: 'application/zip' });
 }
 
 function _toggleRawMenu() {
@@ -513,8 +643,10 @@ export function hydratePanesFromJson() {
 
             // Keep compact tuples in state; lines are parsed/analyzed lazily
             // when the virtual renderer needs to display a raw index.
-            state.rawLines[paneId] = tuples;
-
+            if (!PANES.includes(paneId)) return;
+            hydratePaneRows(paneId, tuples);
+            // The compact arrays own the data now; release the duplicate JSON payload.
+            script.remove();
 
             // Scroll to top on initial load (consistent with legacy behavior)
             state.atBottom[paneId] = false;
@@ -522,6 +654,8 @@ export function hydratePanesFromJson() {
             console.error("Failed to parse JSON data for pane", paneId, e);
         }
     });
+
+    refreshStatsUi();
 
     // Render the visible window for each hydrated pane
     PANES.forEach(id => {

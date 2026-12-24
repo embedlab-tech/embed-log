@@ -6,8 +6,10 @@
 const ACTIONS = [
     { id: 'btn-clear',         label: 'Clear',        title: 'Clear the current view without deleting the saved session',       cap: 'clearView' },
     { id: 'btn-export',        label: 'Export HTML',  title: 'Export current session as a self-contained HTML file',          cap: 'exportHtml' },
-    { id: 'btn-unwrap',        label: 'Unwrap',       title: 'Unwrap multi-pane tabs into single-pane tabs',                  cap: 'unwrap' },
+    { id: 'btn-unwrap',        label: 'Split tabs',   title: 'Show every pane of multi-pane tabs as a separate tab',          cap: 'unwrap' },
     { id: 'btn-timestamp-mode', label: 'Absolute',    title: 'Switch timestamps' },
+    { id: 'layout-copy',       label: 'Copy layout as YAML', title: 'Copy the present layout as ui.tabs YAML' },
+    { id: 'layout-reset',      label: 'Reset layout', title: 'Return to the layout from the configuration' },
     '__sep__',
     { id: 'btn-theme',         label: '\u{1F319}',    title: 'Toggle light / dark theme',                                    cap: 'themeToggle' },
 ];
@@ -15,8 +17,8 @@ const ACTIONS = [
 /**
  * Render the toolbar HTML for a given profile.
  * Returns the full <div id="toolbar">…</div> string.
- * Three grid columns (left / Live / right) so the Live button sits truly
- * centered without overlapping the stats or ws-status content — see viewer.css.
+ * Two grid columns (left / right). Live sits at the start of the right group,
+ * next to the line counter it relates to — see viewer.css.
  */
 export function renderToolbar(profile) {
     const caps = profile.capabilities;
@@ -34,14 +36,13 @@ export function renderToolbar(profile) {
             parts.push('        <div class="sep"></div>');
             pendingSep = false;
         }
-        parts.push(`        <button id="${item.id}" title="${_escAttr(item.title)}">${item.label}</button>`);
+        parts.push(`        <button id="${item.id}" title="${_escAttr(item.title)}"${item.id === 'btn-unwrap' ? ' aria-pressed="false"' : ''}>${item.label}</button>`);
     });
 
     parts.push('    </div>');
 
-    parts.push(`    <button id="btn-jump-all" class="btn-live" title="${_escAttr('Jump every pane to its latest line and keep tab switches live (Shift+L)')}">Live</button>`);
-
     parts.push('    <div class="toolbar-group toolbar-right">');
+    parts.push(`        <button id="btn-jump-all" class="btn-live" title="${_escAttr('Jump every pane to its latest line and keep tab switches live (Shift+L)')}">Live</button>`);
     parts.push('        <div id="toolbar-stats" class="toolbar-stats"></div>');
     if (caps.wsStatus) {
         parts.push('        <div id="ws-status" class="disconnected">WS: disconnected</div>');

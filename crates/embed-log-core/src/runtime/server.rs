@@ -22,9 +22,28 @@ use crate::net::ws_server::{
 };
 use crate::session::manager::atomic_write_file;
 use crate::session::{SessionExporter, SessionManager};
-use crate::sources::{FileSource, LogSource, TxCommand, UartSource, UdpSource};
+use crate::sources::{FileSource, LogSource, TcpSource, TxCommand, UartSource, UdpSource};
+use crate::trace_api::TraceHub;
+use crate::trace_live::{TraceManager, TraceSpec};
 
 const REPLAY_BUFFER_SIZE: usize = 5000;
+
+/// Resolves on Ctrl-C, or on SIGTERM where the platform has it (`kill`, systemd, containers).
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
 
 /// The main server orchestrator.
 pub struct LogServer {
@@ -89,6 +108,38 @@ impl LogServer {
 
         // ── 2. Resolve sources ──
         let sources = self.resolve_sources()?;
+
+        let mut trace_specs = Vec::new();
+        for src_cfg in &self.config.sources {
+            if src_cfg.parser.parser_type == "zephyr-trace" {
+                let path = src_cfg.parser.metadata.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "sources.{}.parser.metadata is required for zephyr-trace",
+                        src_cfg.name
+                    )
+                })?;
+                let metadata_bytes = std::fs::read(path)
+                    .with_context(|| format!("read metadata snapshot {path}"))?;
+                trace_specs.push(TraceSpec {
+                    source: src_cfg.name.clone(),
+                    metadata_bytes,
+                    link: src_cfg
+                        .parser
+                        .link
+                        .clone()
+                        .unwrap_or_else(|| "stream".to_string()),
+                });
+            }
+        }
+        let trace_manager = if trace_specs.is_empty() {
+            None
+        } else {
+            Some(TraceManager::new(&session_dir, trace_specs)?)
+        };
+        let trace_entries = trace_manager
+            .as_ref()
+            .map(TraceManager::manifest_entries)
+            .unwrap_or_default();
 
         // ── 3. Build labels, kinds, and source_files ──
         let mut pane_labels: HashMap<String, String> = HashMap::new();
@@ -195,9 +246,11 @@ impl LogServer {
                     .iter()
                     .map(|p| p.source_name().to_string())
                     .collect();
-                json!({ "label": tab.label, "panes": panes })
+                json!({ "label": tab.label, "panes": panes, "rows": tab_rows_json(tab) })
             })
             .collect();
+        let timelines_json =
+            serde_json::to_value(&self.config.timelines).unwrap_or_else(|_| json!([]));
 
         let session_mgr = SessionManager::new(
             &session_id,
@@ -218,13 +271,21 @@ impl LogServer {
             self.config.server.timestamp_mode.to_string(),
             None,
             serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
-        );
+        )
+        .with_source_levels(crate::levels::source_levels_json(&self.config))
+        .with_timelines(timelines_json.clone())
+        .with_traces(trace_entries);
         session_mgr.write_manifest()?;
         let markers = session_mgr.load_markers();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
+        let trace_manager = trace_manager.map(|manager| Arc::new(Mutex::new(manager)));
 
         // ── 8. Create broadcast channel ──
         let (broadcast_tx, _rx) = broadcast::channel::<String>(4096);
+        let trace_hub = Arc::new(TraceHub::new(broadcast_tx.clone()));
+        if let Some(manager) = &trace_manager {
+            manager.lock().unwrap().attach_hub(trace_hub.clone());
+        }
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_BUFFER_SIZE)));
         // One ordering point for sequence allocation, persistence, replay, and
         // live publication across all concurrent source writers.
@@ -235,6 +296,7 @@ impl LogServer {
         ));
         let mut source_txs: HashMap<String, mpsc::Sender<LogEntry>> = HashMap::new();
         let mut source_tx_senders: HashMap<String, mpsc::Sender<TxCommand>> = HashMap::new();
+        let mut dictionaries = HashMap::new();
 
         let mut join_handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -253,6 +315,68 @@ impl LogServer {
                 let (tx_sender, tx_receiver) = mpsc::channel::<TxCommand>(32);
                 source_tx_senders.insert(src.name.clone(), tx_sender);
                 src.source.set_tx_receiver(tx_receiver);
+            }
+
+            if !self.config.server.control_api
+                && src
+                    .source
+                    .parser_config()
+                    .is_some_and(|config| config.watch)
+            {
+                warn!(
+                    "[{}] parser.watch needs server.control_api; the dictionary will not reload automatically",
+                    src.name
+                );
+            }
+            // Following the firmware (parser.identity) is local: the receive path matches the identity
+            // line whether or not the control API is on. The API only adds remote control.
+            let control_api = self.config.server.control_api;
+            if control_api
+                || src
+                    .source
+                    .parser_config()
+                    .is_some_and(|c| c.identity.is_some())
+            {
+                if let Some(config) = src.source.parser_config().cloned() {
+                    let config = &config;
+                    match crate::sources::dictionary::DictionaryControl::new(
+                        &src.name,
+                        config,
+                        session_mgr.clone(),
+                    ) {
+                        Ok((control, runtime)) => {
+                            src.source.set_dictionary_runtime(runtime);
+                            // Runtime control is UART-only: other sources drop the runtime,
+                            // and must not offer Reload or a selector that cannot work.
+                            if !control.is_closed() {
+                                if control_api && config.watch {
+                                    tokio::spawn(control.clone().watch_active_file());
+                                }
+                                if config.database_folder.is_some() {
+                                    tokio::spawn(control.clone().rescan_folder_loop());
+                                }
+                                if control_api {
+                                    dictionaries.insert(src.name.clone(), control);
+                                } else {
+                                    info!(
+                                        "[{}] parser.identity is active without server.control_api: the dictionary follows the firmware, but cannot be selected or inspected remotely",
+                                        src.name
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => warn!(
+                            "[{}] runtime dictionary control unavailable (database {:?}): {e}; continuing with configured parser",
+                            src.name, config.database
+                        ),
+                    }
+                }
+            }
+
+            if let Some(manager) = &trace_manager {
+                if manager.lock().unwrap().has_source(&src.name) {
+                    src.source.set_trace_manager(Arc::clone(manager));
+                }
             }
 
             // Spawn the physical source reader directly into its sole writer.
@@ -289,6 +413,7 @@ impl LogServer {
                     app_name: self.config.server.app_name.clone(),
                     job_id: self.config.server.job_id.clone(),
                 },
+                level_detector: self.level_detector_for(&src.name),
             };
             let writer_handle = tokio::spawn(async move {
                 run_writer(writer_name, log_path, entry_rx, writer_runtime).await;
@@ -314,6 +439,7 @@ impl LogServer {
             session_mgr: session_mgr.clone(),
             first_log_at: first_log_at.clone(),
             merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            source_levels: crate::levels::source_levels_json(&self.config),
         };
         let on_export: ExportCallback = Arc::new(move || export_session(&export_ctx));
 
@@ -329,6 +455,7 @@ impl LogServer {
             first_log_at: first_log_at.clone(),
             replay: replay.clone(),
             commit_lock: commit_lock.clone(),
+            broadcast_tx: broadcast_tx.clone(),
             line_counters: line_counters.clone(),
             frontend: self.frontend_dir.clone(),
             tabs: tabs_json.clone(),
@@ -340,18 +467,26 @@ impl LogServer {
             job_id: self.config.server.job_id.clone(),
             timestamp_mode: self.config.server.timestamp_mode.to_string(),
             config_msg: shared_config_msg.clone(),
+            runtime_config: runtime_config_summary(&self.config, &self.logs_root),
+            source_levels: crate::levels::source_levels_json(&self.config),
             default_light_theme: self.config.server.default_light_theme.clone(),
             default_dark_theme: self.config.server.default_dark_theme.clone(),
             export_on_rotate: self.export_on_shutdown,
             merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            timelines: timelines_json,
+            trace_manager: trace_manager.clone(),
         };
         let on_rotate: RotateCallback = Arc::new(move |title| rotate_session(&rotation_ctx, title));
         let shutdown_export = on_export.clone();
+        let shutdown_txs = source_txs.clone();
 
         // ── 12. Start HTTP + WS server ──
         let state = ServerState {
             config_msg: shared_config_msg,
+            commit_lock,
             broadcast_tx: broadcast_tx.clone(),
+            trace_hub: trace_hub.clone(),
+            trace_manager: trace_manager.clone(),
             replay: replay.clone(),
             on_export: Some(on_export.clone()),
             on_rotate: Some(on_rotate),
@@ -361,6 +496,7 @@ impl LogServer {
             stats: stats.clone(),
             source_txs: Arc::new(source_txs),
             source_tx_senders: Arc::new(source_tx_senders),
+            dictionaries: Arc::new(dictionaries),
             source_metadata: Arc::new(source_metadata),
             line_counters: Arc::new(line_counters),
             watches,
@@ -384,13 +520,27 @@ impl LogServer {
 
         // ── 13. Wait for shutdown or propagate an HTTP bind/server failure. ──
         tokio::select! {
-            signal = tokio::signal::ctrl_c() => signal?,
+            signal = shutdown_signal() => signal?,
             result = &mut server_handle => {
                 return match result {
                     Ok(Ok(())) => Err(anyhow::anyhow!("HTTP/WebSocket server stopped unexpectedly")),
                     Ok(Err(error)) => Err(error.context("HTTP/WebSocket server failed")),
                     Err(error) => Err(anyhow::anyhow!("HTTP/WebSocket server task failed: {error}")),
                 };
+            }
+        }
+        if let Some(manager) = &trace_manager {
+            let warnings = manager
+                .lock()
+                .map(|mut manager| manager.flush_all())
+                .unwrap_or_default();
+            for (source, message) in warnings {
+                if let Some(tx) = shutdown_txs.get(&source) {
+                    let _ = tx.send(LogEntry::new(Local::now(), source, message)).await;
+                }
+            }
+            if !shutdown_txs.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }
         server_handle.abort();
@@ -570,6 +720,19 @@ impl LogServer {
                             .with_parser(parser),
                     )
                 }
+                "tcp" => {
+                    let Some((host, port)) = src_cfg.tcp_endpoint() else {
+                        error!(
+                            "source {}: tcp host and port must be configured, skipping",
+                            src_cfg.name
+                        );
+                        continue;
+                    };
+                    Box::new(
+                        TcpSource::new_with_parser(&src_cfg.name, host, port, &parser.parser_type)
+                            .with_parser(parser),
+                    )
+                }
                 other => {
                     error!(
                         "source {}: type {other:?} not yet implemented, skipping",
@@ -588,6 +751,21 @@ impl LogServer {
         }
 
         Ok(sources)
+    }
+
+    /// Per-source level classifier. Sources not present in the config (should
+    /// not happen) and `levels: off` get none.
+    fn level_detector_for(&self, source_name: &str) -> Option<crate::levels::LevelDetector> {
+        let source = self.config.sources.iter().find(|s| s.name == source_name)?;
+        let profile = crate::levels::resolve_source_profile(&self.config, source)?;
+        match crate::levels::LevelDetector::new(&profile, &format!("sources.{source_name}.levels"))
+        {
+            Ok(detector) => Some(detector),
+            Err(error) => {
+                warn!("[{source_name}] log level detection disabled: {error}");
+                None
+            }
+        }
     }
 
     fn build_config_message(
@@ -611,9 +789,12 @@ impl LogServer {
                 json!({
                     "label": tab.label,
                     "panes": panes,
+                    "rows": tab_rows_json(tab),
                 })
             })
             .collect();
+        let timelines_json =
+            serde_json::to_value(&self.config.timelines).unwrap_or_else(|_| json!([]));
 
         let pane_commands = session_info
             .get("pane_commands")
@@ -625,10 +806,13 @@ impl LogServer {
             default_light_theme: &self.config.server.default_light_theme,
             default_dark_theme: &self.config.server.default_dark_theme,
             session_info,
+            runtime_config: runtime_config_summary(&self.config, &self.logs_root),
+            source_levels: crate::levels::source_levels_json(&self.config),
             pane_labels,
             pane_kinds,
             pane_commands,
             tabs: &tabs_json,
+            timelines: timelines_json,
             frontend_plugins: plugins.definitions.clone(),
             pane_plugins: plugins.pane_plugins.clone(),
             plugin_scripts: plugins.scripts.clone(),
@@ -638,15 +822,45 @@ impl LogServer {
     }
 }
 
+// Deliberate allowlist: do not publish the YAML, plugin options, scripts or environment.
+fn runtime_config_summary(config: &AppConfig, logs_root: &std::path::Path) -> serde_json::Value {
+    let cwd = std::env::current_dir().ok();
+    let absolute_path = |path: &Path| {
+        path.canonicalize().unwrap_or_else(|_| {
+            cwd.as_ref()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|| path.to_path_buf())
+        })
+    };
+    json!({
+        "server": { "host": config.server.host, "port": config.server.ws_port,
+            "timestamp_mode": config.server.timestamp_mode.to_string() },
+        "logs_dir": absolute_path(logs_root),
+        "sources": config.sources.iter().map(|source| json!({
+            "name": source.name, "label": source.label, "type": source.source_type,
+            "port": match (source.source_type.as_str(), source.port.as_str()) {
+                ("file", Some(path)) => json!(absolute_path(Path::new(path))),
+                _ => json!(source.port),
+            },
+            "baudrate": if source.source_type == "uart" { Some(source.baudrate.unwrap_or(config.baudrate)) } else { None },
+            "parser": { "type": source.parser.parser_type,
+                "database": source.parser.database.as_deref().map(|path| absolute_path(Path::new(path))) },
+        })).collect::<Vec<_>>(),
+    })
+}
+
 struct WsConfigParts<'a> {
     app_name: &'a str,
     default_light_theme: &'a Option<String>,
     default_dark_theme: &'a Option<String>,
     session_info: serde_json::Value,
+    runtime_config: serde_json::Value,
+    source_levels: serde_json::Value,
     pane_labels: &'a HashMap<String, String>,
     pane_kinds: &'a HashMap<String, String>,
     pane_commands: serde_json::Value,
     tabs: &'a [serde_json::Value],
+    timelines: serde_json::Value,
     frontend_plugins: serde_json::Value,
     pane_plugins: serde_json::Value,
     plugin_scripts: serde_json::Value,
@@ -675,9 +889,14 @@ fn build_ws_config_message(parts: WsConfigParts<'_>) -> serde_json::Value {
                     tab_pane_labels.insert(pane_name.clone(), label.clone());
                 }
             }
+            let rows = tab
+                .get("rows")
+                .cloned()
+                .unwrap_or_else(|| rows_from_panes(&panes));
             json!({
                 "label": tab.get("label").and_then(|label| label.as_str()).unwrap_or("Tab"),
                 "panes": panes,
+                "rows": rows,
                 "pane_labels": tab_pane_labels,
             })
         })
@@ -691,10 +910,13 @@ fn build_ws_config_message(parts: WsConfigParts<'_>) -> serde_json::Value {
             "dark": parts.default_dark_theme,
         },
         "session": parts.session_info,
+        "runtime_config": parts.runtime_config,
+        "source_levels": parts.source_levels,
         "pane_labels": parts.pane_labels,
         "pane_kinds": parts.pane_kinds,
         "pane_commands": parts.pane_commands,
         "tabs": tabs_json,
+        "timelines": parts.timelines,
         "frontend_plugins": parts.frontend_plugins,
         "pane_plugins": parts.pane_plugins,
         "plugin_scripts": parts.plugin_scripts,
@@ -715,6 +937,7 @@ struct ExportContext {
     session_mgr: Arc<Mutex<SessionManager>>,
     first_log_at: Arc<Mutex<Option<DateTime<Local>>>>,
     merges: serde_json::Value,
+    source_levels: serde_json::Value,
 }
 
 /// Export the current session to HTML from the latest complete canonical
@@ -723,10 +946,16 @@ fn export_session(ctx: &ExportContext) -> Result<String, String> {
     let fla = ctx.first_log_at.lock().unwrap().map(|dt| dt.to_rfc3339());
     let export_html = ctx.html_path.lock().unwrap().clone();
     let export_sources = ctx.source_files.lock().unwrap().clone();
-    let (export_markers, combined_file) = ctx
+    let (export_markers, combined_file, trace_dir) = ctx
         .session_mgr
         .lock()
-        .map(|mgr| (mgr.load_markers(), mgr.combined_file()))
+        .map(|mgr| {
+            (
+                mgr.load_markers(),
+                mgr.combined_file(),
+                mgr.session_dir().to_path_buf(),
+            )
+        })
         .unwrap_or_default();
 
     let exporter = SessionExporter::new(
@@ -740,12 +969,14 @@ fn export_session(ctx: &ExportContext) -> Result<String, String> {
     )
     .with_combined_file(combined_file)
     .with_merges(ctx.merges.clone())
+    .with_source_levels(ctx.source_levels.clone())
     .with_plugins(
         ctx.plugins.definitions.clone(),
         ctx.plugins.pane_plugins.clone(),
         ctx.plugins.scripts.clone(),
     )
-    .with_markers(export_markers);
+    .with_markers(export_markers)
+    .with_trace_dir(trace_dir);
 
     match exporter.export() {
         Ok(path) => {
@@ -776,6 +1007,7 @@ struct RotationContext {
     first_log_at: Arc<Mutex<Option<DateTime<Local>>>>,
     replay: Arc<Mutex<VecDeque<String>>>,
     commit_lock: Arc<Mutex<()>>,
+    broadcast_tx: broadcast::Sender<String>,
     line_counters: HashMap<String, Arc<AtomicU64>>,
     frontend: PathBuf,
     tabs: Vec<serde_json::Value>,
@@ -787,10 +1019,14 @@ struct RotationContext {
     job_id: Option<String>,
     timestamp_mode: String,
     config_msg: Arc<Mutex<String>>,
+    runtime_config: serde_json::Value,
+    source_levels: serde_json::Value,
     default_light_theme: Option<String>,
     default_dark_theme: Option<String>,
     export_on_rotate: bool,
     merges: serde_json::Value,
+    timelines: serde_json::Value,
+    trace_manager: Option<Arc<Mutex<TraceManager>>>,
 }
 
 /// Roll over to a fresh session without restarting source tasks or releasing
@@ -820,6 +1056,17 @@ fn rotate_session(
             .map_err(|err| err.to_string())?;
     let new_session_dir = ctx.logs_root.join(&new_session_id);
     std::fs::create_dir_all(&new_session_dir).map_err(|err| err.to_string())?;
+    let mut trace_guard = ctx
+        .trace_manager
+        .as_ref()
+        .map(|manager| manager.lock().unwrap());
+    let (trace_entries, trace_warnings, new_trace_warnings) = match trace_guard.as_deref_mut() {
+        Some(manager) => manager
+            .rotate(&new_session_dir)
+            .map_err(|err| err.to_string())?,
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    log_old_trace_warnings(ctx, &trace_warnings);
 
     let mut new_source_files = HashMap::new();
     for source_name in &ctx.source_names {
@@ -857,7 +1104,10 @@ fn rotate_session(
         None,
         ctx.merges.clone(),
     )
-    .with_title(title);
+    .with_title(title)
+    .with_source_levels(ctx.source_levels.clone())
+    .with_timelines(ctx.timelines.clone())
+    .with_traces(trace_entries);
     new_manager
         .write_manifest()
         .map_err(|err| err.to_string())?;
@@ -877,16 +1127,21 @@ fn rotate_session(
     *ctx.session_mgr
         .lock()
         .map_err(|_| "session manager lock failed".to_string())? = new_manager;
+    drop(trace_guard);
+    log_old_trace_warnings(ctx, &new_trace_warnings);
 
     let new_config_msg = build_ws_config_message(WsConfigParts {
         app_name: &ctx.app_name,
         default_light_theme: &ctx.default_light_theme,
         default_dark_theme: &ctx.default_dark_theme,
         session_info: new_session.clone(),
+        runtime_config: ctx.runtime_config.clone(),
+        source_levels: ctx.source_levels.clone(),
         pane_labels: &ctx.pane_labels,
         pane_kinds: &ctx.pane_kinds,
         pane_commands: ctx.pane_commands.clone(),
         tabs: &ctx.tabs,
+        timelines: ctx.timelines.clone(),
         frontend_plugins: ctx.plugins.definitions.clone(),
         pane_plugins: ctx.plugins.pane_plugins.clone(),
         plugin_scripts: ctx.plugins.scripts.clone(),
@@ -896,6 +1151,14 @@ fn rotate_session(
     *ctx.config_msg
         .lock()
         .map_err(|_| "config message lock failed".to_string())? = new_config_msg.to_string();
+    let _ = ctx.broadcast_tx.send(
+        json!({
+            "type": "session_rotated",
+            "old_session": old_session,
+            "session": new_session,
+        })
+        .to_string(),
+    );
     drop(commit_guard);
 
     // Export the old foreground session's HTML off the hot path. Daemons keep
@@ -917,6 +1180,11 @@ fn rotate_session(
             let old_export_ts_mode = ctx.timestamp_mode.clone();
             let old_export_plugins = ctx.plugins.clone();
             let old_export_merges = ctx.merges.clone();
+            let old_export_source_levels = ctx.source_levels.clone();
+            let old_session_dir = old_html_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
             std::thread::spawn(move || {
                 let exporter = SessionExporter::new(
                     old_html_path.clone(),
@@ -929,12 +1197,14 @@ fn rotate_session(
                 )
                 .with_combined_file(old_html_path.parent().unwrap().join("combined.jsonl"))
                 .with_merges(old_export_merges)
+                .with_source_levels(old_export_source_levels)
                 .with_plugins(
                     old_export_plugins.definitions,
                     old_export_plugins.pane_plugins,
                     old_export_plugins.scripts,
                 )
-                .with_markers(old_markers);
+                .with_markers(old_markers)
+                .with_trace_dir(old_session_dir);
 
                 match exporter.export() {
                     Ok(path) => {
@@ -968,6 +1238,47 @@ fn rotate_session(
     }
 
     Ok((old_session, new_session))
+}
+
+/// Log warning lines produced while closing the old session's traces into that
+/// old session, before writers and the session manager switch to the new one.
+fn log_old_trace_warnings(ctx: &RotationContext, warnings: &[(String, String)]) {
+    use std::io::Write;
+    for (source, message) in warnings {
+        let timestamp = Local::now();
+        if let Some(path) = ctx.writer_paths.get(source) {
+            if let Ok(path) = path.lock() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&*path)
+                {
+                    let line = format!(
+                        "[{}] {}\n",
+                        timestamp.format("%Y-%m-%d %H:%M:%S%.3f"),
+                        message
+                    );
+                    let _ = file.write_all(line.as_bytes());
+                }
+            }
+        }
+        if let Ok(mut manager) = ctx.session_mgr.lock() {
+            let mut payload = json!({
+                "type": "rx",
+                "data": message,
+                "message": message,
+                "timestamp": timestamp.format("%m-%d %H:%M:%S%.3f").to_string(),
+                "timestamp_iso": timestamp.to_rfc3339(),
+                "timestamp_num": timestamp.timestamp_millis() as f64,
+                "source_id": source,
+                "origin": "SERIAL",
+            });
+            let _ = manager.append_combined_entry(&mut payload);
+        }
+    }
 }
 
 fn update_manifest_file(path: &Path, updates: &serde_json::Value) -> Result<()> {
@@ -1063,10 +1374,52 @@ struct WriterRuntime {
     watches: Arc<RwLock<HashMap<String, crate::net::watch::TemporaryWatch>>>,
     commit_lock: Arc<Mutex<()>>,
     source_meta: SourceRuntimeMeta,
+    /// Level classifier for received lines; `None` when `levels: off`.
+    level_detector: Option<crate::levels::LevelDetector>,
 }
 
 fn merge_label(merge: &crate::config::MergeConfig) -> String {
     merge.label.clone().unwrap_or_else(|| merge.name.clone())
+}
+
+fn equal_widths(count: usize) -> Vec<f64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut widths = vec![100.0 / count as f64; count];
+    let prior: f64 = widths[..widths.len() - 1].iter().sum();
+    if let Some(last) = widths.last_mut() {
+        *last = 100.0 - prior;
+    }
+    widths
+}
+
+fn tab_rows_json(tab: &crate::config::TabConfig) -> Vec<serde_json::Value> {
+    if !tab.rows.is_empty() {
+        return tab
+            .rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "views": row.views,
+                    "height": row.height,
+                    "widths": row.widths,
+                })
+            })
+            .collect();
+    }
+    let views: Vec<String> = tab
+        .panes
+        .iter()
+        .map(|pane| pane.source_name().to_string())
+        .collect();
+    let widths = equal_widths(views.len());
+    vec![json!({ "views": views, "height": 100.0, "widths": widths })]
+}
+
+fn rows_from_panes(panes: &[String]) -> serde_json::Value {
+    let widths = equal_widths(panes.len());
+    json!([{ "views": panes, "height": 100.0, "widths": widths }])
 }
 
 fn build_source_tab_labels(
@@ -1137,6 +1490,7 @@ async fn run_writer(
     };
 
     let clock = SessionClock::new(runtime.ts_mode);
+    let mut level_detector = runtime.level_detector;
     let mut lines_since_flush = 0usize;
     use std::io::Write;
 
@@ -1296,6 +1650,15 @@ async fn run_writer(
             }
         }
 
+        // Classify received lines once, here, so live clients, replay,
+        // combined.jsonl and reports share one result. TX echoes have no
+        // level; an explicit `level` in injected metadata is kept as-is.
+        if !is_tx && payload.get("level").is_none() {
+            if let Some(level) = level_detector.as_mut().and_then(|d| d.detect(&message)) {
+                payload["level"] = json!(level);
+            }
+        }
+
         let mut combined_entry = build_combined_log_entry(&payload, &runtime.source_meta);
         let (sequence, active_session_id) = match runtime.session_manager.lock() {
             Ok(mut manager) => match manager.append_combined_entry(&mut combined_entry) {
@@ -1368,6 +1731,58 @@ fn open_log_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_summary_uses_effective_values_without_plugin_contents() {
+        let root = std::env::temp_dir().join("embed-log-runtime-summary");
+        let database = root.join("database.json");
+        let logs = root.join("logs");
+        let config: AppConfig = serde_json::from_value(json!({
+            "baudrate": 230400,
+            "sources": [{"name":"DUT", "type":"uart", "port":"/dev/ttyUSB0",
+                "parser":{"type":"zephyr-dict", "database":database}},
+                {"name":"HOST", "type":"uart", "port":"/dev/ttyUSB1", "baudrate":9600}],
+            "frontend_plugins":{"private":{"path":"/private/not-for-publication.js"}},
+            "logs":{"dir":"not-the-effective-directory"}
+        }))
+        .unwrap();
+        let summary = runtime_config_summary(&config, &logs);
+        assert_eq!(summary["logs_dir"], json!(logs));
+        assert_eq!(summary["sources"][0]["baudrate"], 230400);
+        assert_eq!(summary["sources"][1]["baudrate"], 9600);
+        assert_eq!(summary["sources"][0]["parser"]["database"], json!(database));
+        assert!(!summary.to_string().contains("not-for-publication"));
+        assert_eq!(summary.as_object().unwrap().len(), 3);
+    }
+    #[test]
+    fn runtime_summary_resolves_relative_paths_without_rewriting_device_names_or_ports() {
+        let config: AppConfig = serde_json::from_value(json!({
+            "sources": [
+                {"name":"FILE", "type":"file", "port":"missing-input.log",
+                    "parser":{"type":"zephyr-dict", "database":"missing-dictionary.json"}},
+                {"name":"UART", "type":"uart", "port":"COM4"},
+                {"name":"UDP", "type":"udp", "port":9999}
+            ]
+        }))
+        .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let summary = runtime_config_summary(&config, Path::new("missing-log-directory"));
+        assert_eq!(
+            summary["logs_dir"],
+            json!(cwd.join("missing-log-directory"))
+        );
+        assert_eq!(
+            summary["sources"][0]["port"],
+            json!(cwd.join("missing-input.log"))
+        );
+        assert_eq!(
+            summary["sources"][0]["parser"]["database"],
+            json!(cwd.join("missing-dictionary.json"))
+        );
+        assert_eq!(summary["sources"][1]["port"], "COM4");
+        assert_eq!(summary["sources"][2]["port"], 9999);
+    }
+
     use tokio::time::{sleep, Duration};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1436,6 +1851,7 @@ mod tests {
         let tabs = vec![crate::config::TabConfig {
             label: "Link".to_string(),
             panes: vec![crate::config::PaneConfig::Simple("MCU_LINK".to_string())],
+            rows: Vec::new(),
         }];
         let merges = vec![crate::config::MergeConfig {
             name: "MCU_LINK".to_string(),
@@ -1507,6 +1923,7 @@ mod tests {
             watches: Arc::new(RwLock::new(HashMap::new())),
             commit_lock: Arc::new(Mutex::new(())),
             source_meta: test_source_meta("session-1"),
+            level_detector: None,
         };
         let handle = tokio::spawn(run_writer(
             "dut".to_string(),
@@ -1582,19 +1999,36 @@ mod tests {
             watches: Arc::new(RwLock::new(HashMap::new())),
             commit_lock: Arc::new(Mutex::new(())),
             source_meta: test_source_meta("session-1"),
+            level_detector: Some(
+                crate::levels::LevelDetector::new(&crate::levels::builtin_zephyr_profile(), "test")
+                    .unwrap(),
+            ),
         };
         let handle = tokio::spawn(run_writer("dut".to_string(), path, entry_rx, runtime));
 
-        entry_tx
-            .send(LogEntry::new(
-                Local::now(),
-                "dut".to_string(),
-                "boot complete".to_string(),
-            ))
-            .await
-            .unwrap();
-        wait_file_contains(&combined_path, "\"source_label\":\"DUT\"").await;
+        for (source, message) in [
+            ("dut", "boot complete"),
+            ("dut", "[00:00:01.000,000] <dbg> net: rx"),
+            ("TX::ui", "<dbg> echoed command"),
+        ] {
+            entry_tx
+                .send(LogEntry::new(
+                    Local::now(),
+                    source.to_string(),
+                    message.to_string(),
+                ))
+                .await
+                .unwrap();
+        }
+        wait_file_contains(&combined_path, "echoed command").await;
         let line = std::fs::read_to_string(&combined_path).unwrap();
+        let records: Vec<serde_json::Value> = line
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(records[0].get("level").is_none(), "{}", records[0]);
+        assert_eq!(records[1]["level"], "dbg");
+        assert!(records[2].get("level").is_none(), "TX lines have no level");
         let first = line.lines().next().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(first).unwrap();
         assert_eq!(parsed["source_id"], "dut");
@@ -1641,6 +2075,7 @@ mod tests {
             line_counter: Some(line_counter),
             watches: watches.clone(),
             commit_lock: commit_lock.clone(),
+            level_detector: None,
             source_meta: SourceRuntimeMeta {
                 source_id: source_id.to_string(),
                 source_label: source_id.to_string(),
@@ -1736,6 +2171,7 @@ mod tests {
 
         let replay = Arc::new(Mutex::new(VecDeque::from(["stale".to_string()])));
         let config_msg = Arc::new(Mutex::new("old-config".to_string()));
+        let (broadcast_tx, mut rotation_events) = broadcast::channel(4);
         let line_counter = Arc::new(AtomicU64::new(42));
 
         let mut pane_labels = HashMap::new();
@@ -1754,12 +2190,15 @@ mod tests {
             first_log_at: Arc::new(Mutex::new(Some(Local::now()))),
             replay: replay.clone(),
             commit_lock: Arc::new(Mutex::new(())),
+            broadcast_tx,
             line_counters: HashMap::from([("dut".to_string(), line_counter.clone())]),
             frontend: root.join("frontend"),
             tabs: vec![json!({ "label": "Main", "panes": ["dut"] })],
             pane_labels,
             pane_kinds,
             pane_commands: json!({}),
+            runtime_config: json!({"sources": [{"name": "dut", "type": "uart"}]}),
+            source_levels: json!({"dut": crate::levels::profile_summary(&crate::levels::builtin_zephyr_profile())}),
             plugins: empty_plugins(),
             app_name: "embed-log".to_string(),
             job_id: None,
@@ -1769,12 +2208,19 @@ mod tests {
             default_dark_theme: None,
             export_on_rotate: false,
             merges: json!([]),
+            timelines: json!([]),
+            trace_manager: None,
         };
 
         let title = "EDHOC reconnect attempt 3".to_string();
         let (old_session, new_session) = rotate_session(&ctx, Some(title.clone())).unwrap();
         assert_ne!(old_session, new_session, "session info should change");
         assert_eq!(new_session["title"], title);
+        let rotation: serde_json::Value =
+            serde_json::from_str(&rotation_events.try_recv().unwrap()).unwrap();
+        assert_eq!(rotation["type"], "session_rotated");
+        assert_eq!(rotation["old_session"], old_session);
+        assert_eq!(rotation["session"], new_session);
         assert!(new_session["id"]
             .as_str()
             .unwrap()
@@ -1794,6 +2240,10 @@ mod tests {
         assert!(replay.lock().unwrap().is_empty(), "replay buffer cleared");
         assert_eq!(line_counter.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_ne!(*config_msg.lock().unwrap(), "old-config");
+        let rotated_config: serde_json::Value =
+            serde_json::from_str(&config_msg.lock().unwrap()).unwrap();
+        assert_eq!(rotated_config["runtime_config"], ctx.runtime_config);
+        assert_eq!(rotated_config["source_levels"], ctx.source_levels);
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(new_dir.join("manifest.json")).unwrap())
                 .unwrap();
@@ -1828,6 +2278,7 @@ mod tests {
             session_mgr: Arc::new(Mutex::new(mgr)),
             first_log_at: Arc::new(Mutex::new(None)),
             merges: json!([]),
+            source_levels: json!({}),
         };
 
         let path = export_session(&ctx).unwrap();

@@ -15,6 +15,9 @@ use regex::Regex;
 pub(super) struct LogEntry {
     pub(super) source_id: Option<String>,
     pub(super) sequence: Option<u64>,
+    pub(super) session_id: Option<String>,
+    pub(super) record_ordinal: Option<usize>,
+    pub(super) original_bytes: Option<usize>,
     pub(super) ts: String,
     pub(super) text: String,
     pub(super) is_tx: bool,
@@ -23,6 +26,11 @@ pub(super) struct LogEntry {
     pub(super) rel_ts: Option<String>,
     pub(super) rel_num: Option<i64>,
     pub(super) time_domain: Option<String>,
+    /// Level id from the canonical record (`level` field); none for legacy logs.
+    pub(super) level: Option<String>,
+    /// Trace source and moment attached to a canonical log line.
+    pub(super) trace_source: Option<String>,
+    pub(super) trace_ns: Option<u64>,
 }
 
 pub(super) fn parse_log_file(
@@ -53,6 +61,9 @@ pub(super) fn parse_log_file(
             pending = Some(LogEntry {
                 source_id: pane_id.map(str::to_string),
                 sequence: None,
+                session_id: None,
+                record_ordinal: None,
+                original_bytes: None,
                 ts,
                 text: clean_text,
                 is_tx,
@@ -61,6 +72,9 @@ pub(super) fn parse_log_file(
                 rel_ts,
                 rel_num,
                 time_domain: None,
+                level: None,
+                trace_source: None,
+                trace_ns: None,
             });
         } else if raw_line.trim().is_empty() {
             continue;

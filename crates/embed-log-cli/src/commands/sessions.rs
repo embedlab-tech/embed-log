@@ -142,6 +142,9 @@ pub(crate) enum SessionsCommand {
         output: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = ExportFormat::Html)]
         format: ExportFormat,
+        /// Limit for all embedded trace parts, in MB (1,000,000 report characters).
+        #[arg(long, default_value_t = 50.0)]
+        max_trace_mb: f64,
     },
     /// Print or follow the session-wide combined JSONL stream.
     #[command(visible_alias = "tail-combined")]
@@ -570,13 +573,14 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             log_dir,
             output,
             format,
+            max_trace_mb,
         } => {
             let dir = resolve_sessions_dir(&log_dir)?;
             let session = resolve_session(&dir, &session_id)?;
             match format {
                 ExportFormat::Html => {
                     let output = output.unwrap_or_else(|| session.dir.join("session.html"));
-                    export_session_html(&session, output)?;
+                    export_session_html_with_limit(&session, output, max_trace_mb)?;
                 }
                 ExportFormat::Raw => {
                     let output = output.unwrap_or_else(|| session.dir.join("session.raw.log"));
@@ -786,9 +790,13 @@ pub(crate) fn resolve_session(log_dir: &Path, session_id: &str) -> Result<Sessio
             .ok_or_else(|| anyhow::anyhow!("no sessions found under {}", log_dir.display()));
     }
 
+    if let Some(session) = sessions.iter().find(|session| session.id == session_id) {
+        return Ok(session.clone());
+    }
+
     let matches: Vec<_> = sessions
         .into_iter()
-        .filter(|session| session.id == session_id || session.id.starts_with(session_id))
+        .filter(|session| session.id.starts_with(session_id))
         .collect();
 
     match matches.len() {
@@ -2046,6 +2054,14 @@ fn manifest_source_files(session: &SessionRecord) -> Result<HashMap<String, Stri
 }
 
 pub(crate) fn export_session_html(session: &SessionRecord, output: PathBuf) -> Result<()> {
+    export_session_html_with_limit(session, output, 50.0)
+}
+
+fn export_session_html_with_limit(
+    session: &SessionRecord,
+    output: PathBuf,
+    max_trace_mb: f64,
+) -> Result<()> {
     // New manifests can reconstruct virtual panes from members. Older manifests
     // lack merge definitions, so retain their materialized source file in HTML.
     let merge_names = manifest_virtual_merge_names(session);
@@ -2106,7 +2122,13 @@ pub(crate) fn export_session_html(session: &SessionRecord, output: PathBuf) -> R
         .cloned()
         .unwrap_or_else(|| serde_json::json!([]));
 
-    let exporter = SessionExporter::new(
+    let source_levels = session
+        .manifest
+        .get("source_levels")
+        .filter(|levels| levels.is_object())
+        .cloned();
+
+    let mut exporter = SessionExporter::new(
         output.clone(),
         source_files,
         tabs,
@@ -2118,7 +2140,12 @@ pub(crate) fn export_session_html(session: &SessionRecord, output: PathBuf) -> R
     .with_combined_file(manifest_combined_file(session)?)
     .with_merges(merges)
     .with_plugins(frontend_plugins, pane_plugins, plugin_scripts)
-    .with_markers(markers);
+    .with_markers(markers)
+    .with_trace_dir(session.dir.clone())
+    .with_max_trace_mb(max_trace_mb);
+    if let Some(source_levels) = source_levels {
+        exporter = exporter.with_source_levels(source_levels);
+    }
     exporter.export()?;
     if output == session.dir.join("session.html") {
         mark_recorded_html_ready(session, &output)?;
@@ -2803,6 +2830,16 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn resolve_session_prefers_exact_id_over_prefix_match() {
+        let root = temp_log_dir();
+        write_test_session(&root, "2026-06-13_00-00-00");
+        write_test_session(&root, "2026-06-13_00-00-00_1");
+        let session = resolve_session(&root, "2026-06-13_00-00-00").unwrap();
+        assert_eq!(session.id, "2026-06-13_00-00-00");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // ------------------  Phase 1 agent-facing improvements  ------------------
 
     #[test]
@@ -2975,13 +3012,13 @@ mod tests {
     fn format_mini_entry_denoises_message() {
         let entry = serde_json::json!({
             "source_id": "RELAY",
-            "message": "node outside> \u{1b}[13D\u{1b}[J[00000000] <inf> rv8263: interrupt configured",
+            "message": "device> \u{1b}[8D\u{1b}[J[00000000] <inf> rtc: interrupt configured",
             "timestamp_iso": "2026-07-06T14:31:31.877+02:00",
         });
         let mut codes = ShortcodeTable::default();
         assert_eq!(
             format_mini_entry(&entry, &mut codes)["m"],
-            "node outside> [00000000] <inf> rv8263: interrupt configured"
+            "device> [00000000] <inf> rtc: interrupt configured"
         );
     }
 

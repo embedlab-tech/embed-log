@@ -36,6 +36,27 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  daemon-macos:
+    name: Daemon lifecycle (macOS)
+    runs-on: macos-latest
+    needs: format
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build outputs
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check daemon process identity
+        run: cargo test --locked --package embed-log-cli --bin embed-log commands::daemon::tests
+
+      - name: Test daemon lifecycle
+        run: cargo test --locked --package embed-log-cli --test daemon_lifecycle
+
   build-cli:
     name: Build CLI
     runs-on: [self-hosted, Linux]
@@ -88,10 +109,15 @@ jobs:
           shared-key: cli
 
       - name: Clippy CLI/core
-        run: cargo clippy --locked --package embed-log-core --package embed-log-cli --all-targets -- -D warnings
+        run: cargo clippy --locked --package embed-log-trace --package embed-log-core --package embed-log-cli --all-targets -- -D warnings
 
       - name: Rust unit tests CLI/core
-        run: cargo test --locked --package embed-log-core --package embed-log-cli
+        run: cargo test --locked --package embed-log-trace --package embed-log-core --package embed-log-cli
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -99,6 +125,12 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: tests-ui/package-lock.json
+
+      - name: Trace acceptance tests
+        run: |
+          python -m venv "$RUNNER_TEMP/trace-tests"
+          "$RUNNER_TEMP/trace-tests/bin/pip" install -q -r tests/acceptance/trace/requirements.txt
+          "$RUNNER_TEMP/trace-tests/bin/python" -m pytest -q tests/acceptance/trace
 
       - name: Install UI test dependencies
         run: npm --prefix tests-ui ci

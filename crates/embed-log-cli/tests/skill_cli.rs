@@ -4,8 +4,8 @@ use serde_json::Value;
 
 const SKILL: &str = include_str!("../../../skills/embed-log/SKILL.md");
 
-const MAX_SKILL_BYTES: usize = 1_100;
-const MAX_SKILL_WORDS: usize = 170;
+const MAX_SKILL_BYTES: usize = 1_200;
+const MAX_SKILL_WORDS: usize = 185;
 const MAX_SKILL_LINES: usize = 40;
 
 #[test]
@@ -60,6 +60,8 @@ fn skill_stays_compact_and_preserves_investigation_safety() {
         "never page blindly",
         "tx --expect --context",
         "watch add/wait",
+        "embed-log trace",
+        "If there is a gap, say so",
     ] {
         assert!(SKILL.contains(required), "skill is missing {required:?}");
     }

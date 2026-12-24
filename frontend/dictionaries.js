@@ -1,0 +1,388 @@
+import { activeIndexOf, dictionaryState, entryName, shortName } from './dictionaryState.js';
+
+// Live per-source selection. Only the backend's acknowledged binding is displayed.
+let sources = {};
+let available = false;
+let sessionId;
+const pending = new Set();
+const errors = new Map();
+// Result of the user's own Reload. It is only true for the state it was made in,
+// so it is dropped when the dictionary or the file changes, and after a few seconds.
+const notes = new Map();
+const NOTE_MS = 5000;
+
+function setNote(source, text, status) {
+    notes.set(source, {
+        text, generation: status?.generation, id: status?.dictionary?.dictionary_id,
+        index: activeIndexOf(status),
+        until: Date.now() + NOTE_MS,
+    });
+    setTimeout(render, NOTE_MS + 50);
+}
+
+function activeNote(source, status, activeItem) {
+    const note = notes.get(source);
+    if (!note) return '';
+    const valid = Date.now() < note.until && !activeItem?.changed_on_disk
+        && note.generation === status.generation && note.id === status.dictionary?.dictionary_id
+        && note.index === activeIndexOf(status);
+    if (!valid) notes.delete(source);
+    return valid ? note.text : '';
+}
+
+// "built 2 Dec, 11:42" from the file's modification time; empty when the server sent none.
+function builtLabel(iso) {
+    const date = new Date(iso);
+    return iso && !Number.isNaN(date.getTime())
+        ? `built ${date.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}` : '';
+}
+
+// "11:30" for today, "2 Dec" before: enough to tell builds apart in a list.
+function shortTime(iso) {
+    const date = new Date(iso);
+    if (!iso || Number.isNaN(date.getTime())) return '';
+    return date.toDateString() === new Date().toDateString()
+        ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : date.toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
+
+// A folder, an identity or several files: a list of builds, shown compactly (name, time) rather than file, folder and build id.
+const isCatalog = status => !!(status.discovery || status.selection) || status.configured.length > 1;
+
+// The build folder names a lone dictionary (every Zephyr file is log_dictionary.json); the 'zephyr' folder is skipped.
+const folderName = path => { const l = path.split(/[\\/]/).filter(Boolean); l.pop(); if (l[l.length - 1] === 'zephyr' && l.length > 1) l.pop(); return l.pop() || ''; };
+
+const buildLabel = info => (info?.build_id != null ? `build ${info.build_id}` : '');
+
+// Files with identical bytes share a dictionary_id, so the choice names the entry too.
+function activate(source, status, dictionaryId, configuredIndex) {
+    return control({
+        type: 'dictionary.activate', source_id: source,
+        dictionary_id: dictionaryId, configured_index: configuredIndex,
+        expected_generation: status.generation, parser_type: status.parser_type,
+    }).then(reply => reply.status);
+}
+
+const reload = (source, status) => control({
+    type: 'dictionary.reload', source_id: source, expected_generation: status.generation,
+});
+
+function reloadMessage(reply) {
+    return reply.reloaded ? `Reloaded${buildLabel(reply.dictionary) ? ` · ${buildLabel(reply.dictionary)}` : ''}` : 'Already up to date';
+}
+
+// One menu open at a time; a click anywhere else closes it.
+let openMenu = null;
+// Closes the open menu. With a row's wrap, only if that row owns it: a status refresh
+// of one UART must not close the list the user is using on another.
+function closeMenu(owner) {
+    if (!openMenu || (owner && openMenu.wrap !== owner)) return;
+    openMenu.menu.hidden = true;
+    openMenu.trigger.setAttribute('aria-expanded', 'false');
+    openMenu = null;
+}
+document.addEventListener('pointerdown', event => {
+    if (openMenu && !openMenu.wrap.contains(event.target)) closeMenu();
+});
+window.addEventListener('resize', () => closeMenu());
+
+// Custom listbox instead of <select>: shows name, build and folder for every choice.
+function createDropdown(source) {
+    const wrap = el('div', 'dictionary-choice');
+    const trigger = el('button', 'dd-trigger');
+    trigger.type = 'button';
+    trigger.setAttribute('role', 'combobox');
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-label', `Dictionary for ${source}`);
+    trigger.append(el('span', 'dd-trigger-name'), el('span', 'dd-trigger-build'), el('span', 'dd-caret', '▾'));
+    const menu = el('ul', 'dd-menu');
+    menu.setAttribute('role', 'listbox');
+    menu.hidden = true;
+    wrap.append(el('span', 'dictionary-choice-label', 'Dictionary'), trigger, menu);
+
+    const options = () => [...menu.querySelectorAll('[role="option"]:not([aria-disabled="true"])')];
+    const focusOption = (offset, from) => {
+        const list = options();
+        if (!list.length) return;
+        const index = Math.max(0, Math.min(list.length - 1, (from ?? list.findIndex(o => o.getAttribute('aria-selected') === 'true')) + offset));
+        list[index].focus();
+    };
+    const open = () => {
+        if (trigger.disabled) return;
+        closeMenu();
+        const box = trigger.getBoundingClientRect();
+        // Fixed so the pane's overflow cannot clip it.
+        Object.assign(menu.style, { left: `${box.left}px`, top: `${box.bottom + 2}px`, minWidth: `${box.width}px` });
+        menu.hidden = false;
+        trigger.setAttribute('aria-expanded', 'true');
+        openMenu = { wrap, menu, trigger };
+        focusOption(0);
+    };
+    const pick = async option => {
+        closeMenu();
+        trigger.focus();
+        const current = sources[source].dictionary;
+        const auto = option.dataset.value === 'auto';
+        const index = Number(option.dataset.value);
+        const entry = current.configured[index];
+        if (auto ? current.selection === 'auto' : (!entry?.dictionary || (index === activeIndexOf(current) && current.selection !== 'auto'))) return;
+        pending.add(source);
+        errors.delete(source);
+        notes.delete(source);
+        render(); // Keep showing the active one until the RX owner acknowledges.
+        try {
+            const applied = auto
+                ? await control({ type: 'dictionary.auto', source_id: source, expected_generation: current.generation }).then(reply => reply.status)
+                : await activate(source, current, entry.dictionary.dictionary_id, index);
+            sources[source].dictionary = applied;
+        } catch (error) {
+            errors.set(source, error.message);
+        } finally {
+            pending.delete(source);
+            render();
+            await refresh(); // Reconcile timeouts and changes by other clients.
+        }
+    };
+    trigger.addEventListener('click', () => (openMenu?.trigger === trigger ? closeMenu() : open()));
+    trigger.addEventListener('keydown', event => {
+        if (['ArrowDown', 'ArrowUp'].includes(event.key)) { event.preventDefault(); open(); }
+    });
+    menu.addEventListener('click', event => {
+        const option = event.target.closest('[role="option"]');
+        if (option && option.getAttribute('aria-disabled') !== 'true') pick(option);
+    });
+    menu.addEventListener('keydown', event => {
+        const list = options();
+        const at = list.indexOf(document.activeElement);
+        if (event.key === 'ArrowDown') { event.preventDefault(); focusOption(1, at); }
+        else if (event.key === 'ArrowUp') { event.preventDefault(); focusOption(-1, at); }
+        else if (event.key === 'Home') { event.preventDefault(); focusOption(0, 0); }
+        else if (event.key === 'End') { event.preventDefault(); focusOption(0, list.length - 1); }
+        else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); if (at >= 0) pick(list[at]); }
+        else if (event.key === 'Escape') { event.preventDefault(); closeMenu(); trigger.focus(); }
+        else if (event.key === 'Tab') closeMenu();
+    });
+    return wrap;
+}
+
+function fillMenu(menu, status, activeId, activeIndex) {
+    menu.replaceChildren();
+    const add = (value, title, build, path, { disabled = false, tip = '' } = {}) => {
+        const option = el('li', 'dd-option');
+        option.setAttribute('role', 'option');
+        option.tabIndex = -1;
+        option.dataset.value = value;
+        option.setAttribute('aria-selected', String(value === (activeIndex >= 0 ? String(activeIndex) : 'uploaded')));
+        if (disabled) option.setAttribute('aria-disabled', 'true');
+        if (tip) option.title = tip;
+        const top = el('span', 'dd-option-top');
+        top.append(el('span', 'dd-option-name', title));
+        if (build) top.append(el('span', 'dd-option-build', build));
+        option.append(top);
+        if (path) {
+            const line = el('span', 'dd-option-path');
+            line.append(el('bdi', '', path)); // rtl + bdi: ellipsis on the left, order intact
+            option.append(line);
+        }
+        menu.append(option);
+    };
+    const discovery = status.discovery;
+    const catalog = isCatalog(status);
+    if (status.selection) { // Auto exists where the server follows the identity the device sends.
+        const on = status.selection === 'auto';
+        add('auto', on ? 'Auto' : 'Back to auto', on ? 'on' : '', '', {
+            tip: 'The dictionary follows the firmware identity the device sends',
+        });
+    }
+    const matches = item => !!item.matches_device; // the server says which entry carries the device's identity
+    const order = status.configured.map((item, index) => index)
+        .sort((a, b) => Number(matches(status.configured[b])) - Number(matches(status.configured[a])));
+    order.forEach(index => {
+        const item = status.configured[index];
+        const tip = item.error || [item.path, buildLabel(item.dictionary), builtLabel(item.built_at)].filter(Boolean).join('\n');
+        if (catalog) {
+            // One line: the build, and on the right when it was built and whether it is the device's.
+            const right = item.error ? 'unavailable'
+                : [item.superseded && 'old', shortTime(item.built_at)].filter(Boolean).join(' · ');
+            add(String(index), entryName(item.path, status.configured), right, '', { disabled: !!item.error, tip });
+            return;
+        }
+        const dir = item.path.replace(/[\\/][^\\/]*$/, '');
+        add(String(index), shortName(item.path, status.configured), item.error ? 'unavailable' : buildLabel(item.dictionary), dir,
+            { disabled: !!item.error, tip });
+    });
+    if (activeIndex < 0) {
+        add('uploaded', activeId ? 'Uploaded dictionary' : 'No active dictionary', '', activeId ? `#${activeId.slice(0, 8)}` : '');
+    }
+}
+
+function el(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text) node.textContent = text;
+    return node;
+}
+
+function createRow(source) {
+    const row = el('div', 'dictionary-control');
+    const name = el('span', 'dictionary-name');
+    const meta = el('span', 'dictionary-meta');
+    const pill = el('span', 'dictionary-pill');
+    pill.setAttribute('role', 'status');
+    const button = el('button', 'dictionary-reload', '↻ Reload');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+        const current = sources[source].dictionary;
+        pending.add(source);
+        errors.delete(source);
+        notes.delete(source);
+        render();
+        try {
+            const reply = await reload(source, current);
+            sources[source].dictionary = reply.status;
+            setNote(source, reloadMessage(reply), reply.status);
+        } catch (error) {
+            errors.set(source, error.message);
+        } finally {
+            pending.delete(source);
+            render();
+            await refresh();
+        }
+    });
+    const error = el('span', 'dictionary-error');
+    error.setAttribute('role', 'alert');
+    row.append(name, meta, button, pill, error);
+    return row;
+}
+
+function control(request) {
+    return new Promise((resolve, reject) => {
+        const url = new URL('/api/v1/control', location.href);
+        url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const socket = new WebSocket(url);
+        const id = 'dictionary-select';
+        let settled = false;
+        const finish = (error, result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            socket.close();
+            if (error) reject(error); else resolve(result);
+        };
+        const timer = setTimeout(() => finish(new Error('Change not confirmed; checking live status.')), 15000);
+        socket.onopen = () => socket.send(JSON.stringify({ ...request, id }));
+        socket.onmessage = event => {
+            let reply;
+            try { reply = JSON.parse(event.data); } catch { return; }
+            if (reply.id !== id) return;
+            finish(reply.ok ? null : new Error(reply.error || 'Dictionary change rejected'), reply);
+        };
+        socket.onerror = () => finish(new Error('Dictionary control connection failed.'));
+        socket.onclose = () => finish(new Error('Dictionary control connection closed.'));
+    });
+}
+
+function render() {
+    for (const pane of document.querySelectorAll('.pane')) {
+        const source = pane.id.slice('pane-'.length);
+        const status = sources[source]?.dictionary;
+        let row = pane.querySelector('.dictionary-control');
+        if (!status?.configured?.length) {
+            if (row) row.remove();
+            continue;
+        }
+        if (!row) {
+            row = createRow(source);
+            pane.insertBefore(row, pane.querySelector('.filter-bar'));
+        }
+        const discovery = status.discovery;
+        const selection = status.selection;
+        row.classList.toggle('dictionary-catalog', isCatalog(status)); // a build name needs a wider selector
+        if (!row.querySelector('.dictionary-choice')) row.prepend(createDropdown(source));
+        const activeId = status.dictionary?.dictionary_id || '';
+        const activeIndex = activeIndexOf(status);
+        const activeItem = activeIndex >= 0 ? status.configured[activeIndex] : undefined;
+        const choice = row.querySelector('.dictionary-choice');
+        // One file and nothing to choose from: a plain label, not a list with a single entry.
+        const single = !!activeItem && !isCatalog(status);
+        row.classList.toggle('dictionary-single', single);
+        if (choice) {
+            const trigger = choice.querySelector('.dd-trigger');
+            const menu = choice.querySelector('.dd-menu');
+            const signature = JSON.stringify([status.configured, status.dictionary, status.active_index, status.selection]);
+            if (menu.dataset.options !== signature) {
+                fillMenu(menu, status, activeId, activeIndex);
+                menu.dataset.options = signature;
+            }
+            trigger.dataset.value = activeIndex >= 0 ? String(activeIndex) : 'uploaded';
+            const catalog = isCatalog(status);
+            const label = activeItem ? (catalog ? entryName : shortName)(activeItem.path, status.configured)
+                : (activeId ? 'Uploaded dictionary' : 'No dictionary');
+            trigger.querySelector('.dd-trigger-name').textContent = (selection === 'auto' ? 'Auto → ' : '') + label;
+            // A catalog names the build; its time and details are in the tooltip and the list.
+            trigger.querySelector('.dd-trigger-build').textContent = catalog ? '' : buildLabel(status.dictionary);
+            trigger.title = [activeItem?.path || activeId, buildLabel(status.dictionary), builtLabel(activeItem?.built_at)].filter(Boolean).join('\n');
+            trigger.disabled = !available || pending.has(source);
+            if (trigger.disabled) closeMenu(choice);
+        }
+
+        // Name and details of the dictionary that is decoding right now.
+        const name = row.querySelector('.dictionary-name');
+        name.hidden = !single; // otherwise the selector already shows the name
+        name.replaceChildren(); // a lone file: its whole path, cut on the left so the end (build folder, file) stays visible
+        if (single) name.append(el('bdi', '', activeItem.path));
+        else name.textContent = activeItem ? shortName(activeItem.path, status.configured) : (activeId ? 'Uploaded dictionary' : 'No dictionary');
+        // The build id and hash have no line of their own: they are in the tooltip.
+        name.title = activeItem ? [activeItem.path, buildLabel(activeItem.dictionary), `sha256 ${activeId}`].filter(Boolean).join('\n') : activeId;
+        // The selector's options already carry the build; do not repeat it next to them.
+
+        const button = row.querySelector('.dictionary-reload');
+        const fromFile = !!activeItem;
+        button.hidden = selection === 'auto'; // a changed file is no reason to switch: the device decides
+        button.disabled = !available || pending.has(source) || !fromFile;
+        button.title = fromFile
+                ? 'Re-read the active dictionary file, e.g. after rebuilding the firmware'
+                : 'The active dictionary was uploaded, not read from a file';
+
+        // One state pill: what the user needs to know about the file right now.
+        const note = pending.has(source) ? '' : activeNote(source, status, activeItem);
+        const { state, advice, changed } = dictionaryState(status, { available, pending: pending.has(source), note });
+        const pill = row.querySelector('.dictionary-pill');
+        pill.textContent = state[1];
+        pill.title = state[2] || '';
+        pill.dataset.state = state[0];
+        pill.hidden = !state[1];
+        button.classList.toggle('attention', changed && !status.watch);
+        row.querySelector('.dictionary-error').textContent = errors.get(source)
+            || (status.watch_error ? `Auto-reload failed: ${status.watch_error}` : advice);
+    }
+}
+
+async function refresh() {
+    try {
+        const response = await fetch('/api/v1/status', { cache: 'no-store' });
+        if (!response.ok) throw new Error('Status unavailable');
+        const status = await response.json();
+        available = !!status.control_api;
+        const incoming = status.sources || {};
+        if (sessionId === status.session_id) {
+            for (const [source, value] of Object.entries(incoming)) {
+                if (value.dictionary?.generation < sources[source]?.dictionary?.generation) {
+                    value.dictionary = sources[source].dictionary;
+                }
+            }
+        }
+        sessionId = status.session_id;
+        sources = incoming;
+    } catch {
+        available = false;
+    }
+    render();
+}
+
+const container = document.getElementById('container');
+if (container) new MutationObserver(render).observe(container, { childList: true });
+const interval = setInterval(refresh, 3000);
+window.addEventListener('pagehide', () => clearInterval(interval));
+refresh();

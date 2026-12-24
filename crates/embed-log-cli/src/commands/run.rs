@@ -157,6 +157,7 @@ fn quick_run_config(
                 parser: Default::default(),
                 baudrate: (kind == "UART").then_some(baudrate),
                 label: Some(label),
+                levels: None,
             });
         }
     }
@@ -168,6 +169,7 @@ fn quick_run_config(
         config.tabs.push(TabConfig {
             label,
             panes: vec![PaneConfig::Simple(source.name.clone())],
+            rows: Vec::new(),
         });
     }
     Ok(config)

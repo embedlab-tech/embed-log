@@ -124,6 +124,80 @@ def fake_ws():
     patcher.stop()
 
 
+@pytest.mark.parametrize("method,command,response_key", [
+    ("stage_dictionary", "dictionary.stage", "dictionary"),
+    ("dictionary_status", "dictionary.status", "status"),
+    ("activate_dictionary", "dictionary.activate", "status"),
+    ("dictionary_auto", "dictionary.auto", "status"),
+])
+def test_dictionary_commands_preserve_upload_and_generation(fake_ws, tmp_path, method, command, response_key):
+    fake_ws.queue_send({"type": "hello.result", "id": "hello-init",
+                        "sources": {"UART_A": {"type": "uart", "writable": True}},
+                        "session": {"id": "s1"}})
+    client = EmbedLogClient("ws://127.0.0.1:18080/api/v1/control")
+    database = tmp_path / "db.json"
+    database.write_bytes(b'  {"version":3}\r\n')
+    arguments = {"stage_dictionary": [database], "dictionary_status": [],
+                 "activate_dictionary": ["sha256-id", 7], "dictionary_auto": [7]}[method]
+    with patch.object(client, "_send_and_wait", return_value={response_key: {"generation": 8}}) as send:
+        assert getattr(client, method)("UART_A", *arguments) == {"generation": 8}
+        assert send.call_args.args[1:3] == (command, command + ".result")
+        extra = send.call_args.kwargs["extra"]
+        assert extra["source_id"] == "UART_A"
+        if method == "stage_dictionary":
+            assert extra["dictionary_json"].encode() == database.read_bytes()
+        elif method == "dictionary_auto":
+            assert extra["expected_generation"] == 7
+        elif method == "activate_dictionary":
+            assert extra["dictionary_id"] == "sha256-id"
+            assert extra["expected_generation"] == 7
+            assert extra["parser_type"] == "zephyr-dict"
+    client.close()
+
+
+@pytest.mark.parametrize("pattern", [None, "^RAW-READY:target$"])
+def test_dictionary_stage_optional_raw_anchor(fake_ws, tmp_path, pattern):
+    fake_ws.queue_send({"type": "hello.result", "id": "hello-init",
+                        "sources": {"UART_A": {"type": "uart", "writable": True}},
+                        "session": {"id": "s1"}})
+    database = tmp_path / "db.json"
+    database.write_text('{"version":3}')
+    with EmbedLogClient("ws://127.0.0.1:18080/api/v1/control") as client:
+        with patch.object(client, "_send_and_wait", return_value={"dictionary": {}}) as send:
+            if pattern is None:
+                client.stage_dictionary("UART_A", database)
+                assert "activate_on_regex" not in send.call_args.kwargs["extra"]
+            else:
+                with pytest.warns(DeprecationWarning, match="parser.identity"):
+                    client.stage_dictionary("UART_A", database, activate_on_regex=pattern)
+                assert send.call_args.kwargs["extra"]["activate_on_regex"] == pattern
+
+
+def test_dictionary_stage_identity(fake_ws, tmp_path):
+    fake_ws.queue_send({"type": "hello.result", "id": "hello-init",
+                        "sources": {"UART_A": {"type": "uart", "writable": True}},
+                        "session": {"id": "s1"}})
+    database = tmp_path / "db.json"
+    database.write_text('{"version":3}')
+    with EmbedLogClient("ws://127.0.0.1:18080/api/v1/control") as client:
+        with patch.object(client, "_send_and_wait", return_value={"dictionary": {}}) as send:
+            client.stage_dictionary("UART_A", database, identity="build-42")
+            extra = send.call_args.kwargs["extra"]
+            assert extra["identity"] == "build-42"
+            assert "activate_on_regex" not in extra
+
+
+def test_dictionary_activation_server_rejection_is_not_success(fake_ws):
+    fake_ws.queue_send({"type": "hello.result", "id": "hello-init",
+                        "sources": {"UART_A": {"type": "uart", "writable": True}},
+                        "session": {"id": "s1"}})
+    fake_ws.queue_send("AUTO:dictionary.activate.result:ok=False:error=generation conflict")
+    client = EmbedLogClient("ws://127.0.0.1:18080/api/v1/control")
+    with pytest.raises(ServerError, match="generation conflict"):
+        client.activate_dictionary("UART_A", "sha256-id", 0)
+    client.close()
+
+
 # ── Hello handshake ──
 
 
@@ -404,3 +478,21 @@ def test_entries_drains_buffer_every_iteration():
     assert entries[0].message == "buffered-1"
     assert entries[1].message == "buffered-2"
     assert client._msg_buffer == deque()  # all drained
+
+
+def test_reload_dictionary_reads_generation_when_not_given(fake_ws):
+    fake_ws.queue_send({"type": "hello.result", "id": "hello-init",
+                        "sources": {"UART_A": {"type": "uart", "writable": True}},
+                        "session": {"id": "s1"}})
+    reply = {"reloaded": True, "path": "/b/log_dictionary.json",
+             "dictionary": {"dictionary_id": "new"}, "status": {"generation": 5}, "ok": True}
+    with EmbedLogClient("ws://127.0.0.1:18080/api/v1/control") as client:
+        with patch.object(client, "dictionary_status", return_value={"generation": 4}), \
+                patch.object(client, "_send_and_wait", return_value=reply) as send:
+            result = client.reload_dictionary("UART_A")
+        assert send.call_args.args[1:3] == ("dictionary.reload", "dictionary.reload.result")
+        assert send.call_args.kwargs["extra"] == {"source_id": "UART_A", "expected_generation": 4}
+        assert result == {key: reply[key] for key in ("reloaded", "path", "dictionary", "status")}
+        with patch.object(client, "_send_and_wait", return_value=reply) as send:
+            client.reload_dictionary("UART_A", expected_generation=9)
+        assert send.call_args.kwargs["extra"]["expected_generation"] == 9

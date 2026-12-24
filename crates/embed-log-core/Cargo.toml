@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+embed-log-trace.workspace = true
+flate2.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 futures.workspace = true
@@ -28,6 +30,8 @@ mime_guess = "2"
 libc = "0.2"
 sprintf = "0.4.3"
 base64 = "0.22"
+sha2.workspace = true
 
 [dev-dependencies]
 serde_yaml.workspace = true
+tokio-tungstenite = "0.29"

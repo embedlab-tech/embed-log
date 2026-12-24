@@ -32,6 +32,8 @@ struct V2Config {
     ui: Option<V2UiConfig>,
     #[serde(default)]
     merges: Vec<MergeConfig>,
+    #[serde(default)]
+    level_profiles: std::collections::BTreeMap<String, LevelProfile>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -65,6 +67,8 @@ struct V2SourceConfig {
     #[serde(default)]
     path: Option<String>,
     #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
     port: Option<serde_yaml::Value>,
     #[serde(default)]
     baud: Option<u32>,
@@ -72,6 +76,8 @@ struct V2SourceConfig {
     label: Option<String>,
     #[serde(default)]
     parser: ParserConfig,
+    #[serde(default)]
+    levels: Option<SourceLevels>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,13 +85,18 @@ struct V2SourceConfig {
 struct V2UiConfig {
     #[serde(default)]
     tabs: Vec<V2TabConfig>,
+    #[serde(default)]
+    timelines: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct V2TabConfig {
     title: String,
-    sources: Vec<String>,
+    #[serde(default)]
+    sources: Option<Vec<String>>,
+    #[serde(default)]
+    rows: Option<serde_yaml::Value>,
 }
 
 /// Load and validate an embed-log config from a YAML file.
@@ -149,13 +160,20 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
             .ok_or_else(|| ConfigError::validation("version 2 source names must be strings"))?;
         let source: V2SourceConfig = serde_yaml::from_value(raw_source)?;
         let has_path = source.path.is_some();
+        let has_host = source.host.is_some();
         let has_port = source.port.is_some();
-        if has_path && source.source_type == "udp" {
+        if has_path && matches!(source.source_type.as_str(), "udp" | "tcp") {
             return Err(ConfigError::validation(format!(
-                "sources.{name}.path is not valid for udp sources; use port"
+                "sources.{name}.path is not valid for {} sources",
+                source.source_type
             )));
         }
-        if has_port && source.source_type != "udp" {
+        if has_host && source.source_type != "tcp" {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.host is only valid for tcp sources"
+            )));
+        }
+        if has_port && !matches!(source.source_type.as_str(), "udp" | "tcp") {
             return Err(ConfigError::validation(format!(
                 "sources.{name}.port is only valid for udp sources; use path"
             )));
@@ -185,6 +203,38 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
                 }
                 serde_yaml::to_value(udp_port)?
             }
+            "tcp" => {
+                let host = source
+                    .host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|host| !host.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "sources.{name}.host is required for tcp sources"
+                        ))
+                    })?;
+                let tcp_port = source.port.as_ref().and_then(yaml_u64).ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{name}.port must be an integer from 0 to 65535 for tcp sources"
+                    ))
+                })?;
+                if tcp_port > u16::MAX as u64 {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.port must be an integer from 0 to 65535 for tcp sources"
+                    )));
+                }
+                let mut endpoint = serde_yaml::Mapping::new();
+                endpoint.insert(
+                    serde_yaml::Value::String("host".to_string()),
+                    serde_yaml::Value::String(host.to_string()),
+                );
+                endpoint.insert(
+                    serde_yaml::Value::String("port".to_string()),
+                    serde_yaml::Value::Number(tcp_port.into()),
+                );
+                serde_yaml::Value::Mapping(endpoint)
+            }
             _ => serde_yaml::Value::Null,
         };
         sources.push(SourceConfig {
@@ -194,23 +244,104 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
             parser: source.parser,
             baudrate: source.baud,
             label: source.label,
+            levels: source.levels,
         });
     }
 
+    let timelines = parse_v2_timelines(
+        v2.ui.as_ref().and_then(|ui| ui.timelines.as_ref()),
+        &sources,
+        &v2.merges,
+    )?;
+    let known_views: HashSet<String> = sources
+        .iter()
+        .map(|source| source.name.clone())
+        .chain(v2.merges.iter().map(|merge| merge.name.clone()))
+        .chain(timelines.iter().map(|timeline| timeline.id.clone()))
+        .collect();
     let tabs = match v2.ui {
-        Some(ui) => ui
-            .tabs
-            .into_iter()
-            .map(|tab| TabConfig {
-                label: tab.title,
-                panes: tab.sources.into_iter().map(PaneConfig::Simple).collect(),
-            })
-            .collect(),
+        Some(ui) => {
+            let mut tabs = Vec::with_capacity(ui.tabs.len());
+            let timeline_ids: HashSet<&str> = timelines
+                .iter()
+                .map(|timeline| timeline.id.as_str())
+                .collect();
+            let mut row_view_origins: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut source_view_origins: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut source_timeline_origins: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (i, tab) in ui.tabs.into_iter().enumerate() {
+                match (tab.sources, tab.rows) {
+                    (Some(_), Some(_)) => {
+                        return Err(ConfigError::validation(format!(
+                            "ui.tabs[{i}] has both rows and sources; use one"
+                        )));
+                    }
+                    (None, None) => {
+                        return Err(ConfigError::validation(format!(
+                            "ui.tabs[{i}] must have either rows or sources"
+                        )));
+                    }
+                    (Some(sources_list), None) => {
+                        for (j, view) in sources_list.iter().enumerate() {
+                            let location = format!("ui.tabs[{i}].sources[{j}]");
+                            if let Some(previous) = row_view_origins.get(view) {
+                                return Err(ConfigError::validation(format!(
+                                    "{location} view {view:?} appears more than once (also at {previous})"
+                                )));
+                            }
+                            if timeline_ids.contains(view.as_str()) {
+                                if let Some(previous) = source_timeline_origins.get(view) {
+                                    return Err(ConfigError::validation(format!(
+                                        "{location} view {view:?} appears more than once (also at {previous})"
+                                    )));
+                                }
+                                source_timeline_origins.insert(view.clone(), location.clone());
+                            }
+                            source_view_origins.entry(view.clone()).or_insert(location);
+                        }
+                        tabs.push(TabConfig {
+                            label: tab.title,
+                            panes: sources_list.into_iter().map(PaneConfig::Simple).collect(),
+                            rows: Vec::new(),
+                        });
+                    }
+                    (None, Some(raw_rows)) => {
+                        let (panes, rows) = parse_v2_rows(i, &raw_rows, &known_views)?;
+                        for (j, row) in rows.iter().enumerate() {
+                            for (k, view) in row.views.iter().enumerate() {
+                                let location = format!("ui.tabs[{i}].rows[{j}].views[{k}]");
+                                if let Some(previous) = row_view_origins.get(view) {
+                                    return Err(ConfigError::validation(format!(
+                                        "{location} view {view:?} appears more than once (also at {previous})"
+                                    )));
+                                }
+                                if let Some(previous) = source_view_origins.get(view) {
+                                    return Err(ConfigError::validation(format!(
+                                        "{location} view {view:?} appears more than once (also at {previous})"
+                                    )));
+                                }
+                                row_view_origins.insert(view.clone(), location);
+                            }
+                        }
+                        tabs.push(TabConfig {
+                            label: tab.title,
+                            panes,
+                            rows,
+                        });
+                    }
+                }
+            }
+            tabs
+        }
         None => sources
             .iter()
             .map(|source| TabConfig {
                 label: source.label.clone().unwrap_or_else(|| source.name.clone()),
                 panes: vec![PaneConfig::Simple(source.name.clone())],
+                rows: Vec::new(),
             })
             .collect(),
     };
@@ -219,12 +350,382 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
         version: 2,
         sources,
         tabs,
+        timelines,
         merges: v2.merges,
         server,
         logs: v2.logs,
         baudrate: 115_200,
         frontend_plugins: Default::default(),
+        level_profiles: v2.level_profiles,
     })
+}
+
+fn parse_v2_timelines(
+    raw: Option<&serde_yaml::Value>,
+    sources: &[SourceConfig],
+    merges: &[MergeConfig],
+) -> Result<Vec<TimelineConfig>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = raw.as_sequence().ok_or_else(|| {
+        ConfigError::validation("ui.timelines must be a list of timeline definitions")
+    })?;
+    let source_types: std::collections::HashMap<&str, &str> = sources
+        .iter()
+        .map(|source| (source.name.as_str(), source.parser.parser_type.as_str()))
+        .collect();
+    let reserved: HashSet<&str> = sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .chain(merges.iter().map(|merge| merge.name.as_str()))
+        .collect();
+    let mut timelines = Vec::with_capacity(items.len());
+    let mut ids = HashSet::new();
+    let mut used_sources: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for (i, item) in items.iter().enumerate() {
+        let loc = format!("ui.timelines[{i}]");
+        let map = item
+            .as_mapping()
+            .ok_or_else(|| ConfigError::validation(format!("{loc} must be a mapping")))?;
+        for key in map.keys() {
+            let key = key.as_str().unwrap_or_default();
+            if !matches!(key, "id" | "title" | "span" | "tracks") {
+                return Err(ConfigError::validation(format!(
+                    "{loc} unknown field {key:?}"
+                )));
+            }
+        }
+        let id = match map.get(serde_yaml::Value::String("id".to_string())) {
+            Some(value) => value
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::validation(format!("{loc}.id must be a non-empty string"))
+                })?
+                .to_string(),
+            None => {
+                return Err(ConfigError::validation(format!("{loc}.id is required")));
+            }
+        };
+        if reserved.contains(id.as_str()) {
+            return Err(ConfigError::validation(format!(
+                "{loc}.id must not match a source or merge: {id:?}"
+            )));
+        }
+        if !ids.insert(id.clone()) {
+            return Err(ConfigError::validation(format!(
+                "{loc}.id duplicate timeline id: {id:?}"
+            )));
+        }
+        let title = match map.get(serde_yaml::Value::String("title".to_string())) {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => {
+                let title = value.as_str().ok_or_else(|| {
+                    ConfigError::validation(format!("{loc}.title must be a string"))
+                })?;
+                if title.trim().is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "{loc}.title must not be empty"
+                    )));
+                }
+                Some(title.to_string())
+            }
+        };
+        let span = match map.get(serde_yaml::Value::String("span".to_string())) {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => {
+                let span = value.as_str().ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "{loc}.span must be a duration such as 30s or 500ms"
+                    ))
+                })?;
+                if !valid_timeline_span(span) {
+                    return Err(ConfigError::validation(format!(
+                        "{loc}.span must be a positive duration such as 30s or 500ms (got {span:?})"
+                    )));
+                }
+                Some(span.to_string())
+            }
+        };
+        let track_items = map
+            .get(serde_yaml::Value::String("tracks".to_string()))
+            .and_then(serde_yaml::Value::as_sequence)
+            .filter(|tracks| !tracks.is_empty())
+            .ok_or_else(|| {
+                ConfigError::validation(format!("{loc}.tracks must contain at least one track"))
+            })?;
+        let mut tracks = Vec::with_capacity(track_items.len());
+        for (j, raw_track) in track_items.iter().enumerate() {
+            let track_loc = format!("{loc}.tracks[{j}]");
+            let track = raw_track
+                .as_mapping()
+                .ok_or_else(|| ConfigError::validation(format!("{track_loc} must be a mapping")))?;
+            for key in track.keys() {
+                let key = key.as_str().unwrap_or_default();
+                if !matches!(key, "source" | "lanes") {
+                    return Err(ConfigError::validation(format!(
+                        "{track_loc} unknown field {key:?}"
+                    )));
+                }
+            }
+            let source = match track.get(serde_yaml::Value::String("source".to_string())) {
+                Some(value) => value
+                    .as_str()
+                    .filter(|source| !source.trim().is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "{track_loc}.source must be a non-empty string"
+                        ))
+                    })?
+                    .to_string(),
+                None => {
+                    return Err(ConfigError::validation(format!(
+                        "{track_loc}.source is required"
+                    )));
+                }
+            };
+            let parser_type = source_types.get(source.as_str()).copied().ok_or_else(|| {
+                ConfigError::validation(format!("{track_loc}.source unknown source: {source:?}"))
+            })?;
+            if parser_type != "zephyr-trace" {
+                return Err(ConfigError::validation(format!(
+                    "{track_loc}.source {source:?} is not a zephyr-trace source (parser: {parser_type:?})"
+                )));
+            }
+            if let Some(previous) = used_sources.insert(source.clone(), i) {
+                let where_ = if previous == i {
+                    loc.clone()
+                } else {
+                    format!("ui.timelines[{previous}]")
+                };
+                return Err(ConfigError::validation(format!(
+                    "{track_loc}.source {source:?} is already in {where_}; a source may be in one timeline only"
+                )));
+            }
+            let lanes = match track.get(serde_yaml::Value::String("lanes".to_string())) {
+                None | Some(serde_yaml::Value::Null) => None,
+                Some(value) => {
+                    let values = value.as_sequence().ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "{track_loc}.lanes must be a list of lanes"
+                        ))
+                    })?;
+                    let mut lanes = Vec::with_capacity(values.len());
+                    for (k, raw_lane) in values.iter().enumerate() {
+                        let lane = raw_lane.as_str().ok_or_else(|| {
+                            ConfigError::validation(format!(
+                                "{track_loc}.lanes[{k}] must be a string"
+                            ))
+                        })?;
+                        if !matches!(lane, "threads" | "isr" | "spans") {
+                            return Err(ConfigError::validation(format!(
+                                "{track_loc}.lanes contains unknown lane: {lane:?} (use threads, isr or spans)"
+                            )));
+                        }
+                        lanes.push(lane.to_string());
+                    }
+                    Some(lanes)
+                }
+            };
+            tracks.push(TimelineTrackConfig { source, lanes });
+        }
+        timelines.push(TimelineConfig {
+            id,
+            title,
+            span,
+            tracks,
+        });
+    }
+    Ok(timelines)
+}
+
+fn valid_timeline_span(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let Ok(value) = number.parse::<f64>() else {
+        return false;
+    };
+    value.is_finite() && value > 0.0 && matches!(unit, "ns" | "us" | "µs" | "ms" | "s" | "m")
+}
+
+fn parse_v2_rows(
+    tab_index: usize,
+    raw_rows: &serde_yaml::Value,
+    known_views: &HashSet<String>,
+) -> Result<(Vec<PaneConfig>, Vec<RowConfig>), ConfigError> {
+    let tab = format!("ui.tabs[{tab_index}]");
+    let raw_rows = raw_rows.as_sequence().ok_or_else(|| {
+        ConfigError::validation(format!("{tab}.rows must be a list of 1 to 4 rows"))
+    })?;
+    if raw_rows.is_empty() || raw_rows.len() > 4 {
+        return Err(ConfigError::validation(format!(
+            "{tab}.rows must contain 1 to 4 rows"
+        )));
+    }
+
+    let mut parsed = Vec::with_capacity(raw_rows.len());
+    for (j, raw_row) in raw_rows.iter().enumerate() {
+        let loc = format!("{tab}.rows[{j}]");
+        let map = raw_row
+            .as_mapping()
+            .ok_or_else(|| ConfigError::validation(format!("{loc} must be a mapping")))?;
+        for key in map.keys() {
+            let key = key.as_str().unwrap_or_default();
+            if !matches!(key, "views" | "height" | "widths") {
+                return Err(ConfigError::validation(format!(
+                    "{loc} unknown field {key:?}"
+                )));
+            }
+        }
+
+        let views_value = map
+            .get(serde_yaml::Value::String("views".to_string()))
+            .ok_or_else(|| {
+                ConfigError::validation(format!("{loc}.views must contain 1 to 3 views"))
+            })?;
+        let views_seq = views_value.as_sequence().ok_or_else(|| {
+            ConfigError::validation(format!("{loc}.views must contain 1 to 3 views"))
+        })?;
+        if views_seq.is_empty() || views_seq.len() > 3 {
+            return Err(ConfigError::validation(format!(
+                "{loc}.views must contain 1 to 3 views"
+            )));
+        }
+        let mut views = Vec::with_capacity(views_seq.len());
+        for (k, raw_view) in views_seq.iter().enumerate() {
+            let view = raw_view.as_str().ok_or_else(|| {
+                ConfigError::validation(format!("{loc}.views[{k}] must be a string"))
+            })?;
+            if !known_views.contains(view) {
+                return Err(ConfigError::validation(format!(
+                    "{loc}.views[{k}] unknown view: {view:?}"
+                )));
+            }
+            views.push(view.to_string());
+        }
+
+        let height = match map.get(serde_yaml::Value::String("height".to_string())) {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => {
+                let height = value.as_f64().ok_or_else(|| {
+                    ConfigError::validation(format!("{loc}.height must be a number from 10 to 90"))
+                })?;
+                if !height.is_finite() || !(10.0..=90.0).contains(&height) {
+                    return Err(ConfigError::validation(format!(
+                        "{loc}.height must be from 10 to 90 (got {height})"
+                    )));
+                }
+                Some(height)
+            }
+        };
+
+        let widths = match map.get(serde_yaml::Value::String("widths".to_string())) {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => {
+                let values = value.as_sequence().ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "{loc}.widths must have one positive number per view"
+                    ))
+                })?;
+                if values.len() != views.len() {
+                    return Err(ConfigError::validation(format!(
+                        "{loc}.widths must have one number per view ({} views, {} widths)",
+                        views.len(),
+                        values.len()
+                    )));
+                }
+                let mut widths = Vec::with_capacity(values.len());
+                for (k, raw_width) in values.iter().enumerate() {
+                    let width = raw_width.as_f64().ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "{loc}.widths[{k}] must be a positive number"
+                        ))
+                    })?;
+                    if !width.is_finite() || width <= 0.0 {
+                        return Err(ConfigError::validation(format!(
+                            "{loc}.widths[{k}] must be a positive number (got {width})"
+                        )));
+                    }
+                    widths.push(width);
+                }
+                Some(widths)
+            }
+        };
+
+        parsed.push((views, height, widths));
+    }
+
+    let missing: Vec<usize> = parsed
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, height, _))| height.is_none())
+        .map(|(index, _)| index)
+        .collect();
+    let explicit_sum: f64 = parsed.iter().filter_map(|(_, height, _)| *height).sum();
+    let heights = if missing.is_empty() {
+        let explicit: Vec<f64> = parsed
+            .iter()
+            .map(|(_, height, _)| height.expect("all heights present"))
+            .collect();
+        scale_to_100(&explicit)
+    } else {
+        let share = (100.0 - explicit_sum) / missing.len() as f64;
+        if share < 10.0 - 1e-9 {
+            let at = missing[0];
+            return Err(ConfigError::validation(format!(
+                "{tab}.rows[{at}].height must leave at least 10 per row (heights are 10 to 90)"
+            )));
+        }
+        let values: Vec<f64> = parsed
+            .iter()
+            .map(|(_, height, _)| height.unwrap_or(share))
+            .collect();
+        fill_last_to_100(values)
+    };
+
+    let mut panes = Vec::new();
+    let mut rows = Vec::with_capacity(parsed.len());
+    for ((views, _, widths), height) in parsed.into_iter().zip(heights) {
+        let widths = match widths {
+            Some(widths) => scale_to_100(&widths),
+            None => scale_to_100(&vec![1.0; views.len()]),
+        };
+        panes.extend(views.iter().cloned().map(PaneConfig::Simple));
+        rows.push(RowConfig {
+            views,
+            height,
+            widths,
+        });
+    }
+    Ok((panes, rows))
+}
+
+fn scale_to_100(values: &[f64]) -> Vec<f64> {
+    let sum: f64 = values.iter().sum();
+    let scaled: Vec<f64> = values.iter().map(|value| value * 100.0 / sum).collect();
+    fill_last_to_100(scaled)
+}
+
+fn fill_last_to_100(mut values: Vec<f64>) -> Vec<f64> {
+    if values.len() > 1 {
+        let prior: f64 = values[..values.len() - 1].iter().sum();
+        if let Some(last) = values.last_mut() {
+            *last = 100.0 - prior;
+        }
+    }
+    values
 }
 
 /// Serialize the normalized runtime configuration using canonical YAML v2.
@@ -239,6 +740,12 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
                     "port".to_string(),
                     serde_json::json!(yaml_u64(&source.port).unwrap_or_default()),
                 );
+            }
+            "tcp" => {
+                if let Some((host, port)) = source.tcp_endpoint() {
+                    value.insert("host".to_string(), serde_json::json!(host));
+                    value.insert("port".to_string(), serde_json::json!(port));
+                }
             }
             _ => {
                 value.insert(
@@ -256,6 +763,9 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
         if source.parser != ParserConfig::default() {
             value.insert("parser".to_string(), serde_json::to_value(&source.parser)?);
         }
+        if let Some(levels) = &source.levels {
+            value.insert("levels".to_string(), serde_json::to_value(levels)?);
+        }
         source_map.insert(source.name.clone(), serde_json::Value::Object(value));
     }
 
@@ -263,10 +773,28 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
         .tabs
         .iter()
         .map(|tab| {
-            serde_json::json!({
-                "title": tab.label,
-                "sources": tab.panes.iter().map(PaneConfig::source_name).collect::<Vec<_>>(),
-            })
+            if tab.rows.is_empty() {
+                serde_json::json!({
+                    "title": tab.label,
+                    "sources": tab.panes.iter().map(PaneConfig::source_name).collect::<Vec<_>>(),
+                })
+            } else {
+                let rows: Vec<_> = tab
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "views": row.views,
+                            "height": row.height,
+                            "widths": row.widths,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "title": tab.label,
+                    "rows": rows,
+                })
+            }
         })
         .collect();
     let mut server = serde_json::Map::new();
@@ -307,15 +835,26 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
         }
     }
 
+    let mut ui = serde_json::Map::new();
+    if !config.timelines.is_empty() {
+        ui.insert(
+            "timelines".to_string(),
+            serde_json::to_value(&config.timelines)?,
+        );
+    }
+    ui.insert("tabs".to_string(), serde_json::Value::Array(tabs));
     let mut root = serde_json::json!({
         "version": 2,
         "server": server,
         "logs": { "dir": config.logs.dir },
         "sources": source_map,
-        "ui": { "tabs": tabs },
+        "ui": serde_json::Value::Object(ui),
     });
     if !config.merges.is_empty() {
         root["merges"] = serde_json::to_value(&config.merges)?;
+    }
+    if !config.level_profiles.is_empty() {
+        root["level_profiles"] = serde_json::to_value(&config.level_profiles)?;
     }
     Ok(serde_yaml::to_string(&root)?)
 }
@@ -422,6 +961,8 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
         }
     }
 
+    crate::levels::validate_level_config(config).map_err(ConfigError::validation)?;
+
     let mut source_names = HashSet::new();
 
     // ── Validate sources ──
@@ -481,10 +1022,44 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                         ctx()
                     )));
                 }
+                // File paths are relative to the config file, like `logs.dir`
+                // and `parser.database`, not to the process working directory.
+                let resolved = super::paths::resolve_relative_to_config(config_path, port);
+                src.port = serde_yaml::Value::String(resolved.display().to_string());
+            }
+            "tcp" => {
+                let map = src.port.as_mapping().ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{}.host and sources.{}.port are required for tcp sources",
+                        src.name, src.name
+                    ))
+                })?;
+                let host = map
+                    .get(serde_yaml::Value::String("host".to_string()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|host| !host.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "sources.{}.host is required for tcp sources",
+                            src.name
+                        ))
+                    })?;
+                let port = map
+                    .get(serde_yaml::Value::String("port".to_string()))
+                    .and_then(yaml_u64)
+                    .filter(|port| *port <= u16::MAX as u64)
+                    .ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "sources.{}.port must be an integer from 0 to 65535 for tcp sources",
+                            src.name
+                        ))
+                    })?;
+                let _ = (host, port);
             }
             other => {
                 return Err(ConfigError::validation(format!(
-                    "{}.type unsupported: {other:?} (use 'uart', 'udp', or 'file')",
+                    "{}.type unsupported: {other:?} (use 'uart', 'udp', 'file', or 'tcp')",
                     ctx()
                 )));
             }
@@ -494,12 +1069,100 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
         let parser_type = &src.parser.parser_type;
         if !matches!(
             parser_type.as_str(),
-            "text" | "hex-coap" | "slip-coap" | "zephyr-dict"
+            "text" | "hex-coap" | "slip-coap" | "zephyr-dict" | "zephyr-dict-hex" | "zephyr-trace"
         ) {
             return Err(ConfigError::validation(format!(
-                "{}.parser.type unsupported: {parser_type:?} (use 'text', 'hex-coap', 'slip-coap', or 'zephyr-dict')",
+                "{}.parser.type unsupported: {parser_type:?} (use 'text', 'hex-coap', 'slip-coap', 'zephyr-dict', 'zephyr-dict-hex', or 'zephyr-trace')",
                 ctx()
             )));
+        }
+        if parser_type == "zephyr-trace" {
+            if stype == "udp" {
+                return Err(ConfigError::validation(format!(
+                    "sources.{}.parser.type 'zephyr-trace' is not valid for udp sources",
+                    src.name
+                )));
+            }
+            if let Some(link) = src.parser.link.as_deref() {
+                if !matches!(link, "stream" | "swo") {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{}.parser.link unknown: {:?} (use 'stream' or 'swo')",
+                        src.name, link
+                    )));
+                }
+            }
+            let metadata = src
+                .parser
+                .metadata
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{}.parser.metadata is required for parser.type 'zephyr-trace'",
+                        src.name
+                    ))
+                })?;
+            let resolved = super::paths::resolve_relative_to_config(config_path, metadata);
+            let text = std::fs::read_to_string(&resolved).map_err(|e| {
+                ConfigError::validation(format!(
+                    "sources.{}.parser.metadata cannot be read from {}: {e}",
+                    src.name,
+                    resolved.display()
+                ))
+            })?;
+            crate::trace_lib::Metadata::parse(&text).map_err(|e| {
+                ConfigError::validation(format!(
+                    "sources.{}.parser.metadata cannot be parsed: {e}",
+                    src.name
+                ))
+            })?;
+            src.parser.metadata = Some(resolved.display().to_string());
+        } else {
+            if src.parser.metadata.is_some() {
+                return Err(ConfigError::validation(format!(
+                    "sources.{}.parser.metadata is only valid for parser.type 'zephyr-trace'",
+                    src.name
+                )));
+            }
+            if src.parser.link.is_some() {
+                return Err(ConfigError::validation(format!(
+                    "sources.{}.parser.link is only valid for parser.type 'zephyr-trace'",
+                    src.name
+                )));
+            }
+        }
+        if src.parser.watch && !matches!(parser_type.as_str(), "zephyr-dict" | "zephyr-dict-hex") {
+            return Err(ConfigError::validation(format!(
+                "{}.parser.watch is only valid for parser.type 'zephyr-dict' or 'zephyr-dict-hex' (got {parser_type:?})",
+                ctx()
+            )));
+        }
+        if src.parser.raw_capture && parser_type != "zephyr-dict" {
+            return Err(ConfigError::validation(format!(
+                "{}.parser.raw_capture is only valid for parser.type 'zephyr-dict' (got {parser_type:?})",
+                ctx()
+            )));
+        }
+        if let Some(identity) = &src.parser.identity {
+            if parser_type != "zephyr-dict" || stype != "uart" {
+                return Err(ConfigError::validation(format!(
+                    "{}.parser.identity is only valid for parser.type 'zephyr-dict' on a UART source (got {parser_type:?} on {stype:?})",
+                    ctx()
+                )));
+            }
+            let regex = regex::Regex::new(&identity.line_regex).map_err(|e| {
+                ConfigError::validation(format!("{}.parser.identity.line_regex: {e}", ctx()))
+            })?;
+            if identity.line_regex.chars().count() > 1024
+                || regex.captures_len() < 2
+                || regex.is_match("")
+                || identity.db_field.trim().is_empty()
+            {
+                return Err(ConfigError::validation(format!(
+                    "{}.parser.identity needs a line_regex of at most 1024 characters with a capture group that does not match an empty line, and a db_field",
+                    ctx()
+                )));
+            }
         }
         if parser_type == "slip-coap" && stype != "uart" {
             return Err(ConfigError::validation(format!(
@@ -507,16 +1170,51 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                 ctx()
             )));
         }
-        if parser_type == "zephyr-dict" {
-            let db = src.parser.database.as_deref().unwrap_or("");
-            if db.trim().is_empty() {
+        if matches!(parser_type.as_str(), "zephyr-dict" | "zephyr-dict-hex") {
+            let paths = src
+                .parser
+                .database
+                .as_ref()
+                .map(|db| db.paths())
+                .unwrap_or_default();
+            if paths.is_empty() || paths.iter().any(|path| path.trim().is_empty()) {
                 return Err(ConfigError::validation(format!(
                     "{}.parser.database is required for parser.type '{parser_type}'",
                     ctx()
                 )));
             }
-            let resolved = super::paths::resolve_relative_to_config(config_path, db);
-            src.parser.database = Some(resolved.display().to_string());
+            for path in src.parser.database.as_mut().unwrap().paths_mut() {
+                *path = super::paths::resolve_relative_to_config(config_path, path)
+                    .display()
+                    .to_string();
+            }
+            // A folder is expanded once, here: everything downstream sees plain files.
+            let database = src.parser.database.as_mut().unwrap();
+            if database
+                .paths()
+                .iter()
+                .any(|path| std::path::Path::new(path).is_dir())
+            {
+                if database.paths().len() != 1 {
+                    return Err(ConfigError::validation(format!(
+                        "{}.parser.database: a folder must be the only entry",
+                        ctx()
+                    )));
+                }
+                let folder = database.paths()[0].clone();
+                let found = super::paths::discover_dictionaries(std::path::Path::new(&folder))
+                    .map_err(|e| {
+                        ConfigError::validation(format!("{}.parser.database: {e}", ctx()))
+                    })?;
+                if found.is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "{}.parser.database: no log_dictionary*.json found in {folder}",
+                        ctx()
+                    )));
+                }
+                *database = DictionaryPaths::Multiple(found);
+                src.parser.database_folder = Some(folder);
+            }
         }
     }
 
@@ -569,13 +1267,23 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
     }
 
     // ── Validate tabs ──
+    let timeline_names: HashSet<String> = config
+        .timelines
+        .iter()
+        .map(|timeline| timeline.id.clone())
+        .collect();
     if config.tabs.is_empty() && !config.sources.is_empty() {
         // Tabs are optional; if missing, each source gets its own tab.
         // We'll handle this in the runtime, not here.
     }
 
+    let ui_tabs_prefix = if config.version == 2 {
+        "ui.tabs"
+    } else {
+        "tabs"
+    };
     for (i, tab) in config.tabs.iter().enumerate() {
-        let ctx = || format!("tabs[{i}]");
+        let ctx = || format!("{ui_tabs_prefix}[{i}]");
 
         if tab.label.is_empty() {
             return Err(ConfigError::validation(format!(
@@ -583,16 +1291,19 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                 ctx()
             )));
         }
-        if tab.panes.is_empty() || tab.panes.len() > 2 {
+        if tab.rows.is_empty() && (tab.panes.is_empty() || tab.panes.len() > 3) {
             return Err(ConfigError::validation(format!(
-                "{}.panes must contain 1 or 2 pane definitions",
+                "{}.panes must contain 1 to 3 pane definitions",
                 ctx()
             )));
         }
 
         for (j, pane) in tab.panes.iter().enumerate() {
             let pane_source = pane.source_name();
-            if !source_names.contains(pane_source) && !merge_names.contains(pane_source) {
+            if !source_names.contains(pane_source)
+                && !merge_names.contains(pane_source)
+                && !timeline_names.contains(pane_source)
+            {
                 return Err(ConfigError::validation(format!(
                     "{}.panes[{j}] unknown source: {pane_source:?}",
                     ctx()
@@ -754,6 +1465,111 @@ sources: {}
         std::fs::remove_file(path).ok();
     }
 
+    fn load_yaml(name: &str, yaml: &str) -> Result<AppConfig, ConfigError> {
+        let path = std::env::temp_dir().join(format!("{name}-{}.yml", std::process::id()));
+        std::fs::write(&path, yaml).unwrap();
+        let result = load_config(&path);
+        std::fs::remove_file(&path).ok();
+        result
+    }
+
+    #[test]
+    fn level_profiles_resolve_per_source_and_round_trip() {
+        let yaml = r#"
+version: 2
+level_profiles:
+  my-fw:
+    case_insensitive: true
+    unmatched: inherit
+    continuation: '^\s{2,}'
+    levels:
+      - id: fatal
+        label: Fatal
+        match: '\[FATAL\]'
+        color: red
+      - id: err
+        match: '<err>'
+      - id: trace
+        label: Trace
+        match: '\[TRACE\]'
+        default_visible: false
+sources:
+  DUT:
+    type: udp
+    port: 5001
+    levels: my-fw
+  HOST:
+    type: udp
+    port: 5002
+    levels: off
+  AUX:
+    type: udp
+    port: 5003
+  GW:
+    type: udp
+    port: 5004
+    levels:
+      pattern: '^(?P<level>[EWID])/'
+      aliases: { E: err, W: wrn }
+      levels:
+        - { id: err, color: '#f00' }
+        - { id: wrn }
+        - { id: i }
+        - { id: d, default_visible: false }
+"#;
+        let config = load_yaml("levels-ok", yaml).unwrap();
+        let levels = crate::levels::source_levels_json(&config);
+        assert_eq!(levels["DUT"]["levels"][0]["id"], "fatal");
+        assert_eq!(levels["DUT"]["levels"][0]["color"], "red");
+        assert_eq!(levels["DUT"]["levels"][2]["default_visible"], false);
+        assert_eq!(
+            levels["DUT"]["levels"][1]["label"], "err",
+            "label defaults to id"
+        );
+        assert!(levels["HOST"].is_null(), "levels: off");
+        assert_eq!(
+            levels["AUX"]["levels"][3]["id"], "dbg",
+            "built-in zephyr profile"
+        );
+        assert_eq!(levels["GW"]["levels"].as_array().unwrap().len(), 4);
+
+        // The canonical YAML writer keeps profiles and per-source settings.
+        let yaml = config_to_v2_yaml(&config).unwrap();
+        let reloaded = load_yaml("levels-roundtrip", &yaml).unwrap();
+        assert_eq!(reloaded.level_profiles, config.level_profiles);
+        for source in &config.sources {
+            let reloaded_source = reloaded
+                .sources
+                .iter()
+                .find(|s| s.name == source.name)
+                .unwrap();
+            assert_eq!(reloaded_source.levels, source.levels, "{}", source.name);
+        }
+    }
+
+    #[test]
+    fn invalid_level_configuration_is_rejected_with_its_location() {
+        let base = "version: 2\nsources:\n  DUT:\n    type: udp\n    port: 5001\n";
+        for (extra, expected) in [
+            ("    levels: nope\n", "sources.DUT.levels: unknown level profile 'nope'"),
+            (
+                "    levels: fw\nlevel_profiles:\n  fw:\n    levels:\n      - { id: err, match: '(' }\n",
+                "level_profiles.fw.levels[0].match is not a valid regex",
+            ),
+            (
+                "level_profiles:\n  zephyr:\n    levels:\n      - { id: err, match: x }\n",
+                "'zephyr' is a reserved profile name",
+            ),
+            (
+                "    levels:\n      levels:\n        - { id: err, match: x, color: 'red;x' }\n",
+                "sources.DUT.levels.levels[0].color",
+            ),
+        ] {
+            let error = load_yaml("levels-bad", &format!("{base}{extra}")).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
     #[test]
     fn version_two_round_trip_serializer_uses_canonical_keys() {
         let mut cfg = AppConfig::default();
@@ -764,10 +1580,12 @@ sources: {}
             parser: ParserConfig::default(),
             baudrate: Some(115_200),
             label: None,
+            levels: None,
         });
         cfg.tabs.push(TabConfig {
             label: "DUT".to_string(),
             panes: vec![PaneConfig::Simple("DUT".to_string())],
+            rows: Vec::new(),
         });
         let yaml = config_to_v2_yaml(&cfg).unwrap();
         assert!(yaml.contains("version: 2"));
@@ -1045,6 +1863,198 @@ tabs:
     }
 
     #[test]
+    fn file_source_path_resolves_against_config_dir() {
+        let dir = std::env::temp_dir().join(format!("file-src-rel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("embed-log.yml");
+        std::fs::write(
+            &path,
+            "version: 2\nsources:\n  DUT:\n    type: file\n    path: dut.log\n",
+        )
+        .unwrap();
+        let config = load_config(&path).unwrap();
+        assert_eq!(
+            yaml_string(&config.sources[0].port).unwrap(),
+            crate::config::paths::resolve_relative_to_config(&path, "dut.log")
+                .display()
+                .to_string()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parser_identity_is_validated() {
+        let path = std::env::temp_dir().join(format!("parser-identity-{}.yml", std::process::id()));
+        let yaml = |parser: &str, source: &str, identity: &str| {
+            let place = if source == "uart" {
+                "path: /dev/ttyUSB0"
+            } else {
+                "port: 6000"
+            };
+            format!("version: 2\nsources:\n  UART_A:\n    type: {source}\n    {place}\n    parser:\n      type: {parser}\n      database: d.json\n      identity: {identity}\n")
+        };
+        let good = "{line_regex: '^@@ID:([0-9a-f]+)$', db_field: fw_id}";
+        std::fs::write(&path, yaml("zephyr-dict", "uart", good)).unwrap();
+        let cfg = load_config(&path).unwrap();
+        let identity = cfg.sources[0].parser.identity.as_ref().unwrap();
+        assert_eq!(
+            (identity.line_regex.as_str(), identity.db_field.as_str()),
+            ("^@@ID:([0-9a-f]+)$", "fw_id")
+        );
+
+        for (parser, source, identity, why) in [
+            (
+                "zephyr-dict-hex",
+                "uart",
+                good,
+                "the hex parser has no raw lines",
+            ),
+            (
+                "zephyr-dict",
+                "udp",
+                good,
+                "only a UART can switch at runtime",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^@@ID:[0-9a-f]+$', db_field: fw_id}",
+                "no capture group",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^(.*)$', db_field: fw_id}",
+                "matches an empty line",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^(', db_field: fw_id}",
+                "not a regex",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^@@(x)$', db_field: ' '}",
+                "blank field",
+            ),
+            (
+                "zephyr-dict",
+                "uart",
+                "{line_regex: '^@@(x)$', db_field: f, extra: 1}",
+                "unknown key",
+            ),
+        ] {
+            std::fs::write(&path, yaml(parser, source, identity)).unwrap();
+            assert!(load_config(&path).is_err(), "{why}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn dictionary_folder_is_expanded_newest_build_first() {
+        let root = std::env::temp_dir().join(format!("dictionary-folder-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        // The loader resolves a relative folder to its canonical path (/tmp is a link on macOS).
+        let root = root.canonicalize().unwrap();
+        let make = |relative: &str, age_secs: u64| {
+            let path = root.join("build").join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            path.display().to_string()
+        };
+        let old = make("app-old/zephyr/log_dictionary.json", 3600);
+        let new = make("app-new/log_dictionary.json", 60);
+        make("app-new/readme.json", 10); // not a dictionary
+        let yaml = |database: &str| {
+            format!("version: 2\nsources:\n  UART_A:\n    type: uart\n    path: /dev/ttyUSB0\n    parser:\n      type: zephyr-dict\n      database: {database}\n")
+        };
+        let config_path = root.join("embed-log.yml");
+        std::fs::write(&config_path, yaml("build")).unwrap();
+        let config = load_config(&config_path).unwrap();
+        let parser = &config.sources[0].parser;
+        assert_eq!(
+            parser.database.as_ref().unwrap().paths(),
+            [new.clone(), old.clone()]
+        );
+        assert_eq!(
+            parser.database_folder,
+            Some(root.join("build").display().to_string())
+        );
+        // The folder is not part of the serialized config; the files are plain paths.
+        assert!(!serde_json::to_string(parser)
+            .unwrap()
+            .contains("database_folder"));
+
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(&config_path, yaml("empty")).unwrap();
+        assert!(load_config(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("no log_dictionary*.json"));
+
+        std::fs::write(&config_path, yaml(&format!("[build, {old}]"))).unwrap();
+        assert!(load_config(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("only entry"));
+
+        // A file keeps working exactly as before and is not a folder.
+        std::fs::write(&config_path, yaml(&old)).unwrap();
+        assert_eq!(
+            load_config(&config_path).unwrap().sources[0]
+                .parser
+                .database_folder,
+            None
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn dictionary_path_lists_are_ordered_resolved_and_validated() {
+        for parser in ["zephyr-dict", "zephyr-dict-hex"] {
+            let path = std::env::temp_dir().join(format!(
+                "dictionary-list-{parser}-{}.yml",
+                std::process::id()
+            ));
+            let prefix = format!("version: 2\nsources:\n  UART_A:\n    type: uart\n    path: /dev/ttyUSB0\n    parser:\n      type: {parser}\n      database: ");
+            std::fs::write(&path, format!("{prefix}[first.json, second.json]\n")).unwrap();
+            let config = load_config(&path).unwrap();
+            let database = config.sources[0].parser.database.as_ref().unwrap();
+            assert_eq!(database.paths().len(), 2);
+            for (actual, relative) in database.paths().iter().zip(["first.json", "second.json"]) {
+                assert_eq!(
+                    *actual,
+                    crate::config::paths::resolve_relative_to_config(&path, relative)
+                        .display()
+                        .to_string()
+                );
+            }
+            assert_eq!(&**database, database.paths()[0]);
+            assert!(serde_json::to_value(database).unwrap().is_array());
+            for invalid in ["[]", "['']", "[first.json, ' ']", "[first.json, 7]"] {
+                std::fs::write(&path, format!("{prefix}{invalid}\n")).unwrap();
+                assert!(load_config(&path).is_err(), "{invalid}");
+            }
+            std::fs::write(&path, format!("{prefix}first.json\n")).unwrap();
+            let config = load_config(&path).unwrap();
+            assert!(serde_json::to_value(&config.sources[0].parser.database)
+                .unwrap()
+                .is_string());
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn zephyr_dict_parser_without_database_is_rejected() {
         let yaml = r#"
 version: 1
@@ -1063,6 +2073,85 @@ tabs:
         let err = load_config(&path).unwrap_err().to_string();
         assert!(err.contains("parser.database is required"), "{err}");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn both_dictionary_parser_names_require_a_database() {
+        for name in ["zephyr-dict", "zephyr-dict-hex"] {
+            let yaml = format!("version: 2\nsources:\n  DUT:\n    type: uart\n    path: /dev/ttyUSB0\n    parser:\n      type: {name}\n");
+            let path = std::env::temp_dir().join(format!("{name}-database-validation.yml"));
+            std::fs::write(&path, &yaml).unwrap();
+            let error = load_config(&path).unwrap_err().to_string();
+            assert!(
+                error.contains("parser.database is required"),
+                "{name}: {error}"
+            );
+            std::fs::write(&path, format!("{yaml}      database: database.json\n")).unwrap();
+            let config = load_config(&path).unwrap();
+            assert_eq!(config.sources[0].parser.parser_type, name);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn raw_capture_is_opt_in_and_only_for_the_binary_dictionary_parser() {
+        let base =
+            "version: 2\nsources:\n  DUT:\n    type: uart\n    path: /dev/ttyUSB0\n    parser:\n";
+        let path = std::env::temp_dir().join("dictionary-raw-capture-validation.yml");
+        std::fs::write(
+            &path,
+            format!("{base}      type: zephyr-dict\n      database: d.json\n"),
+        )
+        .unwrap();
+        assert!(!load_config(&path).unwrap().sources[0].parser.raw_capture);
+        std::fs::write(
+            &path,
+            format!(
+                "{base}      type: zephyr-dict\n      database: d.json\n      raw_capture: true\n"
+            ),
+        )
+        .unwrap();
+        assert!(load_config(&path).unwrap().sources[0].parser.raw_capture);
+        for other in ["zephyr-dict-hex\n      database: d.json", "text"] {
+            std::fs::write(
+                &path,
+                format!("{base}      type: {other}\n      raw_capture: true\n"),
+            )
+            .unwrap();
+            let error = load_config(&path).unwrap_err().to_string();
+            assert!(
+                error.contains("parser.raw_capture is only valid"),
+                "{error}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dictionary_watch_is_opt_in_and_only_for_dictionary_parsers() {
+        let base =
+            "version: 2\nsources:\n  DUT:\n    type: uart\n    path: /dev/ttyUSB0\n    parser:\n";
+        let path = std::env::temp_dir().join("dictionary-watch-validation.yml");
+        std::fs::write(
+            &path,
+            format!("{base}      type: zephyr-dict\n      database: d.json\n"),
+        )
+        .unwrap();
+        assert!(!load_config(&path).unwrap().sources[0].parser.watch);
+        std::fs::write(
+            &path,
+            format!("{base}      type: zephyr-dict\n      database: d.json\n      watch: true\n"),
+        )
+        .unwrap();
+        assert!(load_config(&path).unwrap().sources[0].parser.watch);
+        std::fs::write(
+            &path,
+            format!("{base}      type: text\n      watch: true\n"),
+        )
+        .unwrap();
+        let error = load_config(&path).unwrap_err().to_string();
+        assert!(error.contains("parser.watch is only valid"), "{error}");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1177,27 +2266,33 @@ tabs:
         assert!(err.to_string().contains("unknown source"), "got: {err}");
     }
 
+    fn tab_with_panes(count: usize) -> AppConfig {
+        let names: Vec<String> = (0..count).map(|i| format!("S{i}")).collect();
+        let sources: String = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("  - name: {name}\n    type: udp\n    port: {}\n", 6000 + i))
+            .collect();
+        let yaml = format!(
+            "version: 1\nsources:\n{sources}tabs:\n  - label: T\n    panes: [{}]\n",
+            names.join(", ")
+        );
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn a_tab_holds_one_to_three_panes() {
+        for count in 1..=3 {
+            let mut cfg = tab_with_panes(count);
+            validate_config(&mut cfg, Path::new("test")).unwrap_or_else(|e| panic!("{count}: {e}"));
+        }
+    }
+
     #[test]
     fn reject_too_many_panes() {
-        let yaml = r#"
-version: 1
-sources:
-  - name: A
-    type: udp
-    port: 6000
-  - name: B
-    type: udp
-    port: 6001
-  - name: C
-    type: udp
-    port: 6002
-tabs:
-  - label: T
-    panes: [A, B, C]
-"#;
-        let mut cfg: AppConfig = serde_yaml::from_str(yaml).unwrap();
+        let mut cfg = tab_with_panes(4);
         let err = validate_config(&mut cfg, Path::new("test")).unwrap_err();
-        assert!(err.to_string().contains("1 or 2 pane"), "got: {err}");
+        assert!(err.to_string().contains("1 to 3 pane"), "got: {err}");
     }
 
     #[test]

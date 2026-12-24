@@ -272,6 +272,11 @@ async fn handle_control_command(
         "unsubscribe" => Some(handle_unsubscribe(&cmd, state, subscribed_sources, msg_id)),
         "log.inject" => Some(handle_log_inject(&cmd, state, msg_id).await),
         "tx.write" => Some(handle_tx_write(&cmd, state, msg_id).await),
+        "dictionary.stage"
+        | "dictionary.activate"
+        | "dictionary.auto"
+        | "dictionary.reload"
+        | "dictionary.status" => Some(handle_dictionary(&cmd, state, cmd_type, msg_id).await),
         "marker.create" => Some(handle_marker_create(&cmd, state, msg_id).await),
         "watch.create" => Some(handle_watch_create(&cmd, state, msg_id)),
         "watch.get" => Some(handle_watch_get(&cmd, state, msg_id)),
@@ -286,6 +291,105 @@ async fn handle_control_command(
             }
             Some(resp.to_string())
         }
+    }
+}
+
+async fn handle_dictionary(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    command: &str,
+    msg_id: Option<&str>,
+) -> String {
+    let source = cmd.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
+    let error = |message: &str| make_result_error(command, msg_id, source, message);
+    let Some(control) = state.dictionaries.get(source) else {
+        return error("unknown or unsupported physical UART source_id");
+    };
+    let result = match command {
+        "dictionary.status" => Ok(serde_json::json!({"status": control.status()})),
+        "dictionary.stage" => match cmd.get("dictionary_json").and_then(|v| v.as_str()) {
+            Some(json) => {
+                let regex = match cmd.get("activate_on_regex") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(pattern)) => Some(pattern.as_str()),
+                    _ => return error("activate_on_regex must be a string or null"),
+                };
+                let identity = match cmd.get("identity") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(identity)) => Some(identity.as_str()),
+                    _ => return error("identity must be a string or null"),
+                };
+                if regex.is_some() && identity.is_some() {
+                    return error("use either identity or activate_on_regex, not both");
+                }
+                match regex {
+                    Some(_) => control.stage_with_regex(json, regex).await.map(|info| {
+                        serde_json::json!({"dictionary": info, "armed": control.status().armed.is_some(),
+                            "warning": "activate_on_regex is deprecated: configure parser.identity and stage the dictionary instead"})
+                    }),
+                    None => control.stage_catalog(json, identity).map(|info| {
+                        serde_json::json!({"dictionary": info, "armed": control.status().armed.is_some()})
+                    }),
+                }
+            }
+            None => Err("missing dictionary_json UTF-8 string".into()),
+        },
+        "dictionary.activate" => {
+            let Some(id) = cmd.get("dictionary_id").and_then(|v| v.as_str()) else {
+                return error("missing dictionary_id");
+            };
+            let Some(generation) = cmd.get("expected_generation").and_then(|v| v.as_u64()) else {
+                return error("missing expected_generation (query dictionary.status first)");
+            };
+            let parser = cmd
+                .get("parser_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("zephyr-dict");
+            // Optional: which configured entry this is. Files with identical bytes share
+            // a dictionary_id, so the UI names the entry it picked.
+            let configured_index = match cmd.get("configured_index") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => match value.as_u64() {
+                    Some(index) => Some(index as usize),
+                    None => return error("configured_index must be a non-negative integer"),
+                },
+            };
+            control
+                .activate_configured(id, parser, generation, configured_index)
+                .await
+                .map(|status| serde_json::json!({"status": status}))
+        }
+        "dictionary.auto" => {
+            let Some(generation) = cmd.get("expected_generation").and_then(|v| v.as_u64()) else {
+                return error("missing expected_generation (query dictionary.status first)");
+            };
+            control
+                .auto(generation)
+                .await
+                .map(|status| serde_json::json!({"status": status}))
+        }
+        "dictionary.reload" => {
+            let Some(generation) = cmd.get("expected_generation").and_then(|v| v.as_u64()) else {
+                return error("missing expected_generation (query dictionary.status first)");
+            };
+            control.reload(generation).await.map(|outcome| {
+                serde_json::json!({
+                    "reloaded": outcome.reloaded,
+                    "path": outcome.path,
+                    "dictionary": outcome.dictionary,
+                    "status": outcome.status,
+                })
+            })
+        }
+        _ => unreachable!(),
+    };
+    match result {
+        Ok(mut data) => {
+            data["ok"] = serde_json::json!(true);
+            data["source_id"] = serde_json::json!(source);
+            make_response(&format!("{command}.result"), msg_id, data)
+        }
+        Err(message) => error(&message),
     }
 }
 
@@ -921,7 +1025,7 @@ async fn handle_marker_create(
 
         // Create new marker in frontend-compatible format.
         let now = chrono::Local::now();
-        let new_marker = serde_json::json!({
+        let mut new_marker = serde_json::json!({
             "paneId": source_id,
             "lineIdx": line_idx,
             "endIdx": line_idx,
@@ -930,6 +1034,15 @@ async fn handle_marker_create(
             "createdAt": now.to_rfc3339(),
             "origin": origin,
         });
+        // The session sequence of the marked record, when known: the one identity that
+        // is unique across sources, which a merged pane needs (line_idx is per source).
+        let sequence = cmd
+            .get("sequence")
+            .and_then(|v| v.as_u64())
+            .or_else(|| lookup_sequence_in_replay(&state.replay, source_id, line_idx));
+        if let Some(sequence) = sequence {
+            new_marker["sequence"] = serde_json::json!(sequence);
+        }
 
         // Replace any existing marker at this (paneId, lineIdx) and persist.
         match mgr.replace_marker(source_id, line_idx, new_marker) {
@@ -964,6 +1077,24 @@ async fn handle_marker_create(
 
 /// Search the replay buffer for a broadcast payload matching `source_id` and `line_idx`.
 /// Returns the `timestamp_num` value if found, or `None`.
+fn lookup_sequence_in_replay(
+    replay: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    source_id: &str,
+    line_idx: u64,
+) -> Option<u64> {
+    let buf = replay.lock().ok()?;
+    buf.iter().find_map(|entry| {
+        let parsed: serde_json::Value = serde_json::from_str(entry).ok()?;
+        let same = parsed.get("source_id").and_then(|v| v.as_str()) == Some(source_id)
+            && parsed.get("line_idx").and_then(|v| v.as_u64()) == Some(line_idx);
+        if same {
+            parsed.get("sequence").and_then(|v| v.as_u64())
+        } else {
+            None
+        }
+    })
+}
+
 fn lookup_timestamp_in_replay(
     replay: &std::sync::Mutex<std::collections::VecDeque<String>>,
     source_id: &str,
@@ -1027,10 +1158,14 @@ mod tests {
         let (entry_tx, _entry_rx) = mpsc::channel(8);
         let mut source_txs = HashMap::new();
         source_txs.insert("DUT_UART".to_string(), entry_tx);
+        let trace_hub = Arc::new(crate::trace_api::TraceHub::new(broadcast_tx.clone()));
 
         ServerState {
+            commit_lock: Arc::new(Mutex::new(())),
             config_msg: Arc::new(Mutex::new("{}".to_string())),
             broadcast_tx,
+            trace_hub,
+            trace_manager: None,
             replay: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             on_export: None,
             on_rotate: None,
@@ -1040,6 +1175,7 @@ mod tests {
             stats: Arc::new(crate::net::ws_server::RuntimeStats::empty()),
             source_txs: Arc::new(source_txs),
             source_tx_senders: Arc::new(HashMap::new()),
+            dictionaries: Arc::new(HashMap::new()),
             source_metadata: Arc::new(source_metadata),
             line_counters: Arc::new(HashMap::new()),
             virtual_sources: Arc::new(HashMap::new()),
@@ -1600,10 +1736,14 @@ mod tests {
         let (entry_tx, _entry_rx) = mpsc::channel::<LogEntry>(8);
         let mut source_txs = HashMap::new();
         source_txs.insert("DUT_UART".to_string(), entry_tx);
+        let trace_hub = Arc::new(crate::trace_api::TraceHub::new(broadcast_tx.clone()));
 
         let state = ServerState {
+            commit_lock: Arc::new(Mutex::new(())),
             config_msg: Arc::new(Mutex::new("{}".to_string())),
             broadcast_tx,
+            trace_hub,
+            trace_manager: None,
             replay,
             on_export: None,
             on_rotate: None,
@@ -1613,6 +1753,7 @@ mod tests {
             stats: Arc::new(crate::net::ws_server::RuntimeStats::empty()),
             source_txs: Arc::new(source_txs),
             source_tx_senders: Arc::new(HashMap::new()),
+            dictionaries: Arc::new(HashMap::new()),
             source_metadata: Arc::new(source_metadata),
             line_counters: Arc::new(line_counters),
             virtual_sources: Arc::new(HashMap::new()),
@@ -1695,6 +1836,37 @@ mod tests {
         assert_eq!(resp["type"], "error");
         assert!(resp["error"].as_str().unwrap().contains("non-negative"));
 
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn marker_records_the_sequence_of_the_marked_record() {
+        let (state, dir) = test_state_with_session("marker-sequence");
+        let mut sub = ControlSubscription::new();
+        // Found in the replay by (source, line_idx): the session sequence is the identity.
+        state.replay.lock().unwrap().push_back(
+            r#"{"type":"rx","source_id":"DUT_UART","line_idx":3,"sequence":41,"timestamp_num":5000.0}"#
+                .to_string(),
+        );
+        let _ = handle_control_command(
+            r#"{"id":"m1","type":"marker.create","source_id":"DUT_UART","line_idx":3,"description":"from replay"}"#,
+            &state,
+            &mut sub,
+        )
+        .await;
+        // Or given by the caller, e.g. for a merged pane whose line_idx is ambiguous.
+        let _ = handle_control_command(
+            r#"{"id":"m2","type":"marker.create","source_id":"DUT_UART","line_idx":9,"description":"explicit","timestamp_num":9000.0,"sequence":77}"#,
+            &state,
+            &mut sub,
+        )
+        .await;
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("markers.json")).unwrap())
+                .unwrap();
+        let markers = raw["markers"].as_array().unwrap();
+        assert_eq!(markers[0]["sequence"], 41);
+        assert_eq!(markers[1]["sequence"], 77);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1855,10 +2027,14 @@ mod tests {
         let (entry_tx, _entry_rx) = mpsc::channel::<LogEntry>(8);
         let mut source_txs = HashMap::new();
         source_txs.insert("DUT_UART".to_string(), entry_tx);
+        let trace_hub = Arc::new(crate::trace_api::TraceHub::new(broadcast_tx.clone()));
 
         let state = ServerState {
+            commit_lock: Arc::new(Mutex::new(())),
             config_msg: Arc::new(Mutex::new("{}".to_string())),
             broadcast_tx,
+            trace_hub,
+            trace_manager: None,
             replay,
             on_export: None,
             on_rotate: None,
@@ -1868,6 +2044,7 @@ mod tests {
             stats: Arc::new(crate::net::ws_server::RuntimeStats::empty()),
             source_txs: Arc::new(source_txs),
             source_tx_senders: Arc::new(HashMap::new()),
+            dictionaries: Arc::new(HashMap::new()),
             source_metadata: Arc::new(source_metadata),
             line_counters: Arc::new(line_counters),
             virtual_sources: Arc::new(HashMap::new()),

@@ -34,6 +34,26 @@ pub fn draw(f: &mut Frame, state: &State) {
     if state.show_help {
         draw_help_overlay(f, area);
     }
+    if state.show_config {
+        let popup = area.inner(ratatui::layout::Margin::new(2, 1));
+        let text = if state.runtime_config.is_null() {
+            "Runtime configuration unavailable from this server.".to_string()
+        } else {
+            serde_json::to_string_pretty(&state.runtime_config).unwrap_or_default()
+        };
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(text)
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .scroll((state.config_scroll, 0))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Configuration — I/Esc: close, ↑/↓: scroll "),
+                ),
+            popup,
+        );
+    }
 }
 
 fn draw_help_overlay(f: &mut Frame, area: Rect) {
@@ -55,6 +75,7 @@ fn draw_help_overlay(f: &mut Frame, area: Rect) {
         Line::from("t / u / C        timestamp mode, unwrap, clear active pane"),
         Line::from("/                filter active pane (empty input clears)"),
         Line::from("x                export current session as HTML"),
+        Line::from("I                view runtime configuration"),
         Line::from(": or i           TX mode for writable UART panes"),
         Line::from("? / Esc          close this help"),
     ];
@@ -71,6 +92,25 @@ pub struct PaneHit {
     pub pane_id: String,
     pub pane_index: usize,
     pub raw_idx: Option<usize>,
+}
+
+fn log_height(state: &State, pane_id: &str, focused: bool, inner_height: u16) -> u16 {
+    if focused && state.is_writable(pane_id) && inner_height >= 2 {
+        inner_height - 1
+    } else {
+        inner_height
+    }
+}
+
+pub(crate) fn active_visible_rows(state: &State, terminal_height: u16) -> usize {
+    // Tab bar (3) + status bar (1) + pane borders (2).
+    let inner_height = terminal_height.saturating_sub(6);
+    state
+        .active_pane_id()
+        .map_or(inner_height, |pane| {
+            log_height(state, &pane, true, inner_height)
+        })
+        .max(1) as usize
 }
 
 /// Hit-test the pane content for mouse interactions.
@@ -90,15 +130,7 @@ pub fn hit_test_pane(state: &State, area: Rect, column: u16, row: u16) -> Option
     if panes.is_empty() {
         return None;
     }
-    let ratio = (state.splitter * 100.0).round() as u16;
-    let ratio = ratio.clamp(10, 90);
-    let constraints: Vec<Constraint> = match panes.len() {
-        1 => vec![Constraint::Percentage(100)],
-        _ => vec![
-            Constraint::Percentage(ratio),
-            Constraint::Percentage(100 - ratio),
-        ],
-    };
+    let constraints = pane_constraints(panes.len(), state.splitter);
     let pane_areas = Layout::default()
         .direction(Direction::Horizontal)
         .constraints(constraints)
@@ -113,29 +145,16 @@ pub fn hit_test_pane(state: &State, area: Rect, column: u16, row: u16) -> Option
         {
             continue;
         }
-        let inner = Block::default().borders(Borders::ALL).inner(outer);
+        let mut inner = Block::default().borders(Borders::ALL).inner(outer);
+        inner.height = log_height(state, pane_id, i == state.active_pane, inner.height);
         let mut raw_idx = None;
         if column >= inner.x
             && column < inner.x + inner.width
             && row >= inner.y
             && row < inner.y + inner.height
         {
-            if let Some(lines) = state.raw_lines.get(pane_id) {
-                let markers = state.markers_for(pane_id);
-                let filter = state.filters.get(pane_id).and_then(|f| f.as_ref());
-                let scroll = state.scroll.get(pane_id).copied().unwrap_or(0);
-                let visible = inner.height.max(1) as usize;
-                let (_, rows) = crate::lines::pane_rows(
-                    lines,
-                    &markers,
-                    state.timestamp_mode,
-                    filter,
-                    scroll,
-                    visible,
-                );
-                let rel_y = (row - inner.y) as usize;
-                raw_idx = rows.get(rel_y).map(|(idx, _)| *idx);
-            }
+            let (_, _, rows) = state.viewport(pane_id, usize::from(inner.height));
+            raw_idx = rows.get(usize::from(row - inner.y)).copied();
         }
         return Some(PaneHit {
             pane_id: pane_id.clone(),
@@ -176,7 +195,23 @@ fn draw_tab_bar(f: &mut Frame, state: &State, area: Rect) {
     f.render_widget(tabs, area);
 }
 
-/// Render the active tab's panes (1 or 2 side by side).
+/// Horizontal split for a tab's panes: one fills the width, two follow the
+/// splitter ratio, three or more share it equally.
+fn pane_constraints(panes: usize, splitter: f32) -> Vec<Constraint> {
+    match panes {
+        0 | 1 => vec![Constraint::Percentage(100)],
+        2 => {
+            let ratio = ((splitter * 100.0).round() as u16).clamp(10, 90);
+            vec![
+                Constraint::Percentage(ratio),
+                Constraint::Percentage(100 - ratio),
+            ]
+        }
+        n => vec![Constraint::Ratio(1, n as u32); n],
+    }
+}
+
+/// Render the active tab's panes (1 to 3 side by side).
 fn draw_pane_content(f: &mut Frame, state: &State, area: Rect) {
     let panes = state.active_tab_panes();
     if panes.is_empty() {
@@ -193,15 +228,7 @@ fn draw_pane_content(f: &mut Frame, state: &State, area: Rect) {
     }
 
     // Split horizontally across the active tab's panes, using the splitter ratio.
-    let ratio = (state.splitter * 100.0).round() as u16;
-    let ratio = ratio.clamp(10, 90);
-    let constraints: Vec<Constraint> = match panes.len() {
-        1 => vec![Constraint::Percentage(100)],
-        _ => vec![
-            Constraint::Percentage(ratio),
-            Constraint::Percentage(100 - ratio),
-        ],
-    };
+    let constraints = pane_constraints(panes.len(), state.splitter);
     let pane_areas = Layout::default()
         .direction(Direction::Horizontal)
         .constraints(constraints)
@@ -233,13 +260,10 @@ fn draw_pane_content(f: &mut Frame, state: &State, area: Rect) {
         let stored = state.raw_lines.get(pane_id);
         let line_count = stored.map(|v| v.len()).unwrap_or(0);
         let mut content_area = inner;
-        if focused && state.is_writable(pane_id) && inner.height >= 2 {
-            let split = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
-                .split(inner);
-            content_area = split[0];
-            draw_tx_bar(f, state, pane_id, split[1]);
+        content_area.height = log_height(state, pane_id, focused, inner.height);
+        if content_area.height < inner.height {
+            let tx_bar = Rect::new(inner.x, inner.y + content_area.height, inner.width, 1);
+            draw_tx_bar(f, state, pane_id, tx_bar);
         }
 
         if line_count == 0 {
@@ -251,26 +275,22 @@ fn draw_pane_content(f: &mut Frame, state: &State, area: Rect) {
         }
 
         let stored = stored.unwrap();
-        let markers = state.markers_for(pane_id);
-        let filter = state.filters.get(pane_id).and_then(|f| f.as_ref());
-        let scroll = state.scroll.get(pane_id).copied().unwrap_or(0);
-        let visible = content_area.height.max(1) as usize;
-        let (_, rows) = crate::lines::pane_rows(
-            stored,
-            &markers,
-            state.timestamp_mode,
-            filter,
-            scroll,
-            visible,
-        );
+        let markers = state.resolved_markers(pane_id);
+        let visible = usize::from(content_area.height);
+        let (scroll, match_count, rows) = state.viewport(pane_id, visible);
         let mut lines = Vec::with_capacity(rows.len());
-        for (raw_idx, mut line) in rows {
-            let line_abs = stored.get(raw_idx).map(|l| l.abs_num);
-            let is_focused = state.focused_raw_idx == Some(raw_idx as u64);
+        for raw_idx in rows {
+            let stored_line = &stored[raw_idx];
+            let mut line =
+                crate::lines::format_line(stored_line, &markers, state.timestamp_mode, None)
+                    .expect("unfiltered formatting always yields a line");
+            let is_focused = state
+                .focused_line
+                .as_ref()
+                .is_some_and(|(pane, idx)| pane == pane_id && *idx == raw_idx);
             let is_synced = state
                 .sync_ts
-                .zip(line_abs)
-                .is_some_and(|(ts, n)| (ts - n).abs() < 0.5);
+                .is_some_and(|ts| (ts - stored_line.abs_num).abs() < 0.5);
             if is_focused || is_synced {
                 let style = if is_focused {
                     Style::default().bg(Color::DarkGray)
@@ -282,7 +302,7 @@ fn draw_pane_content(f: &mut Frame, state: &State, area: Rect) {
             lines.push(line);
         }
         f.render_widget(Paragraph::new(lines), content_area);
-        draw_scrollbar(f, pane_areas[i], line_count, scroll, visible, focused);
+        draw_scrollbar(f, pane_areas[i], match_count, scroll, visible, focused);
     }
 }
 
@@ -407,14 +427,21 @@ fn draw_status_bar(f: &mut Frame, state: &State, area: Rect) {
         return;
     }
 
+    let gap = if state.skipped > 0 {
+        format!(" │ ⚠ logs incomplete: {} skipped", state.skipped)
+    } else {
+        String::new()
+    };
+
     let line = Line::from(vec![
         conn_span,
+        Span::styled(gap, Style::default().fg(Color::Red)),
         Span::raw(" │ "),
         Span::raw(app.to_string()),
         Span::raw(" │ session "),
         Span::styled(session, Style::default().fg(Color::Cyan)),
         Span::raw(format!(
-            " │ {ts_mode} │ {active_label} │ {scope}{unwrap}{tx_hint} │ ?:help q=quit "
+            " │ {ts_mode} │ {active_label} │ {scope}{unwrap}{tx_hint} │ I:config ?:help q=quit "
         )),
     ]);
     f.render_widget(
@@ -512,6 +539,71 @@ mod tests {
     }
 
     #[test]
+    fn drawing_and_hit_testing_follow_tail_before_and_across_trim() {
+        use crate::state::{MAX_LINES_PER_PANE, TRIM_SLACK};
+
+        let mut s = populated_state();
+        s.active_tab = 1;
+        let pane = "UART_DUT";
+        let area = Rect::new(0, 0, 80, 10);
+        let limit = MAX_LINES_PER_PANE + TRIM_SLACK;
+        let append = |s: &mut State, i| {
+            s.append_line(
+                pane,
+                StoredLine {
+                    line_idx: i as u64,
+                    message: format!("row-{i}"),
+                    ..Default::default()
+                },
+            );
+        };
+        for i in 0..limit - 1 {
+            append(&mut s, i);
+        }
+        s.scroll_to_bottom(pane);
+        for i in [limit - 1, limit, limit + 1] {
+            append(&mut s, i);
+            let output = render(&s, area.width, area.height);
+            assert!(
+                output.lines().nth(6).unwrap().contains(&format!("row-{i}")),
+                "{output}"
+            );
+            let hit = hit_test_pane(&s, area, 2, 6).unwrap();
+            assert_eq!(s.raw_lines[pane][hit.raw_idx.unwrap()].line_idx, i as u64);
+            assert_eq!(hit_test_pane(&s, area, 2, 7).unwrap().raw_idx, None);
+        }
+        s.scroll_active(-1, active_visible_rows(&s, area.height));
+        let output = render(&s, area.width, area.height);
+        assert!(
+            output
+                .lines()
+                .nth(6)
+                .unwrap()
+                .contains(&format!("row-{limit}")),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn configuration_overlay_uses_server_summary_and_handles_old_servers() {
+        let mut state = populated_state();
+        let cfg: ConfigMessage = serde_json::from_value(serde_json::json!({
+            "runtime_config": {"source":"/dev/ttyUSB0", "baudrate":115200}
+        }))
+        .unwrap();
+        state.apply_config(&cfg);
+        state.show_config = true;
+        let output = render(&state, 100, 24);
+        assert!(output.contains("/dev/ttyUSB0"), "{output}");
+        assert!(output.contains("115200"), "{output}");
+        let old: ConfigMessage = serde_json::from_value(serde_json::json!({})).unwrap();
+        state.apply_config(&old);
+        assert!(render(&state, 100, 24).contains("unavailable"));
+        // Very small terminals must not panic.
+        render(&state, 3, 2);
+    }
+
+    #[test]
     fn renders_tab_labels_and_active_pane() {
         let s = populated_state();
         let out = render(&s, 80, 24);
@@ -531,6 +623,33 @@ mod tests {
         assert!(out.contains("2026-06-17_test"), "missing session id: {out}");
         assert!(out.contains("abs"), "missing timestamp mode: {out}");
         assert!(out.contains("q=quit"), "missing key hint: {out}");
+    }
+
+    #[test]
+    fn status_bar_reports_skipped_messages_only_when_there_are_any() {
+        let mut s = populated_state();
+        assert!(!render(&s, 80, 24).contains("skipped"));
+        s.skipped = 42;
+        let out = render(&s, 80, 24);
+        assert!(out.contains("logs incomplete: 42 skipped"), "{out}");
+    }
+
+    #[test]
+    fn follows_new_lines_without_any_key_press() {
+        let mut s = populated_state();
+        for i in 1..100 {
+            s.append_line(
+                "DUT",
+                StoredLine {
+                    line_idx: i,
+                    message: format!("row-{i}"),
+                    ..Default::default()
+                },
+            );
+        }
+        let out = render(&s, 120, 24);
+        assert!(out.contains("row-99"), "{out}");
+        assert!(!out.contains("boot complete"), "{out}");
     }
 
     #[test]
@@ -568,5 +687,30 @@ mod tests {
         let out = render(&s, 80, 24);
         assert!(out.contains("UART Main"), "missing UART pane title: {out}");
         assert!(out.contains("uart"), "missing uart kind: {out}");
+    }
+
+    #[test]
+    fn panes_split_the_width_by_count() {
+        let widths = |panes, splitter| {
+            let area = Rect::new(0, 0, 90, 10);
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints(pane_constraints(panes, splitter))
+                .split(area)
+                .iter()
+                .map(|r| r.width)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(widths(1, 0.5), vec![90]);
+        assert_eq!(
+            widths(2, 0.7),
+            vec![63, 27],
+            "two panes follow the splitter"
+        );
+        assert_eq!(
+            widths(3, 0.7),
+            vec![30, 30, 30],
+            "three share the width equally"
+        );
     }
 }

@@ -40,6 +40,8 @@ pub enum ServerMessage {
     ClearLogs(ClearLogs),
     /// TX write result (response to `send_raw`).
     SendRawResult(Value),
+    /// The server dropped messages for this client because it fell behind.
+    StreamGap(StreamGap),
     /// Anything else — kept as raw JSON so the client is forward-compatible.
     #[serde(other)]
     Unknown,
@@ -63,6 +65,9 @@ pub struct ConfigMessage {
     /// Current session metadata (id, paths, html_status, first_log_at, …).
     #[serde(default)]
     pub session: Value,
+    /// Allowlisted effective runtime configuration (absent on older servers).
+    #[serde(default)]
+    pub runtime_config: Value,
     /// `pane_id → human label`.
     #[serde(default)]
     pub pane_labels: HashMap<String, String>,
@@ -291,6 +296,15 @@ pub struct Marker {
     pub description: String,
     #[serde(default)]
     pub created_at: String,
+    /// Session sequence of the marked record, when known. Unlike `line_idx` it is
+    /// unique across sources, so it identifies the record in a merged pane. Kept
+    /// when the marker set is saved back, or the server would lose it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    /// Set only on a resolved marker (never sent): match the row by line index and time
+    /// exactly. Used for an older marker in a merged pane whose row has no sequence.
+    #[serde(skip)]
+    pub exact: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +341,14 @@ pub struct SessionRotated {
     pub session: Value,
 }
 
+/// `type: "stream_gap"` — live messages this client missed.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StreamGap {
+    /// Skipped messages: mostly log lines, but status messages count too.
+    #[serde(default)]
+    pub skipped: u64,
+}
+
 /// `type: "clear_logs"` — clear one pane or all panes.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ClearLogs {
@@ -358,7 +380,7 @@ pub enum ClientCommand {
     SendRaw {
         /// Pane/source id.
         id: String,
-        /// Bytes to write (the TUI appends `\n` for interactive TX).
+        /// Bytes to write (the TUI appends `\r` for interactive TX, like the browser).
         data: String,
     },
 }

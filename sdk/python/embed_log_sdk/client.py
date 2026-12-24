@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from collections import deque
 from pathlib import Path
 from typing import Deque, Generator, Optional
@@ -203,6 +204,98 @@ class EmbedLogClient:
         if resp.get("ok") is True:
             return int(resp.get("bytes", len(data)))
         raise ServerError("tx.write", resp.get("error", "write failed"), source_id)
+
+    def stage_dictionary(
+        self, source_id: str, database: str | Path, activate_on_regex: str | None = None,
+        identity: str | None = None,
+    ) -> dict:
+        """Upload a DB into the source's catalog, which Auto follows (parser.identity).
+
+        Uploads exact UTF-8 file bytes; returned dictionary_id is their SHA256.
+        Enables raw UART capture for this source from the next received bytes.
+        identity names the firmware identity of a DB that has no identity field of its own.
+        activate_on_regex (deprecated, use parser.identity) arms activation on one raw
+        UART line, matched before dictionary decoding, without CR/LF.
+        """
+        self.assert_writable(source_id)
+        dictionary_json = Path(database).read_bytes().decode("utf-8")
+        extra = {"source_id": source_id, "dictionary_json": dictionary_json}
+        if activate_on_regex is not None:
+            warnings.warn(
+                "activate_on_regex is deprecated: configure parser.identity and stage the "
+                "dictionary (optionally with identity=...) instead",
+                DeprecationWarning, stacklevel=2)
+            extra["activate_on_regex"] = activate_on_regex
+        if identity is not None:
+            extra["identity"] = identity
+        return self._send_and_wait(
+            f"dictionary-{time.time_ns()}", "dictionary.stage", "dictionary.stage.result",
+            extra=extra,
+        )["dictionary"]
+
+    def dictionary_status(self, source_id: str) -> dict:
+        """Read active DB, generation and raw capture position for one UART."""
+        self.assert_writable(source_id)
+        return self._send_and_wait(
+            f"dictionary-{time.time_ns()}", "dictionary.status", "dictionary.status.result",
+            extra={"source_id": source_id},
+        )["status"]
+
+    def activate_dictionary(
+        self, source_id: str, dictionary_id: str, expected_generation: int,
+        parser_type: str = "zephyr-dict", configured_index: int | None = None,
+    ) -> dict:
+        """Apply a staged DB between RX feeds, abandoning any partial record.
+
+        Success acknowledges application, not a detected firmware transition.
+        On timeout query dictionary_status before retrying; a racing request
+        may already have applied. Reconnect retains the acknowledged DB.
+
+        configured_index names the configured YAML entry the DB comes from. Only
+        needed when several files have identical bytes (and so one dictionary_id):
+        it decides which file ``reload_dictionary`` and ``parser.watch`` follow.
+        """
+        self.assert_writable(source_id)
+        return self._send_and_wait(
+            f"dictionary-{time.time_ns()}", "dictionary.activate", "dictionary.activate.result",
+            extra={"source_id": source_id, "dictionary_id": dictionary_id,
+                   "expected_generation": expected_generation, "parser_type": parser_type,
+                   **({"configured_index": configured_index} if configured_index is not None else {})},
+        )["status"]
+
+    def dictionary_auto(self, source_id: str, expected_generation: int | None = None) -> dict:
+        """Follow the firmware again: the identity the device sends decides (parser.identity).
+
+        Undoes a dictionary chosen with ``activate_dictionary``. When the last identity seen
+        belongs to another catalog dictionary than the active one, it is activated at once.
+        Returns the status. Without expected_generation the current one is read first.
+        """
+        if expected_generation is None:
+            expected_generation = self.dictionary_status(source_id)["generation"]
+        self.assert_writable(source_id)
+        return self._send_and_wait(
+            f"dictionary-{time.time_ns()}", "dictionary.auto", "dictionary.auto.result",
+            extra={"source_id": source_id, "expected_generation": expected_generation},
+        )["status"]
+
+    def reload_dictionary(self, source_id: str, expected_generation: int | None = None) -> dict:
+        """Re-read the configured file behind the active DB and activate it.
+
+        For the rebuild loop: the firmware build overwrites the dictionary file,
+        while the running logger keeps its startup snapshot. Returns
+        ``{"reloaded": bool, "path": ..., "dictionary": ..., "status": ...}``;
+        ``reloaded`` is False when the file is unchanged. A missing or invalid
+        file raises ServerError and keeps the active DB. Without
+        expected_generation the current one is read first.
+        """
+        if expected_generation is None:
+            expected_generation = self.dictionary_status(source_id)["generation"]
+        self.assert_writable(source_id)
+        response = self._send_and_wait(
+            f"dictionary-{time.time_ns()}", "dictionary.reload", "dictionary.reload.result",
+            extra={"source_id": source_id, "expected_generation": expected_generation},
+        )
+        return {key: response[key] for key in ("reloaded", "path", "dictionary", "status")}
 
     def subscribe(self, sources: list[str]) -> None:
         """Subscribe to selected sources as structured ``log.entry`` messages."""
