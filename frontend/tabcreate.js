@@ -192,6 +192,8 @@ export function rebuildLayout(previousUnwrap = state.unwrap) {
         _uiSetupPane(paneId);
         if (window.__embedLogPaneKinds?.[paneId] === "uart") _uiSetupTxPane(paneId);
         _selectionSetupPane(paneId);
+        // Only saved reports have import.js, as a plain script.
+        if (typeof _importSetupPane === "function") _importSetupPane(paneId);
     });
     PANES.forEach(paneId => {
         if (!_registeredCustomElement(paneId)) repopulatePaneLogs(paneId);

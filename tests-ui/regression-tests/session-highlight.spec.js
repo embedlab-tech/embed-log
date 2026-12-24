@@ -215,6 +215,8 @@ test('recorded HTML and a re-exported HTML snapshot keep safe literal highlighti
     'sessions', 'export', 'highlight', '--dir', logs, '--format', 'html', '--output', html], { cwd: repo });
   const errors = collectPageErrors(page);
   await page.goto(pathToFileURL(html).href);
+  await expect(page.locator('#pane-A input[type="file"]')).toHaveCount(1);
+  await expect(page.locator('#pane-A .import-btn')).toHaveCount(1);
   await highlight(page, 'A', '<script> & a.b');
   await expect(page.locator('#pane-A .search-count')).toHaveText('0 / 2');
   await page.locator('.filter-input').press('Shift+Enter');
