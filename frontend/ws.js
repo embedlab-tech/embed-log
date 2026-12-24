@@ -1,3 +1,4 @@
+import { mergedPaneText } from './ansi.js';
 import { state, TABS, PANES, PANE_LABELS, setTimestampContext, resetRelativeTimestampBase } from './state.js';
 import { appendLineBatch, clearPane, rerenderPane, setTimestampMode, refreshStatsUi, prependPaneHistory, resetAllLineStats } from './lines.js';
 import { createTabWithPanes } from './tabcreate.js';
@@ -70,7 +71,7 @@ window.__embedLogLoadSearchHistory = function (paneId) {
             if (record.sequence >= cutoff) continue;
             const label = PANE_LABELS[record.source_id] || record.source_id;
             rows.push([record.timestamp || record.absTs || '',
-                (merge ? `${label}: ` : '') + record.message,
+                merge ? mergedPaneText(label, record.message) : record.message,
                 record.type === 'tx' || record.is_tx === true,
                 { sourceId: record.source_id, sequence: record.sequence, sessionId,
                     ...(merge ? { originalBytes: messageEncoder.encode(record.message).length } : {}),
@@ -446,7 +447,7 @@ function wsConnect() {
         const sourceLabel = PANE_LABELS[source_id] || source_id;
         const text = data || "";
         const hasMerge = destinations.some(({ virtual }) => virtual);
-        const mergedText = hasMerge ? `${sourceLabel}: ${text}` : text;
+        const mergedText = hasMerge ? mergedPaneText(sourceLabel, text) : text;
         const meta = {
             sourceId: source_id,
             timestampIso: timestamp_iso,

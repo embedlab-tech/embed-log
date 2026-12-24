@@ -1917,7 +1917,9 @@ mod tests {
             )),
         ] {
             let mut lines = parser.feed(b"\0\0\0*** Booting\0 Zephyr OS\r\n\0\r\n");
-            lines.retain(|line| !line.contains("database not loaded"));
+            lines.retain(|line| {
+                !line.contains("database not loaded") && !line.starts_with("[dict-capture:v1]")
+            });
             assert_eq!(lines, vec!["*** Booting Zephyr OS"]);
         }
     }

@@ -80,18 +80,18 @@ test('configured choices wait for ACK, remain per-source, and survive reload/reb
   await expect(page.getByLabel('Dictionary for SENSOR_A', { exact: true })).toHaveAttribute('data-value', '1');
 });
 
-test('single configured dictionary has no selector but can be reloaded, including after a status update', async ({ page }) => {
+test('single configured dictionary still has the selector and can be reloaded, including after a status update', async ({ page }) => {
   const { states } = await setup(page, 1);
   const single = page.getByLabel('Dictionary for SENSOR_A', { exact: true });
   const multiple = page.getByLabel('Dictionary for SENSOR_B', { exact: true });
   await expect(multiple).toHaveAttribute('data-value', '0');
-  await expect(single).toHaveCount(0);
+  await expect(single).toHaveCount(1); // #133: the selector is drawn even for one file
   await page.evaluate(async () => (await import('/tabcreate.js')).rebuildLayout());
   await expect(multiple).toHaveCount(1);
-  await expect(single).toHaveCount(0);
+  await expect(single).toHaveCount(1);
   await expect(page.locator('#pane-SENSOR_A .dictionary-reload')).toBeEnabled();
   states.SENSOR_B.configured.splice(1);
-  await expect(multiple).toHaveCount(0, { timeout: 7000 });
+  await expect(multiple).toHaveCount(1); // the bar does not change layout when the list shrinks
 });
 
 test('rejected change preserves the active choice and displays the server error', async ({ page }) => {
@@ -137,7 +137,7 @@ test('Reload re-reads the active file, reports the result and keeps the choice o
   await button.click();
   await expect(page.getByRole('alert').filter({ hasText: 'cannot read' })).toBeVisible();
   await expect(note).toBeHidden();
-  await expect(page.locator('#pane-SENSOR_A .dictionary-name')).toHaveAttribute('title', '/images/A/database.json');
+  await expect(page.locator('#pane-SENSOR_A .dictionary-name')).toHaveAttribute('title', '/images/A/database.json\nbuild A2\nsha256 a2');
   expect(peer.states.SENSOR_A.generation).toBe(1);
 });
 
@@ -181,18 +181,21 @@ test('a stale "Already up to date" does not hide that the file changed afterward
   await expect(pane.locator('.dictionary-reload')).toHaveClass(/attention/);
 });
 
-test('the dictionary row shows the file name and build, with the full path on hover', async ({ page }) => {
+test('a single dictionary shows its path, a list is compact', async ({ page }) => {
   await setup(page, 1);
   const pane = page.locator('#pane-SENSOR_A');
-  await expect(pane.locator('.dictionary-name')).toHaveText('database.json');
-  await expect(pane.locator('.dictionary-name')).toHaveAttribute('title', '/images/A/database.json');
-  await expect(pane.locator('.dictionary-meta')).toHaveText('build A · #a');
-  // Same file name in two folders: the folder is shown, so the choices differ.
+  await expect(pane.locator('.dictionary-name')).toHaveText('/images/A/database.json');
+  await expect(pane.locator('.dictionary-name')).toHaveAttribute('title', '/images/A/database.json\nbuild A\nsha256 a');
+  // One file: a plain label with the build, not a selector with a single entry.
+  await expect(pane.locator('.dictionary-name')).toBeVisible();
+  await expect(pane.locator('.dd-trigger')).toBeHidden();
+  await expect(pane.locator('.dictionary-choice-label')).toBeVisible();
+  await expect(pane.locator('.dictionary-meta')).toBeEmpty();
+  // A list is compact like a catalog: same file name in two folders, so the choices differ by folder; the build id is not repeated in the list.
   await page.getByLabel('Dictionary for SENSOR_B', { exact: true }).click();
   const names = page.locator('#pane-SENSOR_B .dd-option-name');
   await expect(names.nth(0)).toHaveText('A/database.json');
   await expect(names.nth(1)).toHaveText('B/database.json');
-  await expect(page.locator('#pane-SENSOR_B .dd-option-build').nth(1)).toHaveText('build B');
   await expect(option(page, 'SENSOR_B', '0')).toHaveAttribute('aria-selected', 'true');
 });
 
@@ -269,4 +272,17 @@ test('an open dictionary list survives status refreshes of another UART', async 
   await page.waitForTimeout(7000); // two status refreshes (every 3 s)
   await expect(menu).toBeVisible();
   await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+});
+
+test('the check mark of the selected dictionary does not cover its name', async ({ page }) => {
+  await setup(page);
+  await page.getByLabel('Dictionary for SENSOR_A', { exact: true }).click();
+  const option = page.locator('#pane-SENSOR_A .dd-option[aria-selected="true"]');
+  await expect(option).toBeVisible();
+  // The generic .dd-option rule of the other dropdowns comes later in the CSS and must not win.
+  await expect(option).toHaveCSS('padding-left', '22px');
+  const mark = await option.evaluate(el => parseFloat(getComputedStyle(el, '::before').left));
+  const name = await option.locator('.dd-option-name').evaluate(el => el.getBoundingClientRect().left);
+  const box = await option.evaluate(el => el.getBoundingClientRect().left);
+  expect(name - box).toBeGreaterThan(mark + 8); // the name starts after the check mark
 });

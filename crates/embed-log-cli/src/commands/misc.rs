@@ -215,7 +215,8 @@ fn build_doctor_report_with_env_and_serial(
     // Reflect the same config `run` would actually load — not just an
     // explicitly-passed --config — so `doctor` never hides what's really
     // going to happen. A config that simply doesn't exist yet (fresh
-    // checkout, no --config given) is normal, not a warning.
+    // checkout, nothing passed) is normal, not a warning; one named by
+    // --config or EMBED_LOG_CONFIG_YML_PATH is an error `run` will reject.
     let mut config_info = None;
     let mut serial_paths = requested_serial_paths.to_vec();
     if resolved_path.exists() {
@@ -254,6 +255,12 @@ fn build_doctor_report_with_env_and_serial(
                 out["config_error"] = serde_json::json!(error.to_string());
             }
         }
+    } else if config_path.is_some() || env_value.is_some() {
+        out["status"] = serde_json::json!("warn");
+        out["config_error"] = serde_json::json!(format!(
+            "config file {} does not exist",
+            resolved_path.display()
+        ));
     }
     if let Some(config) = config_info {
         out["config"] = config;
@@ -476,11 +483,25 @@ mod tests {
     }
 
     #[test]
-    fn doctor_report_missing_config_is_not_a_warning() {
-        let report =
-            build_doctor_report_with_env(None, Some("/nonexistent/embed-log.yml".to_string()));
+    fn doctor_report_default_missing_config_is_not_a_warning() {
+        let report = build_doctor_report_with_env(None, None);
         assert_eq!(report["status"], "ok");
-        assert!(report.get("config").is_none());
         assert!(report.get("config_error").is_none());
+    }
+
+    #[test]
+    fn doctor_report_warns_when_explicit_config_is_missing() {
+        let path = std::path::PathBuf::from("/nonexistent/embed-log.yml");
+        for report in [
+            build_doctor_report_with_env(Some(&path), None),
+            build_doctor_report_with_env(None, Some("/nonexistent/embed-log.yml".to_string())),
+        ] {
+            assert_eq!(report["status"], "warn");
+            assert!(report.get("config").is_none());
+            assert!(report["config_error"]
+                .as_str()
+                .unwrap()
+                .contains("does not exist"));
+        }
     }
 }

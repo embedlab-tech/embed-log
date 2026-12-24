@@ -111,6 +111,17 @@ impl From<String> for DictionaryPaths {
     }
 }
 
+/// How a dictionary names the firmware it belongs to, so the dictionary can follow the device.
+/// The firmware sends an identity line on the UART; the dictionary stores the same value in a field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityConfig {
+    /// Matches a complete raw UART line (without its line ending). Group 1 is the identity.
+    pub line_regex: String,
+    /// The dictionary JSON field that holds the same identity as a string.
+    pub db_field: String,
+}
+
 /// Parser configuration attached to a source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParserConfig {
@@ -120,10 +131,24 @@ pub struct ParserConfig {
     /// `type: zephyr-dict` (binary) or `zephyr-dict-hex`; ignored otherwise.
     #[serde(default)]
     pub database: Option<DictionaryPaths>,
+    /// Set by the loader when `database` named a folder: the folder itself. `database`
+    /// then holds the dictionary files found in it, newest build first.
+    #[serde(skip)]
+    pub database_folder: Option<String>,
+    /// Follow the firmware: switch to the dictionary whose identity the device sends.
+    /// Only for the binary `zephyr-dict` parser on a UART source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<IdentityConfig>,
     /// Reload the active dictionary file automatically when a rebuild overwrites
     /// it. Only for `zephyr-dict` / `zephyr-dict-hex`; needs the control API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watch: bool,
+    /// Also write every received byte to the `.log` as `[dict-capture:v1] <base64>`
+    /// lines, in arrival order, next to the decoded text. Only for `zephyr-dict`
+    /// (binary). `embed-log dictionary decode` replays them, so a stream the live
+    /// decoder lost can be analysed offline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_capture: bool,
 }
 
 impl ParserConfig {
@@ -137,7 +162,10 @@ impl Default for ParserConfig {
         Self {
             parser_type: "text".to_string(),
             database: None,
+            database_folder: None,
+            identity: None,
             watch: false,
+            raw_capture: false,
         }
     }
 }

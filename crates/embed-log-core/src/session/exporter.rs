@@ -279,7 +279,10 @@ impl SessionExporter {
                 if let Some(member_entries) = log_data.get(member) {
                     entries.extend(member_entries.iter().cloned().map(|mut entry| {
                         entry.original_bytes.get_or_insert(entry.text.len());
-                        entry.text = format!("{label}: {}", entry.text);
+                        // Capture records stay unlabelled so the viewer can hide them.
+                        if !entry.text.starts_with(crate::parsers::CAPTURE_LINE_PREFIX) {
+                            entry.text = format!("{label}: {}", entry.text);
+                        }
                         entry
                     }));
                 }
