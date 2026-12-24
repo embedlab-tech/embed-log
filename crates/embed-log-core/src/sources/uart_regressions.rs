@@ -320,3 +320,132 @@ async fn uart_reconnect_recreates_parser_and_accepts_delayed_record() {
     std::fs::remove_file(link).unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+fn trace_cobs(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut block: Vec<u8> = Vec::new();
+    for &b in data {
+        if b == 0 {
+            out.push(block.len() as u8 + 1);
+            out.extend_from_slice(&block);
+            block.clear();
+        } else {
+            block.push(b);
+            if block.len() == 254 {
+                out.push(0xFF);
+                out.extend_from_slice(&block);
+                block.clear();
+            }
+        }
+    }
+    out.push(block.len() as u8 + 1);
+    out.extend_from_slice(&block);
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn trace_frame(kind: u8, seq: u16, payload: &[u8]) -> Vec<u8> {
+    let mut raw = vec![kind];
+    raw.extend_from_slice(&seq.to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(payload);
+    let mut crc: u16 = 0xFFFF;
+    for &b in &raw {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    raw.extend_from_slice(&crc.to_le_bytes());
+    let mut enc = trace_cobs(&raw);
+    enc.push(0);
+    enc
+}
+
+#[cfg(target_os = "linux")]
+// Multi-thread: a PTY write can block in the kernel until the UART task
+// drains the slave. On a current-thread runtime that write would also stop
+// the task that drains it (macOS PTY buffers are ~1 KiB): a silent deadlock
+// that no tokio::time::timeout can interrupt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_disconnect_persists_dirty_gaps_and_clocks() {
+    use sha2::{Digest, Sha256};
+
+    let metadata = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/acceptance/trace/data/metadata-v4.5.0"),
+    )
+    .unwrap();
+    let digest = Sha256::digest(&metadata);
+    let mut hash = [0u8; 8];
+    hash.copy_from_slice(&digest[..8]);
+
+    let dir = std::env::temp_dir().join(format!("embed-log-trace-uptime-{}", unique_suffix()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let manager = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::trace_live::TraceManager::new(
+            &dir,
+            vec![crate::trace_live::TraceSpec {
+                source: "dut".to_string(),
+                metadata_bytes: metadata,
+                link: "stream".to_string(),
+            }],
+        )
+        .unwrap(),
+    ));
+
+    let link = dir.join("dut.tty");
+    let (mut old_master, old_slave) = serialport::TTYPort::pair().unwrap();
+    std::os::unix::fs::symlink(old_slave.name().unwrap(), &link).unwrap();
+    drop(old_slave);
+    let (tx, _rx) = mpsc::channel(64);
+    let mut source = UartSource::new_with_parser("dut", link.to_string_lossy(), 115200, "text");
+    source.set_trace_manager(manager.clone());
+    let task = tokio::spawn(Box::new(source).run(tx));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut info_payload = vec![1, 0];
+    info_payload.extend_from_slice(&1u32.to_le_bytes());
+    info_payload.extend_from_slice(&0u64.to_le_bytes());
+    info_payload.extend_from_slice(&0u64.to_le_bytes());
+    info_payload.extend_from_slice(&10_000u32.to_le_bytes());
+    info_payload.extend_from_slice(&hash);
+    let frames = [
+        trace_frame(3, 0, &info_payload),
+        trace_frame(1, 1, b"A"),
+        trace_frame(1, 3, b"B"),
+    ]
+    .concat();
+    feed(&mut old_master, &frames);
+
+    let ctf = dir.join("dut.ctf");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if std::fs::read(&ctf).ok().as_deref() == Some(b"AB") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("trace events were not written");
+    // Drop the PTY right away, while trace.json is still inside its save window.
+    drop(old_master);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!task.is_finished(), "source should be reconnecting");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("dut.trace.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["gaps"].as_array().unwrap().len(), 1, "{saved}");
+    assert_eq!(saved["gaps"][0]["offset"], 1);
+    assert_eq!(saved["clocks"].as_array().unwrap().len(), 1, "{saved}");
+
+    task.abort();
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(dir);
+}

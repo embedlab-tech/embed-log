@@ -177,6 +177,8 @@ pub struct State {
     pub sync_tab_switch: bool,
     /// Connection state for the status bar.
     pub conn: ConnState,
+    /// Messages the server skipped for this client in the current session.
+    pub skipped: u64,
     /// Active tab index.
     pub active_tab: usize,
     /// Active pane index within the active tab (0..=2 for tabs of 1–3 panes).
@@ -359,7 +361,11 @@ impl State {
         self.app_name = cfg.app_name.clone();
         self.runtime_config = cfg.runtime_config.clone();
         self.config_scroll = 0;
+        let previous_session = std::mem::take(&mut self.session.id);
         self.session = serde_json::from_value(cfg.session.clone()).unwrap_or_default();
+        if self.session.id != previous_session {
+            self.skipped = 0;
+        }
         self.pane_labels = cfg.pane_labels.clone();
         self.pane_kinds = cfg.pane_kinds.clone();
         self.pane_commands = cfg.pane_commands.clone();
@@ -403,6 +409,8 @@ impl State {
             self.raw_lines.entry(p.clone()).or_default();
             self.filters.insert(p.clone(), None);
             self.scroll.insert(p.clone(), 0);
+            // Follow live logs until the user scrolls away.
+            self.at_bottom.insert(p.clone(), true);
         }
 
         // Markers: re-key by pane.
@@ -1068,6 +1076,7 @@ mod tests {
         for i in 0..MAX_LINES_PER_PANE + TRIM_SLACK {
             s.append_line("DUT", line(i));
         }
+        s.scroll_to_top("DUT");
         s.scroll_active(25_000, 3);
         let top_id = |s: &State| s.raw_lines["DUT"][s.viewport("DUT", 3).2[0]].line_idx;
         assert_eq!(top_id(&s), 50_000);

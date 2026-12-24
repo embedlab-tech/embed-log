@@ -8,6 +8,7 @@ use super::traits::LogSource;
 use crate::config::models::ParserConfig;
 use crate::models::LogEntry;
 use crate::parsers::create_parser;
+use crate::trace_live::TraceLine;
 
 /// Most bytes read from the file at once. A backlog of any size is read in
 /// pieces, so memory stays bounded when the file grows faster than it is logged.
@@ -20,6 +21,7 @@ pub struct FileSource {
     name: String,
     file_path: String,
     parser: ParserConfig,
+    trace: Option<std::sync::Arc<std::sync::Mutex<crate::trace_live::TraceManager>>>,
 }
 
 impl FileSource {
@@ -39,6 +41,7 @@ impl FileSource {
                 parser_type: parser_type.into(),
                 ..ParserConfig::default()
             },
+            trace: None,
         }
     }
 
@@ -52,6 +55,40 @@ impl FileSource {
         self.parser.database = database.map(Into::into);
         self
     }
+}
+
+/// Directory to watch for changes to `path`.
+///
+/// `Path::parent` returns `Some("")` (not `None`) for a bare file name such as
+/// `dut.log`, and watching `""` fails with "No path was found", so fall back to
+/// the current directory in that case.
+fn watch_dir(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    }
+}
+
+/// Send the lines that are not empty. False once nobody receives them.
+async fn emit(
+    tx: &mpsc::Sender<LogEntry>,
+    name: &str,
+    lines: impl IntoIterator<Item = TraceLine>,
+) -> bool {
+    for line in lines {
+        let trimmed = line.message.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut entry = LogEntry::new(Local::now(), name.to_string(), trimmed.to_string());
+        if let Some(meta) = line.meta {
+            entry = entry.with_meta(meta);
+        }
+        if tx.send(entry).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[async_trait::async_trait]
@@ -83,7 +120,7 @@ impl LogSource for FileSource {
             notify::Config::default(),
         )?;
 
-        watcher.watch(path.parent().unwrap_or(&path), RecursiveMode::NonRecursive)?;
+        watcher.watch(watch_dir(&path), RecursiveMode::NonRecursive)?;
 
         // Read from current end of file.
         let mut offset = std::fs::metadata(&path)?.len();
@@ -101,18 +138,23 @@ impl LogSource for FileSource {
                 _ = poll.tick() => {}
             }
 
+            if let Some(trace) = &self.trace {
+                let lines = trace.lock().unwrap().tick_async(&self.name);
+                if !emit(&tx, &self.name, lines.into_iter().map(TraceLine::plain)).await {
+                    return Ok(());
+                }
+            }
             // Read new bytes.
-            let metadata = match std::fs::metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
             };
             let new_len = metadata.len();
-            if new_len <= offset {
+            if new_len < offset {
                 // File was truncated — reset.
-                if new_len < offset {
-                    offset = 0;
-                    parser = create_parser(&self.parser);
-                }
+                offset = 0;
+                parser = create_parser(&self.parser);
+            }
+            if new_len <= offset {
                 continue;
             }
 
@@ -131,15 +173,17 @@ impl LogSource for FileSource {
                 }
                 offset += n as u64;
 
-                for line in parser.feed(&buf) {
-                    let trimmed = line.trim_end();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
-                    if tx.send(entry).await.is_err() {
-                        return Ok(());
-                    }
+                let lines: Vec<TraceLine> = if let Some(trace) = &self.trace {
+                    trace.lock().unwrap().feed_lines(&self.name, &buf)
+                } else {
+                    parser
+                        .feed(&buf)
+                        .into_iter()
+                        .map(TraceLine::plain)
+                        .collect()
+                };
+                if !emit(&tx, &self.name, lines).await {
+                    return Ok(());
                 }
             }
         }
@@ -154,6 +198,13 @@ impl LogSource for FileSource {
     fn source_type(&self) -> &str {
         "file"
     }
+
+    fn set_trace_manager(
+        &mut self,
+        runtime: std::sync::Arc<std::sync::Mutex<crate::trace_live::TraceManager>>,
+    ) {
+        self.trace = Some(runtime);
+    }
 }
 
 #[cfg(test)]
@@ -162,6 +213,14 @@ mod tests {
     use crate::sources::traits::LogSource;
     use std::io::Write;
     use tokio::time::{timeout, Duration};
+
+    #[test]
+    fn watch_dir_falls_back_to_cwd_for_bare_file_names() {
+        use std::path::Path;
+        assert_eq!(watch_dir(Path::new("dut.log")), Path::new("."));
+        assert_eq!(watch_dir(Path::new("logs/dut.log")), Path::new("logs"));
+        assert_eq!(watch_dir(Path::new("/tmp/dut.log")), Path::new("/tmp"));
+    }
 
     #[tokio::test]
     async fn backlog_larger_than_one_read_is_emitted_completely_in_order() {

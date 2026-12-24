@@ -65,6 +65,8 @@ export function buildStoredLine(paneId, ts, rawText, isTx, meta = null) {
         sequence: Number.isFinite(lineMeta.sequence) ? lineMeta.sequence : null,
         sessionId: lineMeta.sessionId || null,
         sourceId: lineMeta.sourceId || null,
+        traceSource: typeof lineMeta.traceSource === "string" && lineMeta.traceSource ? lineMeta.traceSource : null,
+        traceNs: Number.isFinite(lineMeta.traceNs) ? lineMeta.traceNs : null,
         originalBytes: lineMeta.originalBytes,
         recordOrdinal: lineMeta.recordOrdinal,
         level: typeof lineMeta.level === "string" && lineMeta.level ? lineMeta.level : null,
@@ -1559,7 +1561,7 @@ export function highlightLine(paneId, div) {
 export function scrollPaneToTs(paneId, numTs, domain = "system", fallbackDeviceTs = null) {
     if (numTs === null) return;
     const lines = state.rawLines[paneId];
-    if (!lines.length) return;
+    if (!Array.isArray(lines) || !lines.length) return;
     if (domain === "system" && fallbackDeviceTs !== null
         && !lines.some((entry, idx) => Number.isFinite(_getCandidateNum(entry, paneId, idx, "system")))) {
         const match = _findNearestCandidate(paneId, fallbackDeviceTs, "device");
@@ -1708,6 +1710,28 @@ function _scrollPaneToRawIndex(paneId, requestedIdx) {
     highlightLine(paneId, div);
 }
 
+function _findNearestTraceLine(paneId, traceSource, traceNs) {
+    const lines = state.rawLines[paneId] || [];
+    let best = null;
+    for (let idx = 0; idx < lines.length; idx++) {
+        const entry = lines[idx];
+        const line = _isRawTuple(entry) ? getLine(paneId, idx) : entry;
+        if (!line || line.traceSource !== traceSource || !Number.isFinite(line.traceNs)) continue;
+        const distance = Math.abs(line.traceNs - traceNs);
+        if (!best || distance < best.distance) best = { idx, num: line.traceNs, distance };
+    }
+    return best;
+}
+
+export function scrollPaneToTraceNs(paneId, traceSource, traceNs) {
+    const match = _findNearestTraceLine(paneId, traceSource, traceNs);
+    if (!match) return false;
+    const rawIdx = _visibleRawIndexNear(paneId, match.idx);
+    if (rawIdx === undefined) return false;
+    _scrollPaneToRawIndex(paneId, rawIdx);
+    return getRenderedLineElement(paneId, rawIdx) !== null;
+}
+
 export function scrollPaneToLineIdx(paneId, lineIdx, fallbackNumTs = null) {
     const targetLineIdx = Number(lineIdx);
     const lines = state.rawLines[paneId];
@@ -1810,6 +1834,7 @@ export function onLineClick(paneId, lineOrNum, div) {
     state.syncTabSwitch = true;
     highlightLine(paneId, activeDiv);
     syncPanes(paneId, anchor, activeDiv, line);
+    window.dispatchEvent(new CustomEvent('embed-log:line-click', { detail: { paneId, line, div: activeDiv } }));
 }
 
 // Sync all OTHER panes in the active tab to the resolved anchor, mirroring
@@ -1825,9 +1850,14 @@ export function syncPanes(fromId, anchor, clickedDiv, clickedLine = null) {
     activePanes.forEach(toId => {
         if (toId === fromId) return;
         const lines = state.rawLines[toId];
-        if (!lines.length) return;
+        if (!Array.isArray(lines) || !lines.length) return;
 
-        let target = _findNearestCandidate(toId, anchor.numTs, anchor.domain);
+        const traceSource = anchor && typeof anchor.traceSource === "string" ? anchor.traceSource : null;
+        const traceNs = anchor && Number.isFinite(anchor.traceNs) ? anchor.traceNs : null;
+        let target = traceSource !== null && traceNs !== null
+            ? _findNearestTraceLine(toId, traceSource, traceNs)
+            : null;
+        if (!target) target = _findNearestCandidate(toId, anchor.numTs, anchor.domain);
         // A clicked line can carry both clocks. If a target pane has no system
         // timestamp for this moment, use the clicked device timestamp locally.
         if (!target && anchor.domain === "system" && clickedLine) {

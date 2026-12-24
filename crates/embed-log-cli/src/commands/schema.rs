@@ -122,7 +122,7 @@ fn command_schema(path: &str, command: &Command) -> Value {
     let arguments = command
         .get_arguments()
         .filter(|arg| !arg.is_hide_set() && arg.get_id() != "help" && arg.get_id() != "version")
-        .map(|arg| argument_schema(command, arg))
+        .map(|arg| argument_schema(path, command, arg))
         .collect::<Vec<_>>();
     let semantics = semantics(path);
     let subcommands = command
@@ -156,7 +156,7 @@ fn command_schema(path: &str, command: &Command) -> Value {
     })
 }
 
-fn argument_schema(command: &Command, arg: &Arg) -> Value {
+fn argument_schema(path: &str, command: &Command, arg: &Arg) -> Value {
     let action = action_name(arg.get_action());
     let possible_values = arg
         .get_value_parser()
@@ -231,7 +231,7 @@ fn argument_schema(command: &Command, arg: &Arg) -> Value {
     if let Some(help) = arg.get_help() {
         value.insert("description".into(), json!(help.to_string()));
     }
-    add_known_constraints(command.get_name(), id, &mut value);
+    add_known_constraints(path, id, &mut value);
     Value::Object(value)
 }
 
@@ -289,7 +289,25 @@ fn argument_type(
     "string"
 }
 
-fn add_known_constraints(command_name: &str, id: &str, value: &mut Map<String, Value>) {
+fn add_known_constraints(command_path: &str, id: &str, value: &mut Map<String, Value>) {
+    if command_path == "sessions.around" {
+        match id {
+            "before" | "after" => {
+                value.insert("minimum".into(), json!(0));
+                value.insert(
+                    "group_constraint".into(),
+                    json!("before + after + target <= 1000"),
+                );
+                return;
+            }
+            "sequence" => {
+                value.insert("minimum".into(), json!(1));
+                return;
+            }
+            _ => {}
+        }
+    }
+    let command_name = command_path.rsplit('.').next().unwrap_or(command_path);
     match (command_name, id) {
         ("read", "limit") => {
             value.insert("minimum".into(), json!(1));
@@ -298,16 +316,6 @@ fn add_known_constraints(command_name: &str, id: &str, value: &mut Map<String, V
         ("read", "last") | ("tx", "context") => {
             value.insert("minimum".into(), json!(0));
             value.insert("maximum".into(), json!(1000));
-        }
-        ("around", "before" | "after") => {
-            value.insert("minimum".into(), json!(0));
-            value.insert(
-                "group_constraint".into(),
-                json!("before + after + target <= 1000"),
-            );
-        }
-        ("around", "sequence") => {
-            value.insert("minimum".into(), json!(1));
         }
         ("read", "after") => {
             value.insert("minimum".into(), json!(0));
@@ -379,13 +387,27 @@ fn semantics(path: &str) -> Semantics {
     });
 
     match path {
-        "watch" | "sessions" => Semantics {
+        "watch" | "sessions" | "trace" => Semantics {
             mutates: false,
             execution: "command_group",
             targeting: Value::Null,
             output: json!({"modes":[]}),
             errors: &[],
             notes: &["select one advertised subcommand"],
+        },
+        path if path.starts_with("trace.") => Semantics {
+            mutates: matches!(path, "trace.import" | "trace.export"),
+            execution: "offline",
+            targeting: json!({
+                "mode": "offline_trace",
+                "resolution": ["session_id", "session_directory", "ctf_file"]
+            }),
+            output: json_or_text,
+            errors: &[],
+            notes: &[
+                "a session with several traces requires --source",
+                "a bare .ctf file uses --metadata or the .metadata file beside it",
+            ],
         },
         "run" => Semantics {
             mutates: true,
@@ -635,9 +657,34 @@ mod tests {
         let arguments = value["arguments"].as_array().unwrap();
         let limit = arguments.iter().find(|arg| arg["id"] == "limit").unwrap();
         assert_eq!(limit["long"], "--limit");
-        assert_eq!(limit["default"], json!(["100"]));
+        assert_eq!(limit["default"], json!(["50"]));
         let time = arguments.iter().find(|arg| arg["id"] == "time").unwrap();
         assert_eq!(time["enum"], json!(["relative", "absolute"]));
+    }
+
+    #[test]
+    fn trace_schema_marks_export_and_keeps_around_constraints_local() {
+        let around = schema_value(Cli::command(), &["trace.around".into()]).unwrap();
+        let arguments = around["arguments"].as_array().unwrap();
+        let before = arguments.iter().find(|arg| arg["id"] == "before").unwrap();
+        assert!(before.get("group_constraint").is_none());
+        let export = schema_value(Cli::command(), &["trace.export".into()]).unwrap();
+        assert_eq!(export["mutates"], true);
+        let import = schema_value(Cli::command(), &["trace.import".into()]).unwrap();
+        assert_eq!(import["mutates"], true);
+        let summary = schema_value(Cli::command(), &["trace.summary".into()]).unwrap();
+        assert_eq!(summary["mutates"], false);
+        let sessions_around = schema_value(Cli::command(), &["sessions.around".into()]).unwrap();
+        let s_before = sessions_around["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|arg| arg["id"] == "before")
+            .unwrap();
+        assert_eq!(
+            s_before["group_constraint"],
+            json!("before + after + target <= 1000")
+        );
     }
 
     #[test]

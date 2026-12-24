@@ -1149,10 +1149,13 @@ mod tests {
         let (entry_tx, _entry_rx) = mpsc::channel(8);
         let mut source_txs = HashMap::new();
         source_txs.insert("DUT_UART".to_string(), entry_tx);
+        let trace_hub = Arc::new(crate::trace_api::TraceHub::new(broadcast_tx.clone()));
 
         ServerState {
             config_msg: Arc::new(Mutex::new("{}".to_string())),
             broadcast_tx,
+            trace_hub,
+            trace_manager: None,
             replay: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             on_export: None,
             on_rotate: None,
@@ -1720,10 +1723,13 @@ mod tests {
         let (entry_tx, _entry_rx) = mpsc::channel::<LogEntry>(8);
         let mut source_txs = HashMap::new();
         source_txs.insert("DUT_UART".to_string(), entry_tx);
+        let trace_hub = Arc::new(crate::trace_api::TraceHub::new(broadcast_tx.clone()));
 
         let state = ServerState {
             config_msg: Arc::new(Mutex::new("{}".to_string())),
             broadcast_tx,
+            trace_hub,
+            trace_manager: None,
             replay,
             on_export: None,
             on_rotate: None,
@@ -2008,10 +2014,13 @@ mod tests {
         let (entry_tx, _entry_rx) = mpsc::channel::<LogEntry>(8);
         let mut source_txs = HashMap::new();
         source_txs.insert("DUT_UART".to_string(), entry_tx);
+        let trace_hub = Arc::new(crate::trace_api::TraceHub::new(broadcast_tx.clone()));
 
         let state = ServerState {
             config_msg: Arc::new(Mutex::new("{}".to_string())),
             broadcast_tx,
+            trace_hub,
+            trace_manager: None,
             replay,
             on_export: None,
             on_rotate: None,

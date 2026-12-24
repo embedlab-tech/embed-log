@@ -44,6 +44,12 @@ The standalone `embed-log-tui` binary is a client only. It does not load YAML co
 - UART TX input for writable UART sources
 - reconnect after server restart/disconnect
 
+## Behaviour while running
+
+- Panes follow new lines from the start; scrolling up stops following.
+- Log output of the server is held back while the TUI is on screen. The most recent lines are printed after it closes.
+- `logs incomplete` in the status bar means the TUI fell behind and the server skipped live messages for it. The session files still contain everything.
+
 ## Limitations
 
 - The TUI does not run browser JavaScript plugins. Plugin configuration is visible as metadata, but plugin-rendered browser UI is not reproduced.
@@ -56,12 +62,12 @@ Press `?` inside the TUI to show the built-in help overlay.
 
 | Key | Action |
 | --- | --- |
-| `q`, `Ctrl-C` | Quit |
+| `q`, `Ctrl-C` | Quit (`Ctrl-C` also works while typing a filter or TX line) |
 | `Tab`, `Shift-Tab` | Next/previous tab |
 | `h`/`l`, `←`/`→` | Focus left/right pane |
 | `j`/`k`, `↓`/`↑` | Scroll active pane |
 | `PageDown`, `PageUp` | Half-page scroll |
-| `g`, `G` | Top/bottom of active pane |
+| `g`, `G` | Top/bottom of active pane; at the bottom it follows new lines |
 | `Enter` | Sync panes to the current line timestamp |
 | `Space` | Toggle selection on current line |
 | `v` | Visual range selection |
@@ -75,7 +81,7 @@ Press `?` inside the TUI to show the built-in help overlay.
 | `u` | Toggle unwrap mode |
 | `x` | Export the current session as self-contained HTML |
 | `C` | Clear active pane in the UI |
-| `:`, `i` | Open TX input for writable UART panes |
+| `:`, `i` | Open TX input for writable UART panes; the line is sent with `\r`, like the browser |
 | `?` | Show/close help overlay |
 | `I` | View read-only runtime configuration; `↑`/`↓` or PageUp/PageDown scroll, `I`/Esc close |
 

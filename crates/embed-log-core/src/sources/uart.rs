@@ -21,6 +21,7 @@ fn normalize_uart_shell_tx(data: &[u8]) -> Vec<u8> {
 use crate::config::models::ParserConfig;
 use crate::models::LogEntry;
 use crate::parsers::create_parser;
+use crate::trace_live::{host_ms_now, TraceLine};
 
 const UART_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 // Start with a soft flush, then keep notifying so parser deadlines can fire.
@@ -47,6 +48,7 @@ pub struct UartSource {
     port_source: PortSource,
     tx_rx: Option<mpsc::Receiver<TxCommand>>,
     dictionary: Option<super::dictionary::DictionaryRuntime>,
+    trace: Option<Arc<std::sync::Mutex<crate::trace_live::TraceManager>>>,
 }
 
 impl UartSource {
@@ -72,6 +74,7 @@ impl UartSource {
             },
             tx_rx: None,
             dictionary: None,
+            trace: None,
         }
     }
 
@@ -95,6 +98,7 @@ impl UartSource {
             },
             tx_rx: None,
             dictionary: None,
+            trace: None,
         }
     }
 
@@ -150,8 +154,29 @@ impl UartSource {
         }
     }
 
+    /// Persist dirty trace state and emit any expired gap warnings while the link is down.
+    async fn flush_trace(&self, tx: &mpsc::Sender<LogEntry>) {
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        let lines = trace.lock().unwrap().flush_source(&self.name);
+        for line in lines {
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
+            let _ = tx.send(entry).await;
+        }
+    }
+
     /// Reopen a path-backed UART and replace the shared port handle used by RX and TX.
-    async fn reconnect_port(&self, port: &SharedSerialPort, reason: &str) -> Result<()> {
+    async fn reconnect_port(
+        &self,
+        port: &SharedSerialPort,
+        reason: &str,
+        tx: &mpsc::Sender<LogEntry>,
+    ) -> Result<()> {
         match &self.port_source {
             PortSource::Path { .. } => {
                 warn!(
@@ -165,6 +190,7 @@ impl UartSource {
                     let mut guard = port.lock().await;
                     *guard = None;
                 }
+                self.flush_trace(tx).await;
                 // Avoid a tight reopen loop when a vanished device still has a node.
                 tokio::time::sleep(UART_RECONNECT_DELAY).await;
                 loop {
@@ -180,6 +206,7 @@ impl UartSource {
                                 "[{}] serial reconnect failed: {e}; retrying in {:?}",
                                 self.name, UART_RECONNECT_DELAY
                             );
+                            self.flush_trace(tx).await;
                             tokio::time::sleep(UART_RECONNECT_DELAY).await;
                         }
                     }
@@ -328,7 +355,7 @@ impl LogSource for UartSource {
                                 .await;
                         }
                     }
-                    this.reconnect_port(&port, &format!("clone error: {e}"))
+                    this.reconnect_port(&port, &format!("clone error: {e}"), &tx)
                         .await?;
                     if let Some(runtime) = &dictionary {
                         parser_cfg = runtime
@@ -342,10 +369,10 @@ impl LogSource for UartSource {
                 }
             };
 
-            let (buf, n) = match read_result {
-                Ok((buf, n)) => (buf, n),
+            let (buf, n, read_host_ms) = match read_result {
+                Ok((buf, n, host_ms)) => (buf, n, host_ms),
                 Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                    ([0u8; 4096], 0)
+                    ([0u8; 4096], 0, 0.0)
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {
                     continue;
@@ -358,7 +385,7 @@ impl LogSource for UartSource {
                                 .await;
                         }
                     }
-                    this.reconnect_port(&port, &format!("read error: {e}"))
+                    this.reconnect_port(&port, &format!("read error: {e}"), &tx)
                         .await?;
                     if let Some(runtime) = &dictionary {
                         parser_cfg = runtime
@@ -372,46 +399,78 @@ impl LogSource for UartSource {
                 }
             };
 
-            let lines = if n == 0 {
+            let lines: Vec<TraceLine> = if n == 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 let now = tokio::time::Instant::now();
-                if now < next_idle {
-                    continue;
+                let mut lines = Vec::new();
+                if let Some(trace) = &this.trace {
+                    lines.extend(
+                        trace
+                            .lock()
+                            .unwrap()
+                            .tick_async(&name)
+                            .into_iter()
+                            .map(TraceLine::plain),
+                    );
                 }
-                next_idle = now + UART_PARSER_IDLE_REPEAT;
-                if let Some(runtime) = &mut dictionary {
-                    runtime.on_idle(&mut parser, now.duration_since(last_activity))
-                } else {
-                    parser.on_idle(now.duration_since(last_activity))
+                if now >= next_idle {
+                    next_idle = now + UART_PARSER_IDLE_REPEAT;
+                    if let Some(runtime) = &mut dictionary {
+                        lines.extend(
+                            runtime
+                                .on_idle(&mut parser, now.duration_since(last_activity))
+                                .into_iter()
+                                .map(TraceLine::plain),
+                        );
+                    } else {
+                        lines.extend(
+                            parser
+                                .on_idle(now.duration_since(last_activity))
+                                .into_iter()
+                                .map(TraceLine::plain),
+                        );
+                    }
                 }
+                lines
             } else {
                 last_activity = tokio::time::Instant::now();
                 next_idle = last_activity + UART_PARSER_IDLE;
-                if let Some(runtime) = &mut dictionary {
-                    if let Err(e) = runtime.record_raw(&buf[..n]) {
-                        runtime.disable_raw(e.clone());
-                        let message = format!(
-                            "[dictionary: raw capture disabled: {e}; UART decoding continues]"
-                        );
-                        warn!("[{name}] {message}");
-                        let _ = tx
-                            .send(LogEntry::new(Local::now(), name.clone(), message))
-                            .await;
-                    }
-                }
-                if let Some(runtime) = &mut dictionary {
-                    runtime.feed(&mut parser, &mut parser_cfg, &buf[..n])
+                if let Some(trace) = &this.trace {
+                    trace
+                        .lock()
+                        .unwrap()
+                        .feed_lines_at(&name, &buf[..n], read_host_ms)
                 } else {
-                    parser.feed(&buf[..n])
+                    if let Some(runtime) = &mut dictionary {
+                        if let Err(e) = runtime.record_raw(&buf[..n]) {
+                            runtime.disable_raw(e.clone());
+                            let message = format!(
+                                "[dictionary: raw capture disabled: {e}; UART decoding continues]"
+                            );
+                            warn!("[{name}] {message}");
+                            let _ = tx
+                                .send(LogEntry::new(Local::now(), name.clone(), message))
+                                .await;
+                        }
+                    }
+                    let plain = if let Some(runtime) = &mut dictionary {
+                        runtime.feed(&mut parser, &mut parser_cfg, &buf[..n])
+                    } else {
+                        parser.feed(&buf[..n])
+                    };
+                    plain.into_iter().map(TraceLine::plain).collect()
                 }
             };
 
             for line in lines {
-                let trimmed = line.trim_end();
+                let trimmed = line.message.trim_end();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let entry = LogEntry::new(Local::now(), name.clone(), trimmed.to_string());
+                let mut entry = LogEntry::new(Local::now(), name.clone(), trimmed.to_string());
+                if let Some(meta) = line.meta {
+                    entry = entry.with_meta(meta);
+                }
                 if tx.send(entry).await.is_err() {
                     return Ok(());
                 }
@@ -442,11 +501,20 @@ impl LogSource for UartSource {
     fn set_tx_receiver(&mut self, rx: mpsc::Receiver<TxCommand>) {
         self.tx_rx = Some(rx);
     }
+
+    fn set_trace_manager(
+        &mut self,
+        runtime: std::sync::Arc<std::sync::Mutex<crate::trace_live::TraceManager>>,
+    ) {
+        self.trace = Some(runtime);
+    }
 }
 
-fn read_uart(reader: &mut impl std::io::Read) -> std::io::Result<([u8; 4096], usize)> {
+fn read_uart(reader: &mut impl std::io::Read) -> std::io::Result<([u8; 4096], usize, f64)> {
     let mut buf = [0u8; 4096];
     let n = reader.read(&mut buf)?;
+    // Capture the receive time here, before scheduling delays in the async task.
+    let host_ms = host_ms_now();
     if n == 0 {
         // A serial timeout is an error, not EOF; macOS USB unplug can return EOF.
         return Err(std::io::Error::new(
@@ -454,7 +522,7 @@ fn read_uart(reader: &mut impl std::io::Read) -> std::io::Result<([u8; 4096], us
             "serial port reached EOF",
         ));
     }
-    Ok((buf, n))
+    Ok((buf, n, host_ms))
 }
 
 async fn open_path_port(
@@ -569,8 +637,9 @@ mod tests {
     fn uart_eof_is_a_disconnect_not_idle() {
         let error = read_uart(&mut std::io::empty()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
-        let (bytes, len) = read_uart(&mut std::io::Cursor::new(b"hello")).unwrap();
+        let (bytes, len, host_ms) = read_uart(&mut std::io::Cursor::new(b"hello")).unwrap();
         assert_eq!(&bytes[..len], b"hello");
+        assert!(host_ms > 0.0);
     }
 
     #[test]

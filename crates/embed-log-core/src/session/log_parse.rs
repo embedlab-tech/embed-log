@@ -28,6 +28,9 @@ pub(super) struct LogEntry {
     pub(super) time_domain: Option<String>,
     /// Level id from the canonical record (`level` field); none for legacy logs.
     pub(super) level: Option<String>,
+    /// Trace source and moment attached to a canonical log line.
+    pub(super) trace_source: Option<String>,
+    pub(super) trace_ns: Option<u64>,
 }
 
 pub(super) fn parse_log_file(
@@ -70,6 +73,8 @@ pub(super) fn parse_log_file(
                 rel_num,
                 time_domain: None,
                 level: None,
+                trace_source: None,
+                trace_ns: None,
             });
         } else if raw_line.trim().is_empty() {
             continue;

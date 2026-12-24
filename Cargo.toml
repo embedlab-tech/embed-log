@@ -4,6 +4,8 @@ members = [
     "crates/embed-log-core",
     "crates/embed-log-cli",
     "crates/embed-log-tui",
+    "crates/embed-log-trace",
+    "crates/embed-log-trace-wasm",
 ]
 
 [workspace.package]
@@ -49,3 +51,4 @@ sha2 = "0.10"
 # Core + TUI crates
 embed-log-core = { path = "crates/embed-log-core" }
 embed-log-tui = { path = "crates/embed-log-tui" }
+embed-log-trace = { path = "crates/embed-log-trace" }

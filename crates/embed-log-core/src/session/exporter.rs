@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -12,6 +12,7 @@ use serde_json::json;
 use tracing::info;
 
 use super::log_parse::{enrich_timestamps, parse_log_file, LogEntry};
+use super::trace_export::TraceExport;
 use crate::frontend_assets::FrontendAssets;
 
 static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -38,6 +39,10 @@ pub struct SessionExporter {
     /// `{source: level profile summary | null}`; omitted for older callers,
     /// in which case the offline viewer falls back to the built-in Zephyr levels.
     source_levels: Option<serde_json::Value>,
+    /// Session directory whose manifest lists traces to embed.
+    trace_dir: Option<PathBuf>,
+    /// Limit for all embedded trace parts, in report characters (MB = 1,000,000).
+    max_trace_mb: f64,
 }
 
 impl SessionExporter {
@@ -66,7 +71,21 @@ impl SessionExporter {
             merges: vec![],
             combined_file: None,
             source_levels: None,
+            trace_dir: None,
+            max_trace_mb: 50.0,
         }
+    }
+
+    /// Embed the traces listed in the session manifest at `trace_dir`.
+    pub fn with_trace_dir(mut self, trace_dir: PathBuf) -> Self {
+        self.trace_dir = Some(trace_dir);
+        self
+    }
+
+    /// Limit the embedded trace parts to `mb` million report characters.
+    pub fn with_max_trace_mb(mut self, mb: f64) -> Self {
+        self.max_trace_mb = mb;
+        self
     }
 
     /// Use the canonical combined stream so exported virtual panes preserve
@@ -190,6 +209,14 @@ impl SessionExporter {
                         .and_then(|value| value.as_f64())
                         .map(|value| value as i64)
                 };
+                let trace = record.get("trace").and_then(|value| value.as_object());
+                let trace_source = trace
+                    .and_then(|trace| trace.get("source"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string);
+                let trace_ns = trace
+                    .and_then(|trace| trace.get("time_ns"))
+                    .and_then(|value| value.as_u64());
                 combined_data
                     .entry(source_id.clone())
                     .or_default()
@@ -233,6 +260,8 @@ impl SessionExporter {
                             .get("level")
                             .and_then(|value| value.as_str())
                             .map(str::to_string),
+                        trace_source,
+                        trace_ns,
                     });
             }
             log_data = combined_data;
@@ -300,6 +329,23 @@ impl SessionExporter {
         let effective_first_log_at =
             enrich_timestamps(&mut log_data, &self.timestamp_mode, &self.first_log_at);
 
+        // Timeline views from the session manifest, embedded in the report config.
+        let timelines_json = match &self.trace_dir {
+            Some(dir) => std::fs::read_to_string(dir.join("manifest.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|manifest| manifest.get("timelines").cloned())
+                .unwrap_or_else(|| json!([])),
+            None => json!([]),
+        };
+        let timeline_ids: std::collections::HashSet<String> = timelines_json
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|timeline| timeline.get("id").and_then(|id| id.as_str()))
+            .map(str::to_string)
+            .collect();
+
         // Build pane list and labels.
         let mut all_pane_ids: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -308,6 +354,9 @@ impl SessionExporter {
             if let Some(panes) = tab.get("panes").and_then(|p| p.as_array()) {
                 for pane_id_val in panes {
                     if let Some(pane_id) = pane_id_val.as_str() {
+                        if timeline_ids.contains(pane_id) {
+                            continue;
+                        }
                         if seen.insert(pane_id.to_string()) {
                             all_pane_ids.push(pane_id.to_string());
                         }
@@ -341,6 +390,10 @@ impl SessionExporter {
             ),
             None => String::new(),
         };
+        let timelines_js = format!(
+            "window.__embedLogTimelines = {};\n",
+            serde_json::to_string(&timelines_json)?
+        );
 
         // Build static profile.
         let static_profile = json!({
@@ -372,6 +425,7 @@ impl SessionExporter {
              window.__embedLogPanePlugins = {pane_plugins_json};\n\
              window.__embedLogPluginScripts = {plugin_scripts_json};\n\
              window.__embedLogMerges = {merges_json};\n\
+             {timelines_js}\
              {source_levels_js}\
              window.__embedLogInitialPanePluginUiState = {{}};\n\
              window.__embedLogInitialThemeState = {{\"mode\":\"light\",\"lightKey\":\"whitesand\",\"darkKey\":\"one-dark\"}};\n\
@@ -424,6 +478,12 @@ impl SessionExporter {
                 if let Some(level) = &e.level {
                     meta["level"] = json!(level);
                 }
+                if let Some(trace_source) = &e.trace_source {
+                    meta["traceSource"] = json!(trace_source);
+                }
+                if let Some(trace_ns) = e.trace_ns {
+                    meta["traceNs"] = json!(trace_ns);
+                }
                 let meta_val = if meta.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
                     meta
                 } else {
@@ -445,6 +505,9 @@ impl SessionExporter {
             "(function () {{\n\
              \"use strict\";\n\
              window.wsSend = function () {{}};\n\
+             if (typeof rebuildLayout === \"function\") {{\n\
+                 rebuildLayout();\n\
+             }}\n\
              if (typeof hydratePanesFromJson === \"function\") {{\n\
                  hydratePanesFromJson();\n\
              }}\n\
@@ -473,6 +536,7 @@ impl SessionExporter {
             "renderToolbar.js",
             "pluginRuntime.js",
             "state.js",
+            "windowSpace.js",
             "themes.js",
             "settings.js",
             "fontsize.js",
@@ -489,6 +553,11 @@ impl SessionExporter {
             "selection.js",
             "tsparse.js",
             "import.js",
+            "traceData.js",
+            "traceConfig.js",
+            "timeline.js",
+            "tracePanels.js",
+            "trace.js",
         ];
         let mut js_blocks = String::new();
         for &filename in &js_files {
@@ -537,55 +606,66 @@ impl SessionExporter {
             .join(" + ");
         let safe_title = html_escape(&title);
 
-        // Assemble HTML.
-        let mut html = String::with_capacity(
-            css.len() + js_blocks.len() + config_js.len() + pane_data_tags.len() + 8192,
-        );
-        html.push_str("<!DOCTYPE html>\n");
-        html.push_str("<html lang=\"en\" data-theme=\"whitesand\">\n");
-        html.push_str("<head>\n");
-        html.push_str("<meta charset=\"UTF-8\">\n");
-        html.push_str(&format!("<title>embed-log — {safe_title}</title>\n"));
-        html.push_str("<style>");
-        html.push_str(&css);
-        html.push_str("</style>\n");
-        html.push_str("</head>\n");
-        html.push_str("<body>\n\n");
+        // Prepare trace tags before the report is written.
+        if !self.max_trace_mb.is_finite() || self.max_trace_mb < 0.0 {
+            anyhow::bail!("max-trace-mb must be a non-negative number");
+        }
+        let temp_dir = self
+            .html_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        std::fs::create_dir_all(&temp_dir)?;
+        let trace_export = match &self.trace_dir {
+            Some(dir) => TraceExport::prepare(dir, &temp_dir, self.max_trace_mb)?,
+            None => TraceExport::empty(),
+        };
 
-        html.push_str(&render_toolbar());
-        html.push_str("\n\n");
+        // Assemble HTML directly into the temporary report so trace data streams without
+        // holding its compressed size in memory.
+        atomic_write_stream(&self.html_path, |out| {
+            out.write_all(b"<!DOCTYPE html>\n")?;
+            out.write_all(b"<html lang=\"en\" data-theme=\"whitesand\">\n")?;
+            out.write_all(b"<head>\n")?;
+            out.write_all(b"<meta charset=\"UTF-8\">\n")?;
+            writeln!(out, "<title>embed-log — {safe_title}</title>")?;
+            out.write_all(b"<style>")?;
+            out.write_all(css.as_bytes())?;
+            out.write_all(b"</style>\n")?;
+            out.write_all(b"</head>\n")?;
+            out.write_all(b"<body>\n\n")?;
 
-        html.push_str("<div id=\"download-raw-menu\">\n");
-        html.push_str("    <div class=\"download-raw-head\">Download raw logs</div>\n");
-        html.push_str("    <div class=\"download-raw-body\">\n");
-        html.push_str("        <button id=\"btn-download-merged\" class=\"download-raw-opt\">Merged (.log) — all panes interleaved</button>\n");
-        html.push_str("        <button id=\"btn-download-split\" class=\"download-raw-opt\">Per pane (.log files) — one file per source</button>\n");
-        html.push_str("    </div>\n");
-        html.push_str("</div>\n\n");
+            out.write_all(render_toolbar().as_bytes())?;
+            out.write_all(b"\n\n")?;
 
-        html.push_str("<div id=\"tab-bar\"></div>\n\n");
-        html.push_str("<div id=\"container\">\n");
-        html.push_str(&tab_contents);
-        html.push_str("</div>\n\n");
+            out.write_all(b"<div id=\"download-raw-menu\">\n")?;
+            out.write_all(b"    <div class=\"download-raw-head\">Download raw logs</div>\n")?;
+            out.write_all(b"    <div class=\"download-raw-body\">\n")?;
+            out.write_all("        <button id=\"btn-download-merged\" class=\"download-raw-opt\">Merged (.log) — all panes interleaved</button>\n".as_bytes())?;
+            out.write_all("        <button id=\"btn-download-split\" class=\"download-raw-opt\">Per pane (.log files) — one file per source</button>\n".as_bytes())?;
+            out.write_all(b"    </div>\n")?;
+            out.write_all(b"</div>\n\n")?;
 
-        html.push_str("<script>");
-        html.push_str(&config_js);
-        html.push_str("</script>\n");
-        html.push_str(&pane_data_tags);
-        html.push_str(&js_blocks);
-        html.push_str("<script>");
-        html.push_str(&bootstrap_js);
-        html.push_str("</script>\n");
+            out.write_all(b"<div id=\"tab-bar\"></div>\n\n")?;
+            out.write_all(b"<div id=\"container\">\n")?;
+            out.write_all(tab_contents.as_bytes())?;
+            out.write_all(b"</div>\n\n")?;
 
-        html.push_str("</body>\n");
-        html.push_str("</html>\n");
+            out.write_all(b"<script>")?;
+            out.write_all(config_js.as_bytes())?;
+            out.write_all(b"</script>\n")?;
+            out.write_all(pane_data_tags.as_bytes())?;
+            trace_export.write_tags(out)?;
+            out.write_all(js_blocks.as_bytes())?;
+            out.write_all(b"<script>")?;
+            out.write_all(bootstrap_js.as_bytes())?;
+            out.write_all(b"</script>\n")?;
 
-        anyhow::ensure!(
-            html.starts_with("<!DOCTYPE html>") && html.ends_with("</html>\n"),
-            "generated session HTML is incomplete"
-        );
-        atomic_write(&self.html_path, html.as_bytes())
-            .with_context(|| format!("write session HTML {}", self.html_path.display()))?;
+            out.write_all(b"</body>\n")?;
+            out.write_all(b"</html>\n")?;
+            Ok(())
+        })
+        .with_context(|| format!("write session HTML {}", self.html_path.display()))?;
         info!("session HTML exported: {}", self.html_path.display());
         Ok(())
     }
@@ -750,7 +830,10 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+fn atomic_write_stream<F>(path: &Path, write: F) -> Result<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+{
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let file_name = path
@@ -761,13 +844,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp_path = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
 
     let result = (|| -> Result<()> {
-        let mut temp = OpenOptions::new()
+        let temp = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temp_path)
             .with_context(|| format!("create temporary export {}", temp_path.display()))?;
-        temp.write_all(bytes)?;
+        let mut writer = BufWriter::new(temp);
+        write(&mut writer)?;
+        writer.flush()?;
+        let temp = writer.into_inner().map_err(|error| error.into_error())?;
         temp.sync_all()?;
+        drop(temp);
         std::fs::rename(&temp_path, path).with_context(|| {
             format!(
                 "publish temporary export {} as {}",

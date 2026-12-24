@@ -23,6 +23,7 @@ use commands::run::{cmd_run, cmd_run_quick, RunOverrides};
 use commands::schema::cmd_schema;
 use commands::sessions::{cmd_sessions, SessionsCommand};
 use commands::skill::cmd_skill;
+use commands::trace::{cmd_trace, TraceCommand};
 use commands::tx::{cmd_tx, parse_duration, TxInput, TxOptions};
 use commands::update::{cmd_update, spawn_update_hint};
 use commands::watch::{cmd_watch, WatchCommand};
@@ -318,21 +319,43 @@ enum Command {
         command: Box<SessionsCommand>,
     },
 
+    /// Import Zephyr CTF traces and inspect their derived facts.
+    Trace {
+        #[command(subcommand)]
+        command: TraceCommand,
+    },
+
     /// Print a greeting (smoke-test target)
     #[command(hide = true)]
     Hello,
 }
 
+fn usage_error_exit_code(args: &[std::ffi::OsString]) -> u8 {
+    let mut words = args.iter().skip(1).map(|arg| arg.to_string_lossy());
+    if matches!(
+        (words.next().as_deref(), words.next().as_deref()),
+        (Some("trace"), Some("check"))
+    ) {
+        3
+    } else {
+        2
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let logs = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    // The TUI holds log output back while it owns the screen.
+    #[cfg(feature = "tui")]
+    logs.with_writer(embed_log_tui::terminal::LogWriter).init();
+    #[cfg(not(feature = "tui"))]
+    logs.init();
 
     let args = std::env::args_os().collect::<Vec<_>>();
+    let usage_exit_code = usage_error_exit_code(&args);
     let json_hint =
         args.iter().any(|arg| arg == "--json") || args.get(1).is_some_and(|arg| arg == "schema");
     let cli = match Cli::try_parse_from(args) {
@@ -347,16 +370,17 @@ async fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(error) => {
+            let exit_code = usage_exit_code;
             if json_hint {
                 let _ = crate::output::report_json_failure(
                     "CLI_USAGE",
                     error.to_string(),
-                    serde_json::json!({"exit_code": error.exit_code()}),
+                    serde_json::json!({"exit_code": exit_code}),
                 );
             } else {
                 let _ = error.print();
             }
-            return ExitCode::from(2);
+            return ExitCode::from(exit_code);
         }
     };
     let machine_output = cli.machine_output();
@@ -366,7 +390,8 @@ async fn main() -> ExitCode {
     match dispatch(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if !crate::output::is_json_failure_reported(&error) {
+            let (exit_code, silent) = crate::output::exit_status_of(&error);
+            if !silent && !crate::output::is_json_failure_reported(&error) {
                 if machine_output {
                     let message = format!("{error:#}");
                     let code = crate::output::generic_error_code(&message);
@@ -376,7 +401,7 @@ async fn main() -> ExitCode {
                     eprintln!("Error: {error:#}");
                 }
             }
-            ExitCode::FAILURE
+            ExitCode::from(exit_code)
         }
     }
 }
@@ -399,6 +424,7 @@ impl Cli {
             Some(Command::Dictionary(args)) => args.json,
             Some(Command::Watch { command }) => command.machine_output(),
             Some(Command::Sessions { command }) => command.machine_output(),
+            Some(Command::Trace { command }) => command.machine_output(),
             Some(Command::Hello) | Some(Command::Update { .. }) | None => false,
         }
     }
@@ -574,6 +600,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Ports { json }) => misc::cmd_ports(json),
         Some(Command::Hello) => misc::cmd_hello(),
         Some(Command::Sessions { command }) => cmd_sessions(*command),
+        Some(Command::Trace { command }) => cmd_trace(command),
         None => {
             let open_browser = !cli.no_open_browser;
             cmd_run(
@@ -592,6 +619,28 @@ async fn dispatch(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_check_usage_errors_exit_three() {
+        let args = |words: &[&str]| {
+            words
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            usage_error_exit_code(&args(&["embed-log", "trace", "check"])),
+            3
+        );
+        assert_eq!(
+            usage_error_exit_code(&args(&["embed-log", "trace", "check", "x", "--bogus"])),
+            3
+        );
+        assert_eq!(
+            usage_error_exit_code(&args(&["embed-log", "trace", "summary"])),
+            2
+        );
+    }
 
     #[test]
     fn run_config_flag_is_optional_for_env_default_compatibility() {

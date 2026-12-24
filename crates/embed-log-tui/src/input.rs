@@ -27,11 +27,14 @@ pub struct InputKey {
 }
 
 impl InputKey {
+    /// Whether this is `Ctrl+c`, which quits from everywhere, prompts included.
+    pub fn is_interrupt(&self) -> bool {
+        self.code == KeyCode::Char('c') && self.modifiers.contains(KeyModifiers::CONTROL)
+    }
+
     /// Whether this is the quit binding (`q` or `Ctrl+c`).
     pub fn is_quit(&self) -> bool {
-        matches!(self.code, KeyCode::Char('q'))
-            || (matches!(self.code, KeyCode::Char('c'))
-                && self.modifiers.contains(KeyModifiers::CONTROL))
+        self.code == KeyCode::Char('q') || self.is_interrupt()
     }
 
     /// Whether this is a tab-cycle forward (`Tab`) or backward (`BackTab`).
@@ -54,6 +57,8 @@ impl From<KeyEvent> for InputKey {
 pub enum InputEvent {
     Key(InputKey),
     Mouse(MouseEvent),
+    /// The terminal size changed; the screen must be redrawn.
+    Resize,
 }
 
 /// Spawn the input polling task. Returns a receiver of input events.
@@ -77,7 +82,12 @@ pub fn spawn_input() -> mpsc::Receiver<InputEvent> {
                         return;
                     }
                 }
-                Ok(_) => { /* ignore resize/focus for now */ }
+                Ok(Event::Resize(..)) => {
+                    if tx.blocking_send(InputEvent::Resize).is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => { /* ignore focus/paste for now */ }
                 Err(e) => {
                     debug!("crossterm read error: {e}; exiting input task");
                     return;

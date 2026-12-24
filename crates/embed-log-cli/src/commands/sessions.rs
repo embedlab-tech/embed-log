@@ -142,6 +142,9 @@ pub(crate) enum SessionsCommand {
         output: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = ExportFormat::Html)]
         format: ExportFormat,
+        /// Limit for all embedded trace parts, in MB (1,000,000 report characters).
+        #[arg(long, default_value_t = 50.0)]
+        max_trace_mb: f64,
     },
     /// Print or follow the session-wide combined JSONL stream.
     #[command(visible_alias = "tail-combined")]
@@ -175,8 +178,14 @@ pub(crate) enum SessionsCommand {
         #[arg(long, conflicts_with_all = ["after", "limit"])]
         last: Option<usize>,
         /// Maximum records returned by forward pagination.
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = DEFAULT_READ_LIMIT)]
         limit: usize,
+        /// Maximum UTF-8 bytes printed as evidence (including metadata).
+        #[arg(long, default_value_t = DEFAULT_EVIDENCE_BYTES)]
+        max_bytes: usize,
+        /// Maximum UTF-8 bytes in one rendered message.
+        #[arg(long, default_value_t = DEFAULT_MESSAGE_BYTES)]
+        max_message_bytes: usize,
         /// Timestamp shown in compact records.
         #[arg(long, value_enum, default_value_t = TimeDisplay::Relative)]
         time: TimeDisplay,
@@ -201,6 +210,12 @@ pub(crate) enum SessionsCommand {
         /// Number of combined records after the target.
         #[arg(long, default_value_t = 20)]
         after: usize,
+        /// Maximum UTF-8 bytes printed as evidence (including metadata).
+        #[arg(long, default_value_t = DEFAULT_EVIDENCE_BYTES)]
+        max_bytes: usize,
+        /// Maximum UTF-8 bytes in one rendered message.
+        #[arg(long, default_value_t = DEFAULT_MESSAGE_BYTES)]
+        max_message_bytes: usize,
         /// Timestamp shown in compact records.
         #[arg(long, value_enum, default_value_t = TimeDisplay::Relative)]
         time: TimeDisplay,
@@ -404,6 +419,8 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             after,
             last,
             limit,
+            max_bytes,
+            max_message_bytes,
             time,
             json,
             include_materialized_merges,
@@ -417,6 +434,8 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
                     after,
                     last,
                     limit,
+                    max_bytes,
+                    max_message_bytes,
                     time,
                     json,
                     include_materialized_merges,
@@ -429,6 +448,8 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             sequence,
             before,
             after,
+            max_bytes,
+            max_message_bytes,
             time,
             json,
             include_materialized_merges,
@@ -441,6 +462,8 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
                     sequence,
                     before,
                     after,
+                    max_bytes,
+                    max_message_bytes,
                     time,
                     json,
                     include_materialized_merges,
@@ -499,6 +522,13 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
                 ),
                 None => from,
             };
+            // Search is an evidence reader: avoid an unbounded default while
+            // retaining --last and --count's distinct whole-stream behavior.
+            let limit = if last.is_none() && !count {
+                limit.or(Some(DEFAULT_SEARCH_LIMIT))
+            } else {
+                limit
+            };
             let filters = SearchFilters::compile(
                 sessions,
                 job,
@@ -543,13 +573,14 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             log_dir,
             output,
             format,
+            max_trace_mb,
         } => {
             let dir = resolve_sessions_dir(&log_dir)?;
             let session = resolve_session(&dir, &session_id)?;
             match format {
                 ExportFormat::Html => {
                     let output = output.unwrap_or_else(|| session.dir.join("session.html"));
-                    export_session_html(&session, output)?;
+                    export_session_html_with_limit(&session, output, max_trace_mb)?;
                 }
                 ExportFormat::Raw => {
                     let output = output.unwrap_or_else(|| session.dir.join("session.raw.log"));
@@ -759,9 +790,13 @@ pub(crate) fn resolve_session(log_dir: &Path, session_id: &str) -> Result<Sessio
             .ok_or_else(|| anyhow::anyhow!("no sessions found under {}", log_dir.display()));
     }
 
+    if let Some(session) = sessions.iter().find(|session| session.id == session_id) {
+        return Ok(session.clone());
+    }
+
     let matches: Vec<_> = sessions
         .into_iter()
-        .filter(|session| session.id == session_id || session.id.starts_with(session_id))
+        .filter(|session| session.id.starts_with(session_id))
         .collect();
 
     match matches.len() {
@@ -815,6 +850,12 @@ pub(crate) fn count_markers_in_session(session_dir: &Path) -> usize {
 }
 
 const MAX_BOUNDED_RECORDS: usize = 1_000;
+const DEFAULT_READ_LIMIT: usize = 50;
+const DEFAULT_SEARCH_LIMIT: usize = 20;
+const DEFAULT_EVIDENCE_BYTES: usize = 16 * 1024;
+const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
+const MIN_EVIDENCE_BYTES: usize = 256;
+const DEFAULT_MESSAGE_BYTES: usize = 4 * 1024;
 
 fn is_materialized_merge(record: &serde_json::Value) -> bool {
     record.get("source_kind").and_then(|value| value.as_str()) == Some("merge")
@@ -854,6 +895,8 @@ struct ReadOptions {
     after: Option<u64>,
     last: Option<usize>,
     limit: usize,
+    max_bytes: usize,
+    max_message_bytes: usize,
     time: TimeDisplay,
     json: bool,
     include_materialized_merges: bool,
@@ -863,6 +906,8 @@ struct AroundOptions {
     sequence: u64,
     before: usize,
     after: usize,
+    max_bytes: usize,
+    max_message_bytes: usize,
     time: TimeDisplay,
     json: bool,
     include_materialized_merges: bool,
@@ -872,6 +917,7 @@ fn read_session(dir: &Path, session_id: &str, options: ReadOptions) -> Result<()
     use std::io::{BufRead, BufReader};
 
     let cap = options.last.unwrap_or(options.limit);
+    validate_evidence_bytes(options.max_bytes, options.max_message_bytes)?;
     anyhow::ensure!(cap > 0, "--limit/--last must be greater than zero");
     anyhow::ensure!(
         cap <= MAX_BOUNDED_RECORDS,
@@ -994,12 +1040,15 @@ fn read_session(dir: &Path, session_id: &str, options: ReadOptions) -> Result<()
         next_cursor,
         invalid_records,
         None,
+        options.max_bytes,
+        options.max_message_bytes,
     )
 }
 
 fn around_session(dir: &Path, session_id: &str, options: AroundOptions) -> Result<()> {
     use std::io::{BufRead, BufReader};
 
+    validate_evidence_bytes(options.max_bytes, options.max_message_bytes)?;
     let context_size = options
         .before
         .checked_add(options.after)
@@ -1077,6 +1126,8 @@ fn around_session(dir: &Path, session_id: &str, options: AroundOptions) -> Resul
         Some(serde_json::json!({
             "sequence": target_sequence,
         })),
+        options.max_bytes,
+        options.max_message_bytes,
     )
 }
 
@@ -1111,6 +1162,19 @@ fn validated_sequence(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn validate_evidence_bytes(max_bytes: usize, max_message_bytes: usize) -> Result<()> {
+    anyhow::ensure!(
+        (MIN_EVIDENCE_BYTES..=MAX_EVIDENCE_BYTES).contains(&max_bytes),
+        "--max-bytes must be between {MIN_EVIDENCE_BYTES} and {MAX_EVIDENCE_BYTES}"
+    );
+    anyhow::ensure!(
+        max_message_bytes > 0 && max_message_bytes <= max_bytes,
+        "--max-message-bytes must be between 1 and --max-bytes"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_bounded_records(
     session: &SessionRecord,
     records: Vec<serde_json::Value>,
@@ -1120,29 +1184,87 @@ fn render_bounded_records(
     next_cursor: u64,
     invalid_records: usize,
     target: Option<serde_json::Value>,
+    max_bytes: usize,
+    max_message_bytes: usize,
 ) -> Result<()> {
-    if json_output {
-        let mut output = serde_json::json!({
-            "session_id": session.id,
-            "fields": ["time", "sequence", "source", "index", "message"],
-            "records": records.iter().map(|record| compact_tuple(record, time)).collect::<Vec<_>>(),
-            "next_cursor": next_cursor,
-            "truncated": truncated,
-            "invalid_records": invalid_records,
-        });
-        if let Some(target) = target {
-            output["target"] = target;
+    let mut rendered: Vec<_> = records
+        .iter()
+        .map(|record| {
+            let (message, clipped) = bounded_message(record, max_message_bytes);
+            (record, message, clipped)
+        })
+        .collect();
+    let mut visible = rendered.len();
+    loop {
+        let omitted = visible < rendered.len();
+        let more = truncated || omitted;
+        let cursor = if omitted {
+            rendered[..visible]
+                .last()
+                .and_then(|(record, _, _)| record.get("sequence"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(next_cursor)
+        } else {
+            next_cursor
+        };
+        let clipped = rendered[..visible]
+            .iter()
+            .filter(|(_, _, clipped)| *clipped)
+            .count();
+        let text_header = format!("@session={} next={cursor} count={visible} more={} invalid={invalid_records} clipped={clipped}", session.id, u8::from(more));
+        let output = if json_output {
+            let mut output = serde_json::json!({
+                "session_id": session.id,
+                "fields": ["time", "sequence", "source", "index", "message"],
+                "records": rendered[..visible].iter().map(|(record, message, _)| compact_tuple_with_message(record, time, message)).collect::<Vec<_>>(),
+                "next_cursor": cursor,
+                "truncated": more,
+                "invalid_records": invalid_records,
+                "count": visible,
+                "clipped": clipped,
+            });
+            if let Some(target) = &target {
+                output["target"] = target.clone();
+            }
+            serde_json::to_string(&output)?
+        } else {
+            let mut output = text_header;
+            for (record, message, _) in &rendered[..visible] {
+                output.push('\n');
+                output.push_str(&compact_text_with_message(record, time, message));
+            }
+            output
+        };
+        if output.len() <= max_bytes || visible == 0 {
+            println!("{output}");
+            return Ok(());
         }
-        println!("{}", serde_json::to_string(&output)?);
-    } else {
-        for record in &records {
-            println!("{}", compact_text(record, time));
+        if visible > 1 {
+            visible -= 1;
+            continue;
         }
+        // A page never comes back empty: its cursor would skip the record that did not fit. Clip that record further,
+        // and go over the budget only if nothing is left to clip.
+        let (record, message, _) = &rendered[0];
+        let room = message.len().saturating_sub(output.len() - max_bytes);
+        let (shorter, clipped) = bounded_message(record, room);
+        if shorter.len() >= message.len() {
+            println!("{output}");
+            return Ok(());
+        }
+        rendered[0] = (rendered[0].0, shorter, clipped);
     }
-    Ok(())
 }
 
 fn compact_tuple(record: &serde_json::Value, time: TimeDisplay) -> serde_json::Value {
+    compact_tuple_with_message(record, time, &compact_message(record))
+}
+
+fn compact_tuple_with_message(
+    record: &serde_json::Value,
+    time: TimeDisplay,
+    message: &str,
+) -> serde_json::Value {
     serde_json::Value::Array(vec![
         serde_json::json!(compact_time(record, time).unwrap_or_default()),
         record
@@ -1157,11 +1279,19 @@ fn compact_tuple(record: &serde_json::Value, time: TimeDisplay) -> serde_json::V
             .get("line_idx")
             .cloned()
             .unwrap_or(serde_json::Value::Null),
-        serde_json::json!(compact_message(record)),
+        serde_json::json!(message),
     ])
 }
 
 fn compact_text(record: &serde_json::Value, time: TimeDisplay) -> String {
+    compact_text_with_message(record, time, &compact_message(record))
+}
+
+fn compact_text_with_message(
+    record: &serde_json::Value,
+    time: TimeDisplay,
+    message: &str,
+) -> String {
     let sequence = record
         .get("sequence")
         .and_then(|value| value.as_u64())
@@ -1175,10 +1305,21 @@ fn compact_text(record: &serde_json::Value, time: TimeDisplay) -> String {
         .and_then(|value| value.as_u64())
         .map_or_else(|| source.to_string(), |index| format!("{source}#{index}"));
     let time = compact_time(record, time).unwrap_or_default();
-    format!(
-        "{time} seq={sequence} src={source} | {}",
-        compact_message(record)
-    )
+    format!("{time} seq={sequence} src={source} | {}", message)
+}
+
+fn bounded_message(record: &serde_json::Value, max_bytes: usize) -> (String, bool) {
+    let message = compact_message(record);
+    if message.len() <= max_bytes {
+        return (message, false);
+    }
+    let suffix = format!("… [clipped original_bytes={}]", message.len());
+    let keep = max_bytes.saturating_sub(suffix.len());
+    let mut end = keep.min(message.len());
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    (format!("{}{}", &message[..end], suffix), true)
 }
 
 fn compact_message(record: &serde_json::Value) -> String {
@@ -1190,6 +1331,8 @@ fn compact_message(record: &serde_json::Value) -> String {
             .unwrap_or(""),
         &clock,
     )
+    .replace('\r', "\\r")
+    .replace('\n', "\\n")
 }
 
 fn compact_time(record: &serde_json::Value, time: TimeDisplay) -> Option<String> {
@@ -1933,6 +2076,14 @@ fn manifest_source_files(session: &SessionRecord) -> Result<HashMap<String, Stri
 }
 
 pub(crate) fn export_session_html(session: &SessionRecord, output: PathBuf) -> Result<()> {
+    export_session_html_with_limit(session, output, 50.0)
+}
+
+fn export_session_html_with_limit(
+    session: &SessionRecord,
+    output: PathBuf,
+    max_trace_mb: f64,
+) -> Result<()> {
     // New manifests can reconstruct virtual panes from members. Older manifests
     // lack merge definitions, so retain their materialized source file in HTML.
     let merge_names = manifest_virtual_merge_names(session);
@@ -2011,7 +2162,9 @@ pub(crate) fn export_session_html(session: &SessionRecord, output: PathBuf) -> R
     .with_combined_file(manifest_combined_file(session)?)
     .with_merges(merges)
     .with_plugins(frontend_plugins, pane_plugins, plugin_scripts)
-    .with_markers(markers);
+    .with_markers(markers)
+    .with_trace_dir(session.dir.clone())
+    .with_max_trace_mb(max_trace_mb);
     if let Some(source_levels) = source_levels {
         exporter = exporter.with_source_levels(source_levels);
     }
@@ -2729,6 +2882,16 @@ mod tests {
         write_test_session(&root, "2026-06-13_01-00-00");
         let err = resolve_session(&root, "2026-06-13").unwrap_err();
         assert!(err.to_string().contains("ambiguous"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_session_prefers_exact_id_over_prefix_match() {
+        let root = temp_log_dir();
+        write_test_session(&root, "2026-06-13_00-00-00");
+        write_test_session(&root, "2026-06-13_00-00-00_1");
+        let session = resolve_session(&root, "2026-06-13_00-00-00").unwrap();
+        assert_eq!(session.id, "2026-06-13_00-00-00");
         std::fs::remove_dir_all(root).unwrap();
     }
 

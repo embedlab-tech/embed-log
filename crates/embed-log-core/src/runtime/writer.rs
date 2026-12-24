@@ -235,6 +235,20 @@ impl Writer {
         self.first_log_at = None;
     }
 
+    /// Write a line of embed-log itself into the log of `source_name`. It never
+    /// was in the source's queue, so the queue statistics do not count it.
+    pub fn note(&mut self, source_name: &str, message: String) {
+        let Some(index) = self.sources.iter().position(|s| s.name == source_name) else {
+            return;
+        };
+        let stats = self.sources[index].stats.take();
+        self.commit(
+            index,
+            LogEntry::new(Local::now(), source_name.to_string(), message),
+        );
+        self.sources[index].stats = stats;
+    }
+
     /// Persist and publish one record.
     fn commit(&mut self, index: usize, entry: LogEntry) {
         let source = &mut self.sources[index];
@@ -832,5 +846,40 @@ mod tests {
         let _ = task.await;
         assert!(writer.exec(|_| ()).await.is_err());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_note_goes_to_the_session_the_writer_is_in() {
+        let root = temp_dir("note");
+        let (old_log, new_log) = (root.join("old.log"), root.join("new.log"));
+        let rig = TestWriter::spawn(
+            test_manager("session-1", root.clone(), old_log.clone()),
+            &[("dut", old_log.clone())],
+            16,
+            None,
+        );
+        let next = HashMap::from([("dut".to_string(), new_log.clone())]);
+        rig.writer
+            .exec(move |writer| {
+                writer.note("dut", "closing the old trace".to_string());
+                writer.start_session(&next);
+                writer.note("dut", "opening the new trace".to_string());
+                writer.note("nobody", "dropped".to_string());
+            })
+            .await
+            .unwrap();
+        wait_file_contains(&old_log, "closing the old trace").await;
+        wait_file_contains(&new_log, "opening the new trace").await;
+        assert!(!std::fs::read_to_string(&old_log)
+            .unwrap()
+            .contains("opening"));
+        let records = read_jsonl(&root.join("combined.jsonl"));
+        let messages: Vec<_> = records
+            .iter()
+            .map(|r| r["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(messages, ["closing the old trace", "opening the new trace"]);
+        assert_eq!(records[0]["sequence"], 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

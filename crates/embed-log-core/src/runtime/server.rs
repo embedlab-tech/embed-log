@@ -22,9 +22,28 @@ use crate::net::ws_server::{
 };
 use crate::session::manager::atomic_write_file;
 use crate::session::{SessionExporter, SessionManager};
-use crate::sources::{FileSource, LogSource, TxCommand, UartSource, UdpSource};
+use crate::sources::{FileSource, LogSource, TcpSource, TxCommand, UartSource, UdpSource};
+use crate::trace_api::TraceHub;
+use crate::trace_live::{TraceManager, TraceSpec};
 
 use super::writer::{SourceSpec, Writer, WriterShared, REPLAY_BUFFER_SIZE};
+
+/// Resolves on Ctrl-C, or on SIGTERM where the platform has it (`kill`, systemd, containers).
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
 
 /// The main server orchestrator.
 pub struct LogServer {
@@ -89,6 +108,38 @@ impl LogServer {
 
         // ── 2. Resolve sources ──
         let sources = self.resolve_sources()?;
+
+        let mut trace_specs = Vec::new();
+        for src_cfg in &self.config.sources {
+            if src_cfg.parser.parser_type == "zephyr-trace" {
+                let path = src_cfg.parser.metadata.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "sources.{}.parser.metadata is required for zephyr-trace",
+                        src_cfg.name
+                    )
+                })?;
+                let metadata_bytes = std::fs::read(path)
+                    .with_context(|| format!("read metadata snapshot {path}"))?;
+                trace_specs.push(TraceSpec {
+                    source: src_cfg.name.clone(),
+                    metadata_bytes,
+                    link: src_cfg
+                        .parser
+                        .link
+                        .clone()
+                        .unwrap_or_else(|| "stream".to_string()),
+                });
+            }
+        }
+        let trace_manager = if trace_specs.is_empty() {
+            None
+        } else {
+            Some(TraceManager::new(&session_dir, trace_specs)?)
+        };
+        let trace_entries = trace_manager
+            .as_ref()
+            .map(TraceManager::manifest_entries)
+            .unwrap_or_default();
 
         // ── 3. Build labels, kinds, and source_files ──
         let mut pane_labels: HashMap<String, String> = HashMap::new();
@@ -185,9 +236,11 @@ impl LogServer {
                     .iter()
                     .map(|p| p.source_name().to_string())
                     .collect();
-                json!({ "label": tab.label, "panes": panes })
+                json!({ "label": tab.label, "panes": panes, "rows": tab_rows_json(tab) })
             })
             .collect();
+        let timelines_json =
+            serde_json::to_value(&self.config.timelines).unwrap_or_else(|_| json!([]));
 
         let session_mgr = SessionManager::new(
             &session_id,
@@ -209,13 +262,20 @@ impl LogServer {
             None,
             serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
         )
-        .with_source_levels(crate::levels::source_levels_json(&self.config));
+        .with_source_levels(crate::levels::source_levels_json(&self.config))
+        .with_timelines(timelines_json.clone())
+        .with_traces(trace_entries);
         session_mgr.write_manifest()?;
         let markers = session_mgr.markers().load();
         let session_mgr = Arc::new(Mutex::new(session_mgr));
+        let trace_manager = trace_manager.map(|manager| Arc::new(Mutex::new(manager)));
 
         // ── 8. Create broadcast channel ──
         let (broadcast_tx, _rx) = broadcast::channel::<LiveMessage>(4096);
+        let trace_hub = Arc::new(TraceHub::new(broadcast_tx.clone()));
+        if let Some(manager) = &trace_manager {
+            manager.lock().unwrap().attach_hub(trace_hub.clone());
+        }
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_BUFFER_SIZE)));
         let stats = Arc::new(RuntimeStats::new(
             sources.iter().map(|src| src.name.clone()),
@@ -297,6 +357,12 @@ impl LogServer {
                 }
             }
 
+            if let Some(manager) = &trace_manager {
+                if manager.lock().unwrap().has_source(&src.name) {
+                    src.source.set_trace_manager(Arc::clone(manager));
+                }
+            }
+
             // Spawn the physical source reader directly into its sole writer.
             let reader_name = src.name.clone();
             let reader_entry_tx = entry_tx.clone();
@@ -372,6 +438,8 @@ impl LogServer {
             default_dark_theme: self.config.server.default_dark_theme.clone(),
             export_on_rotate: self.export_on_shutdown,
             merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            timelines: timelines_json,
+            trace_manager: trace_manager.clone(),
         };
         let rotation_ctx = Arc::new(rotation_ctx);
         let on_rotate: RotateCallback = Arc::new(move |title| {
@@ -384,11 +452,14 @@ impl LogServer {
             })
         });
         let shutdown_export = on_export.clone();
+        let shutdown_txs = source_txs.clone();
 
         // ── 12. Start HTTP + WS server ──
         let state = ServerState {
             config_msg: shared_config_msg,
             broadcast_tx: broadcast_tx.clone(),
+            trace_hub: trace_hub.clone(),
+            trace_manager: trace_manager.clone(),
             replay: replay.clone(),
             on_export: Some(on_export.clone()),
             on_rotate: Some(on_rotate),
@@ -422,13 +493,27 @@ impl LogServer {
 
         // ── 13. Wait for shutdown or propagate an HTTP bind/server failure. ──
         tokio::select! {
-            signal = tokio::signal::ctrl_c() => signal?,
+            signal = shutdown_signal() => signal?,
             result = &mut server_handle => {
                 return match result {
                     Ok(Ok(())) => Err(anyhow::anyhow!("HTTP/WebSocket server stopped unexpectedly")),
                     Ok(Err(error)) => Err(error.context("HTTP/WebSocket server failed")),
                     Err(error) => Err(anyhow::anyhow!("HTTP/WebSocket server task failed: {error}")),
                 };
+            }
+        }
+        if let Some(manager) = &trace_manager {
+            let warnings = manager
+                .lock()
+                .map(|mut manager| manager.flush_all())
+                .unwrap_or_default();
+            for (source, message) in warnings {
+                if let Some(tx) = shutdown_txs.get(&source) {
+                    let _ = tx.send(LogEntry::new(Local::now(), source, message)).await;
+                }
+            }
+            if !shutdown_txs.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }
         server_handle.abort();
@@ -608,6 +693,19 @@ impl LogServer {
                             .with_parser(parser),
                     )
                 }
+                "tcp" => {
+                    let Some((host, port)) = src_cfg.tcp_endpoint() else {
+                        error!(
+                            "source {}: tcp host and port must be configured, skipping",
+                            src_cfg.name
+                        );
+                        continue;
+                    };
+                    Box::new(
+                        TcpSource::new_with_parser(&src_cfg.name, host, port, &parser.parser_type)
+                            .with_parser(parser),
+                    )
+                }
                 other => {
                     error!(
                         "source {}: type {other:?} not yet implemented, skipping",
@@ -664,9 +762,12 @@ impl LogServer {
                 json!({
                     "label": tab.label,
                     "panes": panes,
+                    "rows": tab_rows_json(tab),
                 })
             })
             .collect();
+        let timelines_json =
+            serde_json::to_value(&self.config.timelines).unwrap_or_else(|_| json!([]));
 
         let pane_commands = session_info
             .get("pane_commands")
@@ -684,6 +785,7 @@ impl LogServer {
             pane_kinds,
             pane_commands,
             tabs: &tabs_json,
+            timelines: timelines_json,
             frontend_plugins: plugins.definitions.clone(),
             pane_plugins: plugins.pane_plugins.clone(),
             plugin_scripts: plugins.scripts.clone(),
@@ -731,6 +833,7 @@ struct WsConfigParts<'a> {
     pane_kinds: &'a HashMap<String, String>,
     pane_commands: serde_json::Value,
     tabs: &'a [serde_json::Value],
+    timelines: serde_json::Value,
     frontend_plugins: serde_json::Value,
     pane_plugins: serde_json::Value,
     plugin_scripts: serde_json::Value,
@@ -759,9 +862,14 @@ fn build_ws_config_message(parts: WsConfigParts<'_>) -> serde_json::Value {
                     tab_pane_labels.insert(pane_name.clone(), label.clone());
                 }
             }
+            let rows = tab
+                .get("rows")
+                .cloned()
+                .unwrap_or_else(|| rows_from_panes(&panes));
             json!({
                 "label": tab.get("label").and_then(|label| label.as_str()).unwrap_or("Tab"),
                 "panes": panes,
+                "rows": rows,
                 "pane_labels": tab_pane_labels,
             })
         })
@@ -781,6 +889,7 @@ fn build_ws_config_message(parts: WsConfigParts<'_>) -> serde_json::Value {
         "pane_kinds": parts.pane_kinds,
         "pane_commands": parts.pane_commands,
         "tabs": tabs_json,
+        "timelines": parts.timelines,
         "frontend_plugins": parts.frontend_plugins,
         "pane_plugins": parts.pane_plugins,
         "plugin_scripts": parts.plugin_scripts,
@@ -804,7 +913,7 @@ struct ExportContext {
 /// Export the current session to HTML from the latest complete canonical
 /// combined stream. SessionExporter serializes producers and publishes atomically.
 fn export_session(ctx: &ExportContext) -> Result<String, String> {
-    let (fla, export_html, export_sources, export_markers, combined_file) = {
+    let (fla, export_html, export_sources, export_markers, combined_file, trace_dir) = {
         let mgr = ctx
             .session_mgr
             .lock()
@@ -815,6 +924,7 @@ fn export_session(ctx: &ExportContext) -> Result<String, String> {
             mgr.source_files().clone(),
             mgr.markers().load(),
             mgr.combined_file(),
+            mgr.session_dir().to_path_buf(),
         )
     };
 
@@ -835,7 +945,8 @@ fn export_session(ctx: &ExportContext) -> Result<String, String> {
         ctx.plugins.pane_plugins.clone(),
         ctx.plugins.scripts.clone(),
     )
-    .with_markers(export_markers);
+    .with_markers(export_markers)
+    .with_trace_dir(trace_dir);
 
     match exporter.export() {
         Ok(path) => {
@@ -877,6 +988,8 @@ struct RotationContext {
     default_dark_theme: Option<String>,
     export_on_rotate: bool,
     merges: serde_json::Value,
+    timelines: serde_json::Value,
+    trace_manager: Option<Arc<Mutex<TraceManager>>>,
 }
 
 /// Roll over to a fresh session without restarting source tasks or releasing
@@ -907,6 +1020,20 @@ fn rotate_session(
             .map_err(|err| err.to_string())?;
     let new_session_dir = ctx.logs_root.join(&new_session_id);
     std::fs::create_dir_all(&new_session_dir).map_err(|err| err.to_string())?;
+    let mut trace_guard = ctx
+        .trace_manager
+        .as_ref()
+        .map(|manager| manager.lock().unwrap());
+    let (trace_entries, trace_warnings, new_trace_warnings) = match trace_guard.as_deref_mut() {
+        Some(manager) => manager
+            .rotate(&new_session_dir)
+            .map_err(|err| err.to_string())?,
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    // These belong to the old session: write them before the writer and the session manager switch.
+    for (source, message) in trace_warnings {
+        writer.note(&source, message);
+    }
 
     let mut new_source_files = HashMap::new();
     let mut new_log_paths = HashMap::new();
@@ -944,7 +1071,9 @@ fn rotate_session(
         ctx.merges.clone(),
     )
     .with_title(title)
-    .with_source_levels(ctx.source_levels.clone());
+    .with_source_levels(ctx.source_levels.clone())
+    .with_timelines(ctx.timelines.clone())
+    .with_traces(trace_entries);
     new_manager
         .write_manifest()
         .map_err(|err| err.to_string())?;
@@ -955,6 +1084,7 @@ fn rotate_session(
     *ctx.session_mgr
         .lock()
         .map_err(|_| "session manager lock failed".to_string())? = new_manager;
+    drop(trace_guard);
 
     let new_config_msg = build_ws_config_message(WsConfigParts {
         app_name: &ctx.app_name,
@@ -967,6 +1097,7 @@ fn rotate_session(
         pane_kinds: &ctx.pane_kinds,
         pane_commands: ctx.pane_commands.clone(),
         tabs: &ctx.tabs,
+        timelines: ctx.timelines.clone(),
         frontend_plugins: ctx.plugins.definitions.clone(),
         pane_plugins: ctx.plugins.pane_plugins.clone(),
         plugin_scripts: ctx.plugins.scripts.clone(),
@@ -988,6 +1119,10 @@ fn rotate_session(
         "session": new_session,
     })));
     drop(replay);
+    // After the rotation event, so that browsers keep them with the new session.
+    for (source, message) in new_trace_warnings {
+        writer.note(&source, message);
+    }
 
     // Export the old foreground session's HTML off the hot path. Daemons keep
     // raw artifacts only unless an explicit export is requested.
@@ -1009,6 +1144,10 @@ fn rotate_session(
             let old_export_plugins = ctx.plugins.clone();
             let old_export_merges = ctx.merges.clone();
             let old_export_source_levels = ctx.source_levels.clone();
+            let old_session_dir = old_html_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
             std::thread::spawn(move || {
                 // Wait for a marker save that was still running at rotation.
                 let old_markers = {
@@ -1032,7 +1171,8 @@ fn rotate_session(
                     old_export_plugins.pane_plugins,
                     old_export_plugins.scripts,
                 )
-                .with_markers(old_markers);
+                .with_markers(old_markers)
+                .with_trace_dir(old_session_dir);
 
                 match exporter.export() {
                     Ok(path) => {
@@ -1141,6 +1281,46 @@ fn make_titled_session_id_for_root(
 
 fn merge_label(merge: &crate::config::MergeConfig) -> String {
     merge.label.clone().unwrap_or_else(|| merge.name.clone())
+}
+
+fn equal_widths(count: usize) -> Vec<f64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut widths = vec![100.0 / count as f64; count];
+    let prior: f64 = widths[..widths.len() - 1].iter().sum();
+    if let Some(last) = widths.last_mut() {
+        *last = 100.0 - prior;
+    }
+    widths
+}
+
+fn tab_rows_json(tab: &crate::config::TabConfig) -> Vec<serde_json::Value> {
+    if !tab.rows.is_empty() {
+        return tab
+            .rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "views": row.views,
+                    "height": row.height,
+                    "widths": row.widths,
+                })
+            })
+            .collect();
+    }
+    let views: Vec<String> = tab
+        .panes
+        .iter()
+        .map(|pane| pane.source_name().to_string())
+        .collect();
+    let widths = equal_widths(views.len());
+    vec![json!({ "views": views, "height": 100.0, "widths": widths })]
+}
+
+fn rows_from_panes(panes: &[String]) -> serde_json::Value {
+    let widths = equal_widths(panes.len());
+    json!([{ "views": panes, "height": 100.0, "widths": widths }])
 }
 
 #[cfg(test)]
@@ -1271,6 +1451,8 @@ mod tests {
             default_dark_theme: None,
             export_on_rotate: false,
             merges: json!([]),
+            timelines: json!([]),
+            trace_manager: None,
         });
 
         let title = "EDHOC reconnect attempt 3".to_string();
