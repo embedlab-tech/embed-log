@@ -7,6 +7,13 @@ function tracePanelFixedSignificant(value, digits = 3) {
     return Number(value).toFixed(decimals);
 }
 
+/** How much of a merged block was really spent in interrupts, 0 to 1. Null for a single one. */
+export function tracePanelBusyShare(mark) {
+    const length = mark.end - mark.start;
+    if (!(mark.count > 1) || !(length > 0) || !Number.isFinite(mark.busy)) return null;
+    return Math.max(0, Math.min(1, mark.busy / length));
+}
+
 export function tracePanelFormatDuration(ns, ticksPerSec, unit) {
     const value = Number(ns) || 0;
     if (unit === 'ticks' && Number.isFinite(ticksPerSec) && ticksPerSec > 0) {
@@ -363,7 +370,7 @@ export class TraceLanesTrack {
             const w = Math.max(1, xOf(item.end) - x);
             const isrMarkHeight = Math.max(2, Math.min(isrHeight - 2, 18));
             addMark('isr', null, null, null, item.start, item.end, item.count, x, isrTop, w,
-                isrMarkHeight, { reason: item.reason || null, event: item.event });
+                isrMarkHeight, { reason: item.reason || null, event: item.event, busy: item.busy_ns });
         });
         if (showSpans && reply.spans && typeof reply.spans === 'object') {
             Object.entries(reply.spans).forEach(([context, items]) => {
@@ -563,8 +570,13 @@ export class TraceLanesTrack {
         }
         for (const mark of marks) {
             if (mark.kind === 'isr') {
+                // Many short interrupts in one block: the paler, the less of the time they took.
+                const share = tracePanelBusyShare(mark);
+                ctx.save();
+                ctx.globalAlpha = share === null ? 1 : 0.2 + 0.8 * share;
                 ctx.fillStyle = violet;
                 ctx.fillRect(mark.x, mark.y, mark.w, mark.h);
+                ctx.restore();
             }
         }
         for (const mark of marks) {

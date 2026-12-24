@@ -138,3 +138,42 @@ fn ten_million_events() {
         assert!(peak < 1000, "{peak} MB");
     }
 }
+
+/// `count` short spans, one after the other.
+fn spans(ns: &mut u64, count: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..count {
+        mark(&mut out, *ns, "B:work", 0);
+        mark(&mut out, *ns + 500, "E:work", 0);
+        *ns += 1000;
+    }
+    out
+}
+
+/// The fastest of three times for 1000 small pushes: another program may take the CPU meanwhile.
+fn small_pushes(viewer: &mut Viewer, ns: &mut u64) -> Duration {
+    let once = |viewer: &mut Viewer, ns: &mut u64| {
+        let parts: Vec<Vec<u8>> = (0..1000).map(|_| spans(ns, 1)).collect();
+        let start = Instant::now();
+        for part in &parts {
+            viewer.push(part, &[]).unwrap();
+        }
+        start.elapsed()
+    };
+    (0..3).map(|_| once(viewer, ns)).min().unwrap()
+}
+
+/// A device can record for hours: a few more events must not take longer the more spans there are already.
+#[test]
+fn a_long_recording_grows_as_fast_as_a_short_one() {
+    let metadata = include_str!("../../../tests/acceptance/trace/data/metadata-v4.5.0");
+    let mut viewer = Viewer::new(Metadata::parse(metadata).expect("metadata"));
+    let mut ns = 0;
+    let short = small_pushes(&mut viewer, &mut ns);
+    viewer.push(&spans(&mut ns, 300_000), &[]).unwrap();
+    let long = small_pushes(&mut viewer, &mut ns);
+    assert!(
+        long < short * 10 + Duration::from_millis(20),
+        "{short:?} at first, {long:?} later"
+    );
+}
