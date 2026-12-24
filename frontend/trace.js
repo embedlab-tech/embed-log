@@ -274,7 +274,8 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             });
             sourceSelect.hidden = traceSources.length <= 1;
             const filled = allowed.filter(item => item.error || Number(item.events) > 0).map(item => item.source);
-            const choices = filled.length && !keep ? filled : traceSources;
+            const running = allowed.filter(item => item.live && Number(item.events) > 0).map(item => item.source);
+            const choices = keep ? traceSources : [running, filled, traceSources].find(list => list.length) || [];
             selectedSource = preferred && choices.includes(preferred) ? preferred : (choices[0] || null);
             sourceSelect.value = selectedSource || '';
         }

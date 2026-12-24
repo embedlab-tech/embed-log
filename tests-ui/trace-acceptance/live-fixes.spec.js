@@ -87,6 +87,23 @@ test('a device that restarts before its first event is shown', async ({ page, se
   expect(await view(page)).toMatchObject({ source: 'dut@2', following: true });
 });
 
+test('a page opened after a restart follows the running trace', async ({ page, serve }) => {
+  const server = await serve('serve.py');
+  await server.send({ run: 0.5 });
+  await server.send({ boot: true });
+  await server.send({ run: 0.5 });
+  for (const visit of ['first', 'again']) {
+    await page.goto('about:blank');
+    await page.goto(server.url);
+    await ready(page);
+    const before = await view(page);
+    expect(before, visit).toMatchObject({ source: 'dut@2', following: true });
+    await server.send({ run: 0.7 });
+    await expect.poll(async () => (await view(page)).to).toBeGreaterThan(before.to + 500_000_000);
+    await page.evaluate(() => localStorage.setItem('embed-log:trace-dock:v1', JSON.stringify({ source: 'dut' })));
+  }
+});
+
 test('the picture keeps up although every answer takes longer than the next progress', async ({ page, serve }) => {
   const server = await serve('serve.py');
   await server.send({ run: 0.5 });
