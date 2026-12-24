@@ -1469,3 +1469,28 @@ mark.hl {
 .power-label { opacity: .7; }
 .power-message { padding: 4px 8px; color: var(--ansi-3); }
 .power-message[hidden] { display: none; }
+.power-supply {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    padding: 4px 8px;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--border);
+}
+.power-supply[hidden],
+.power-supply button[hidden] { display: none; }
+.power-supply button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }
+.power-supply button:disabled { opacity: .55; cursor: default; }
+.power-supply input {
+    width: 66px;
+    padding: 2px 4px;
+    font: inherit;
+    color: var(--text);
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+}
+.power-output[aria-checked="true"] { color: var(--bg); background: var(--ansi-1); border-color: var(--ansi-1); }
+.power-presets { display: inline-flex; gap: 2px; }
+.power-note.failed { color: var(--ansi-1); }

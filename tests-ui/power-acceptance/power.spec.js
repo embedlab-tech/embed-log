@@ -137,3 +137,55 @@ test('a new session starts the graph again', async ({ page, bench }) => {
   await timeline(page, 'idle');
   expect((await timeline(page, 'marks')).filter(m => m.kind === 'column').length).toBeGreaterThan(50);
 });
+
+test('5 V needs a confirmation while the output is on', async ({ page, bench }) => {
+  await start(bench, page);
+  const output = part(page, 'output'), apply = part(page, 'apply'), voltage = part(page, 'voltage');
+  await output.click();
+  await expect(output).toHaveAttribute('aria-checked', 'true');
+  await voltage.fill('5');
+  const before = bench.sent.length;
+  await apply.dblclick();
+  await expect(apply).toHaveText('Confirm 5.00 V');
+  await expect(part(page, 'message')).toContainText('3.00 V');
+  expect(bench.sent.length).toBe(before);
+  await page.waitForTimeout(500);
+  await apply.click();
+  await expect.poll(() => bench.sent.slice(before)).toEqual(['voltage=5000']);
+  await expect.poll(() => number(part(page, 'current'))).toBeCloseTo(0.005, 4);
+  await voltage.fill('5.5');
+  await expect(apply).toBeDisabled();
+  await expect(part(page, 'message')).toContainText('5.00 V');
+});
+
+test('the view follows other clients, and has no controls without a policy', async ({ page, bench }) => {
+  await start(bench, page);
+  await expect(part(page, 'output')).toHaveAttribute('aria-checked', 'false');
+  bench.set('output', 'on');
+  await expect(part(page, 'output')).toHaveAttribute('aria-checked', 'true', { timeout: 1000 });
+  await expect(part(page, 'message')).toContainText('cli');
+  await page.goto('about:blank');
+  await bench.stop();
+  const { policy, ...only } = POWER;
+  await start(bench, page, { sources: { power: only } });
+  await expect(part(page, 'current')).toBeVisible();
+  await expect(part(page, 'output')).toHaveCount(0);
+  await expect(part(page, 'voltage')).toHaveCount(0);
+});
+
+test('a changed state ends the confirmation and keeps what was typed', async ({ page, bench }) => {
+  await start(bench, page);
+  await part(page, 'output').click();
+  await expect(part(page, 'output')).toHaveAttribute('aria-checked', 'true');
+  await part(page, 'voltage').fill('4');
+  await part(page, 'apply').click();
+  await expect(part(page, 'apply')).toHaveText('Confirm 4.00 V');
+  bench.set('voltage', '2.5V');
+  await expect(part(page, 'apply')).toHaveText('Apply 4.00 V');
+  await expect(part(page, 'voltage'), 'what was typed stays').toHaveValue('4');
+  await part(page, 'voltage').press('Escape');
+  await expect(part(page, 'voltage')).toHaveValue('2.5');
+  await part(page, 'output').click();
+  await expect(part(page, 'output')).toHaveAttribute('aria-checked', 'false');
+  expect(bench.sent.at(-1)).toBe('output=false');
+});

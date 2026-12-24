@@ -1,6 +1,6 @@
 # Instrument contract
 
-Exact formats behind the [design](instrument-sources-design.md) and the [timeline views](timeline-ui-spec.md). Status: implemented, except the parts about control in the browser.
+Exact formats behind the [design](instrument-sources-design.md) and the [timeline views](timeline-ui-spec.md). Status: implemented.
 
 Units in every file and answer: amperes, volts, coulombs, joules, nanoseconds. Voltage settings are whole millivolts. JSON never contains `NaN`: a missing value is `null`.
 

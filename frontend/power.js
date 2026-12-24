@@ -2,6 +2,7 @@
 // It is an ordinary view of the window space. See docs/instruments.md.
 import { Timeline } from './timeline.js';
 import { SamplesTrack, powerDecodeWindow, powerFormat } from './powerTrack.js';
+import { powerCreateSupply } from './powerSupply.js';
 import { isInstrumentTimeline, parseTraceSpan } from './traceConfig.js';
 import { TABS, state } from './state.js';
 import { wsSend } from './ws.js';
@@ -39,12 +40,13 @@ function powerCreateDock(title) {
             <button type="button" data-part="scale" aria-pressed="false" title="Logarithmic scale for the current">Log scale</button>
             <button type="button" data-part="live" aria-pressed="true" title="Follow the newest data">Live</button>
         </div>
+        <div class="power-supply" data-part="supply" hidden></div>
         <div class="power-graph">
             <canvas data-part="canvas" tabindex="0"></canvas>
             <div class="power-tip" data-part="tip" hidden></div>
         </div>
         <div class="power-stats" data-part="stats"></div>
-        <div class="power-message" data-part="message" role="status" hidden></div>`;
+        <div class="power-message" data-part="error" role="status" hidden></div>`;
     dock.querySelector('canvas').setAttribute('aria-label', `Current of ${title} over time`);
     return dock;
 }
@@ -89,9 +91,10 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
     timeline.setBounds(0, 0);
 
     const message = text => {
-        part('message').textContent = text;
-        part('message').hidden = !text;
+        part('error').textContent = text;
+        part('error').hidden = !text;
     };
+    const supply = powerCreateSupply(part('supply'), source);
     const ask = async question => {
         const response = await fetch(`/api/v1/instrument/current/${encodeURIComponent(source)}/${question}`, { cache: 'no-store' });
         if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `HTTP ${response.status}`);
@@ -140,6 +143,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
                     end = Math.max(end, info.end || 0);
                     track.captures = info.captures || [];
                     timeline.setBounds(0, end);
+                    supply.configure(info);
                     if (info.state) showState(info.state, true);
                 }
                 if (end < POWER_MIN_SPAN) return;
@@ -189,6 +193,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
     }
 
     function showState(value, force = false) {
+        supply.update(value);
         const now = performance.now();
         if (!force && now - lastReading < 250) return;
         lastReading = now;

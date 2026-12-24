@@ -1,6 +1,6 @@
 # Timeline views: current, supply control and traces (UI spec)
 
-**Status:** the trace parts and the live graph of the current are implemented, see [Instruments](instruments.md); supply controls, saving, reports and one time axis for logs, traces and current are a proposal for [instrument sources](instrument-sources-design.md).
+**Status:** the trace parts and the live graph of the current with its supply controls are implemented, see [Instruments](instruments.md); saving, reports and one time axis for logs, traces and current are a proposal for [instrument sources](instrument-sources-design.md).
 **Exact formats:** [instrument contract](instrument-contract.md).
 **Mockup:** [mockups/instrument-pane.html](mockups/instrument-pane.html). Open it in a browser; it runs on simulated data.
 

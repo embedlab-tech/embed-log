@@ -43,7 +43,13 @@ The source also has an ordinary log window with one line per second.
 
 ## Controlling the supply
 
-Only from the command line, and only within the policy:
+Only within the policy: without `output: allow` there is no switch, and without `voltage_mv` no voltage control.
+
+In the window, **Output** switches at once. A voltage is typed or picked and then sent with **Apply** or Enter; Escape restores the active one. While the output is on, **Apply** becomes **Confirm**, because the device may restart. A change by someone else shows up in every browser, with who made it.
+
+Mind what is connected: the policy should not allow more than the device can take. The colour of the PPK2's LED does not tell whether the output is on.
+
+From the command line:
 
 ```bash
 embed-log instrument describe power --instance NAME
@@ -55,4 +61,4 @@ The output is switched off at the start and on a normal exit, unless `on_exit: k
 
 ## Not there yet
 
-Supply controls and saving in the window, the graph in exported reports, and a shared time axis with logs and traces. The plan is in the [timeline UI spec](timeline-ui-spec.md). All settings, files and answers are in the [instrument contract](instrument-contract.md).
+Saving a capture from the window, the graph in exported reports, and a shared time axis with logs and traces. The plan is in the [timeline UI spec](timeline-ui-spec.md). All settings, files and answers are in the [instrument contract](instrument-contract.md).
