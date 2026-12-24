@@ -1,0 +1,11 @@
+/* A second port: USART3 on the Arduino header, D1 (TX) and D0 (RX), 3.3 V. */
+/ {
+	zephyr,user {
+		uarts = <&usart1 &usart3>;
+	};
+};
+
+/* Without a wire the input would float and receive noise. */
+&usart3_rx_pd9 {
+	bias-pull-up;
+};

@@ -18,3 +18,4 @@
 - [Development](development.md) — local build and test workflow.
 - [Releasing](releasing.md) — release artifacts and installers.
 - [STM hardware CI](hardware-ci.md) — dedicated lab-runner setup.
+- [U585 hardware tests plan](hardware-tests-u585-plan.md) — which board tests exist, and how they get into CI.

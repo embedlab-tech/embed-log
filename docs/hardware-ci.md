@@ -46,3 +46,9 @@ The pytest configures `CONTROL` and `USART1` at 115200, `USART3` at 460800, and 
 ## Security
 
 The CI workflow runs code on self-hosted runners. Do not add pull-request triggers for untrusted forks to the hardware job.
+
+## STM32U585
+
+The job `u585-hardware-tests` runs [`tests/hardware`](../tests/hardware/README.md) against the packaged CLI on a B-U585I-IOT02A. It is skipped unless the repository variable `EMBED_LOG_U585_RUNNER` is set, and for pull requests from forks.
+
+The variable names a program in `~/.local/bin` of the runner's user. It is called as `PROGRAM APP COMMAND...` and must reserve the board, build and flash the Zephyr application `APP`, run `COMMAND` with `EMBED_LOG_U585_PORT` set to the board's serial port, release the board, and exit with the status of `COMMAND`. Serial numbers and paths stay on that machine.
