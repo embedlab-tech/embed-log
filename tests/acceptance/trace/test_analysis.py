@@ -1,4 +1,4 @@
-"""States, spans and statistics equal traces worked out by hand."""
+"""Criterion 3: states, spans and statistics equal traces worked out by hand."""
 import pytest
 
 from story import Story, inversion

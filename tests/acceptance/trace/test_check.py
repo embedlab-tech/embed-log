@@ -1,4 +1,4 @@
-"""A rule passes, fails or cannot be decided, and a gap never gives a pass."""
+"""Criterion 4: a rule passes, fails or cannot be decided, and a gap never gives a pass."""
 import pytest
 
 from story import Story, inversion

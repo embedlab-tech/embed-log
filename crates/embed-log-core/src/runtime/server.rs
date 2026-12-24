@@ -23,6 +23,7 @@ use crate::net::ws_server::{
 use crate::session::manager::atomic_write_file;
 use crate::session::{SessionExporter, SessionManager};
 use crate::sources::{FileSource, LogSource, TcpSource, TxCommand, UartSource, UdpSource};
+use crate::trace_api::TraceHub;
 use crate::trace_live::{TraceManager, TraceSpec};
 
 const REPLAY_BUFFER_SIZE: usize = 5000;
@@ -245,9 +246,11 @@ impl LogServer {
                     .iter()
                     .map(|p| p.source_name().to_string())
                     .collect();
-                json!({ "label": tab.label, "panes": panes })
+                json!({ "label": tab.label, "panes": panes, "rows": tab_rows_json(tab) })
             })
             .collect();
+        let timelines_json =
+            serde_json::to_value(&self.config.timelines).unwrap_or_else(|_| json!([]));
 
         let session_mgr = SessionManager::new(
             &session_id,
@@ -270,6 +273,7 @@ impl LogServer {
             serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
         )
         .with_source_levels(crate::levels::source_levels_json(&self.config))
+        .with_timelines(timelines_json.clone())
         .with_traces(trace_entries);
         session_mgr.write_manifest()?;
         let markers = session_mgr.load_markers();
@@ -278,6 +282,10 @@ impl LogServer {
 
         // ── 8. Create broadcast channel ──
         let (broadcast_tx, _rx) = broadcast::channel::<String>(4096);
+        let trace_hub = Arc::new(TraceHub::new(broadcast_tx.clone()));
+        if let Some(manager) = &trace_manager {
+            manager.lock().unwrap().attach_hub(trace_hub.clone());
+        }
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_BUFFER_SIZE)));
         // One ordering point for sequence allocation, persistence, replay, and
         // live publication across all concurrent source writers.
@@ -465,6 +473,7 @@ impl LogServer {
             default_dark_theme: self.config.server.default_dark_theme.clone(),
             export_on_rotate: self.export_on_shutdown,
             merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            timelines: timelines_json,
             trace_manager: trace_manager.clone(),
         };
         let on_rotate: RotateCallback = Arc::new(move |title| rotate_session(&rotation_ctx, title));
@@ -476,6 +485,8 @@ impl LogServer {
             config_msg: shared_config_msg,
             commit_lock,
             broadcast_tx: broadcast_tx.clone(),
+            trace_hub: trace_hub.clone(),
+            trace_manager: trace_manager.clone(),
             replay: replay.clone(),
             on_export: Some(on_export.clone()),
             on_rotate: Some(on_rotate),
@@ -778,9 +789,12 @@ impl LogServer {
                 json!({
                     "label": tab.label,
                     "panes": panes,
+                    "rows": tab_rows_json(tab),
                 })
             })
             .collect();
+        let timelines_json =
+            serde_json::to_value(&self.config.timelines).unwrap_or_else(|_| json!([]));
 
         let pane_commands = session_info
             .get("pane_commands")
@@ -798,6 +812,7 @@ impl LogServer {
             pane_kinds,
             pane_commands,
             tabs: &tabs_json,
+            timelines: timelines_json,
             frontend_plugins: plugins.definitions.clone(),
             pane_plugins: plugins.pane_plugins.clone(),
             plugin_scripts: plugins.scripts.clone(),
@@ -845,6 +860,7 @@ struct WsConfigParts<'a> {
     pane_kinds: &'a HashMap<String, String>,
     pane_commands: serde_json::Value,
     tabs: &'a [serde_json::Value],
+    timelines: serde_json::Value,
     frontend_plugins: serde_json::Value,
     pane_plugins: serde_json::Value,
     plugin_scripts: serde_json::Value,
@@ -873,9 +889,14 @@ fn build_ws_config_message(parts: WsConfigParts<'_>) -> serde_json::Value {
                     tab_pane_labels.insert(pane_name.clone(), label.clone());
                 }
             }
+            let rows = tab
+                .get("rows")
+                .cloned()
+                .unwrap_or_else(|| rows_from_panes(&panes));
             json!({
                 "label": tab.get("label").and_then(|label| label.as_str()).unwrap_or("Tab"),
                 "panes": panes,
+                "rows": rows,
                 "pane_labels": tab_pane_labels,
             })
         })
@@ -895,6 +916,7 @@ fn build_ws_config_message(parts: WsConfigParts<'_>) -> serde_json::Value {
         "pane_kinds": parts.pane_kinds,
         "pane_commands": parts.pane_commands,
         "tabs": tabs_json,
+        "timelines": parts.timelines,
         "frontend_plugins": parts.frontend_plugins,
         "pane_plugins": parts.pane_plugins,
         "plugin_scripts": parts.plugin_scripts,
@@ -924,10 +946,16 @@ fn export_session(ctx: &ExportContext) -> Result<String, String> {
     let fla = ctx.first_log_at.lock().unwrap().map(|dt| dt.to_rfc3339());
     let export_html = ctx.html_path.lock().unwrap().clone();
     let export_sources = ctx.source_files.lock().unwrap().clone();
-    let (export_markers, combined_file) = ctx
+    let (export_markers, combined_file, trace_dir) = ctx
         .session_mgr
         .lock()
-        .map(|mgr| (mgr.load_markers(), mgr.combined_file()))
+        .map(|mgr| {
+            (
+                mgr.load_markers(),
+                mgr.combined_file(),
+                mgr.session_dir().to_path_buf(),
+            )
+        })
         .unwrap_or_default();
 
     let exporter = SessionExporter::new(
@@ -947,7 +975,8 @@ fn export_session(ctx: &ExportContext) -> Result<String, String> {
         ctx.plugins.pane_plugins.clone(),
         ctx.plugins.scripts.clone(),
     )
-    .with_markers(export_markers);
+    .with_markers(export_markers)
+    .with_trace_dir(trace_dir);
 
     match exporter.export() {
         Ok(path) => {
@@ -996,6 +1025,7 @@ struct RotationContext {
     default_dark_theme: Option<String>,
     export_on_rotate: bool,
     merges: serde_json::Value,
+    timelines: serde_json::Value,
     trace_manager: Option<Arc<Mutex<TraceManager>>>,
 }
 
@@ -1076,6 +1106,7 @@ fn rotate_session(
     )
     .with_title(title)
     .with_source_levels(ctx.source_levels.clone())
+    .with_timelines(ctx.timelines.clone())
     .with_traces(trace_entries);
     new_manager
         .write_manifest()
@@ -1110,6 +1141,7 @@ fn rotate_session(
         pane_kinds: &ctx.pane_kinds,
         pane_commands: ctx.pane_commands.clone(),
         tabs: &ctx.tabs,
+        timelines: ctx.timelines.clone(),
         frontend_plugins: ctx.plugins.definitions.clone(),
         pane_plugins: ctx.plugins.pane_plugins.clone(),
         plugin_scripts: ctx.plugins.scripts.clone(),
@@ -1149,6 +1181,10 @@ fn rotate_session(
             let old_export_plugins = ctx.plugins.clone();
             let old_export_merges = ctx.merges.clone();
             let old_export_source_levels = ctx.source_levels.clone();
+            let old_session_dir = old_html_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
             std::thread::spawn(move || {
                 let exporter = SessionExporter::new(
                     old_html_path.clone(),
@@ -1167,7 +1203,8 @@ fn rotate_session(
                     old_export_plugins.pane_plugins,
                     old_export_plugins.scripts,
                 )
-                .with_markers(old_markers);
+                .with_markers(old_markers)
+                .with_trace_dir(old_session_dir);
 
                 match exporter.export() {
                     Ok(path) => {
@@ -1343,6 +1380,46 @@ struct WriterRuntime {
 
 fn merge_label(merge: &crate::config::MergeConfig) -> String {
     merge.label.clone().unwrap_or_else(|| merge.name.clone())
+}
+
+fn equal_widths(count: usize) -> Vec<f64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut widths = vec![100.0 / count as f64; count];
+    let prior: f64 = widths[..widths.len() - 1].iter().sum();
+    if let Some(last) = widths.last_mut() {
+        *last = 100.0 - prior;
+    }
+    widths
+}
+
+fn tab_rows_json(tab: &crate::config::TabConfig) -> Vec<serde_json::Value> {
+    if !tab.rows.is_empty() {
+        return tab
+            .rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "views": row.views,
+                    "height": row.height,
+                    "widths": row.widths,
+                })
+            })
+            .collect();
+    }
+    let views: Vec<String> = tab
+        .panes
+        .iter()
+        .map(|pane| pane.source_name().to_string())
+        .collect();
+    let widths = equal_widths(views.len());
+    vec![json!({ "views": views, "height": 100.0, "widths": widths })]
+}
+
+fn rows_from_panes(panes: &[String]) -> serde_json::Value {
+    let widths = equal_widths(panes.len());
+    json!([{ "views": panes, "height": 100.0, "widths": widths }])
 }
 
 fn build_source_tab_labels(
@@ -1774,6 +1851,7 @@ mod tests {
         let tabs = vec![crate::config::TabConfig {
             label: "Link".to_string(),
             panes: vec![crate::config::PaneConfig::Simple("MCU_LINK".to_string())],
+            rows: Vec::new(),
         }];
         let merges = vec![crate::config::MergeConfig {
             name: "MCU_LINK".to_string(),
@@ -2130,6 +2208,7 @@ mod tests {
             default_dark_theme: None,
             export_on_rotate: false,
             merges: json!([]),
+            timelines: json!([]),
             trace_manager: None,
         };
 

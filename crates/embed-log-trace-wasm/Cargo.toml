@@ -1,0 +1,18 @@
+[package]
+name = "embed-log-trace-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The trace analysis as WebAssembly for the viewer and the exported report"
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+embed-log-trace.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -264,11 +264,44 @@ pub enum PanePluginEntry {
     Detailed(PanePluginConfig),
 }
 
-/// A tab in the UI, containing 1–3 panes.
+/// One row of a tab in the window space. Heights are percentages of the tab
+/// and widths are proportions scaled to 100.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowConfig {
+    pub views: Vec<String>,
+    pub height: f64,
+    pub widths: Vec<f64>,
+}
+
+/// A tab in the UI, containing 1–3 panes per row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabConfig {
     pub label: String,
     pub panes: Vec<PaneConfig>,
+    /// Normalized rows when the tab was configured with `rows`; empty for
+    /// legacy/source-list tabs, whose layout is derived from `panes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<RowConfig>,
+}
+
+/// One track of a timeline view. For now only a Zephyr trace source is
+/// supported; instrument tracks come later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineTrackConfig {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<Vec<String>>,
+}
+
+/// A timeline view defined in `ui.timelines`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<String>,
+    pub tracks: Vec<TimelineTrackConfig>,
 }
 
 /// A presentation-only virtual source that interleaves original member
@@ -368,6 +401,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub tabs: Vec<TabConfig>,
     #[serde(default)]
+    pub timelines: Vec<TimelineConfig>,
+    #[serde(default)]
     pub merges: Vec<MergeConfig>,
     #[serde(default)]
     pub server: ServerConfig,
@@ -394,6 +429,7 @@ impl Default for AppConfig {
             version: 2,
             sources: Vec::new(),
             tabs: Vec::new(),
+            timelines: Vec::new(),
             merges: Vec::new(),
             server: ServerConfig::default(),
             logs: LogsConfig::default(),

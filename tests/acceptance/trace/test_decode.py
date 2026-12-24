@@ -1,4 +1,4 @@
-"""The same events as Zephyr's own trace_viewer.py, for v4.5.0 and for the newer layout."""
+"""Criterion 1: the same events as Zephyr's own trace_viewer.py, for v4.5.0 and for the newer layout."""
 import random
 import struct
 

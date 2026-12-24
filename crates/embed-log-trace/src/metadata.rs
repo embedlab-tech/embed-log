@@ -102,6 +102,98 @@ impl Metadata {
             stream: 0,
         }
     }
+
+    /// How many leading bytes form whole events, judged only from the sizes in the metadata and
+    /// without reading any field. A trailing part of an event or packet is not counted.
+    pub fn whole_events(&self, bytes: &[u8]) -> usize {
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if !self.framed {
+                if bytes.len().saturating_sub(pos) < 10 {
+                    return pos;
+                }
+                let Some(id) = u16_at(bytes, pos + 8) else {
+                    return pos;
+                };
+                let Some(layout) = self.layouts.get(&(0, u64::from(id))) else {
+                    return pos;
+                };
+                let total = match 10u64
+                    .checked_add(layout.size)
+                    .and_then(|t| usize::try_from(t).ok())
+                {
+                    Some(total) => total,
+                    None => return pos,
+                };
+                let next = match pos.checked_add(total) {
+                    Some(next) if next <= bytes.len() => next,
+                    _ => return pos,
+                };
+                pos = next;
+                continue;
+            }
+            let (Some(raw_stream), Some(bits)) =
+                (u16_at(bytes, pos), u16_at(bytes, pos.saturating_add(2)))
+            else {
+                return pos;
+            };
+            if bits % 8 != 0 || u64::from(bits) / 8 < self.packet_header {
+                return pos;
+            }
+            let size = usize::from(bits) / 8;
+            let Some(end) = pos.checked_add(size).filter(|&end| end <= bytes.len()) else {
+                return pos;
+            };
+            let header = match usize::try_from(self.packet_header) {
+                Ok(header) => header,
+                Err(_) => return pos,
+            };
+            let stream = match self.stream_id_at {
+                Some(at) => match usize::try_from(at)
+                    .ok()
+                    .and_then(|at| u16_at(bytes, pos.saturating_add(at)))
+                {
+                    Some(raw) => u64::from(raw),
+                    _ => return pos,
+                },
+                None => u64::from(raw_stream),
+            };
+            let Some(mut off) = pos.checked_add(header) else {
+                return pos;
+            };
+            if off > end {
+                return pos;
+            }
+            while off < end {
+                if off
+                    .checked_add(10)
+                    .map_or(true, |header_end| header_end > end)
+                {
+                    return pos;
+                }
+                let Some(id) = u16_at(bytes, off + 8) else {
+                    return pos;
+                };
+                let Some(layout) = self.layouts.get(&(stream, u64::from(id))) else {
+                    return pos;
+                };
+                let total = match 10u64
+                    .checked_add(layout.size)
+                    .and_then(|t| usize::try_from(t).ok())
+                {
+                    Some(total) => total,
+                    None => return pos,
+                };
+                let next = match off.checked_add(total) {
+                    Some(next) if next <= end => next,
+                    _ => return pos,
+                };
+                off = next;
+            }
+            pos = end;
+        }
+        pos
+    }
 }
 
 // ---------------------------------------------------------------- parsing --

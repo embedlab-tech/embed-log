@@ -39,6 +39,7 @@ pub struct SessionManager {
     merges: serde_json::Value,
     source_levels: serde_json::Value,
     traces: Vec<serde_json::Value>,
+    timelines: serde_json::Value,
 }
 
 impl SessionManager {
@@ -90,11 +91,17 @@ impl SessionManager {
             merges,
             source_levels: serde_json::Value::Null,
             traces: Vec::new(),
+            timelines: json!([]),
         }
     }
 
     pub fn with_traces(mut self, traces: Vec<serde_json::Value>) -> Self {
         self.traces = traces;
+        self
+    }
+
+    pub fn with_timelines(mut self, timelines: serde_json::Value) -> Self {
+        self.timelines = timelines;
         self
     }
 
@@ -327,6 +334,7 @@ impl SessionManager {
             "source_files": self.source_files,
             "combined_file": self.combined_file,
             "merges": self.merges,
+            "timelines": self.timelines,
         })
     }
 
@@ -352,6 +360,7 @@ impl SessionManager {
             "source_files": self.source_files,
             "combined_file": self.combined_file,
             "merges": self.merges,
+            "timelines": self.timelines,
             "traces": self.traces,
             "source_levels": self.source_levels,
             "session_html": html_path.display().to_string(),

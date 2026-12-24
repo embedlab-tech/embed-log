@@ -85,13 +85,18 @@ struct V2SourceConfig {
 struct V2UiConfig {
     #[serde(default)]
     tabs: Vec<V2TabConfig>,
+    #[serde(default)]
+    timelines: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct V2TabConfig {
     title: String,
-    sources: Vec<String>,
+    #[serde(default)]
+    sources: Option<Vec<String>>,
+    #[serde(default)]
+    rows: Option<serde_yaml::Value>,
 }
 
 /// Load and validate an embed-log config from a YAML file.
@@ -243,20 +248,100 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
         });
     }
 
+    let timelines = parse_v2_timelines(
+        v2.ui.as_ref().and_then(|ui| ui.timelines.as_ref()),
+        &sources,
+        &v2.merges,
+    )?;
+    let known_views: HashSet<String> = sources
+        .iter()
+        .map(|source| source.name.clone())
+        .chain(v2.merges.iter().map(|merge| merge.name.clone()))
+        .chain(timelines.iter().map(|timeline| timeline.id.clone()))
+        .collect();
     let tabs = match v2.ui {
-        Some(ui) => ui
-            .tabs
-            .into_iter()
-            .map(|tab| TabConfig {
-                label: tab.title,
-                panes: tab.sources.into_iter().map(PaneConfig::Simple).collect(),
-            })
-            .collect(),
+        Some(ui) => {
+            let mut tabs = Vec::with_capacity(ui.tabs.len());
+            let timeline_ids: HashSet<&str> = timelines
+                .iter()
+                .map(|timeline| timeline.id.as_str())
+                .collect();
+            let mut row_view_origins: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut source_view_origins: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut source_timeline_origins: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (i, tab) in ui.tabs.into_iter().enumerate() {
+                match (tab.sources, tab.rows) {
+                    (Some(_), Some(_)) => {
+                        return Err(ConfigError::validation(format!(
+                            "ui.tabs[{i}] has both rows and sources; use one"
+                        )));
+                    }
+                    (None, None) => {
+                        return Err(ConfigError::validation(format!(
+                            "ui.tabs[{i}] must have either rows or sources"
+                        )));
+                    }
+                    (Some(sources_list), None) => {
+                        for (j, view) in sources_list.iter().enumerate() {
+                            let location = format!("ui.tabs[{i}].sources[{j}]");
+                            if let Some(previous) = row_view_origins.get(view) {
+                                return Err(ConfigError::validation(format!(
+                                    "{location} view {view:?} appears more than once (also at {previous})"
+                                )));
+                            }
+                            if timeline_ids.contains(view.as_str()) {
+                                if let Some(previous) = source_timeline_origins.get(view) {
+                                    return Err(ConfigError::validation(format!(
+                                        "{location} view {view:?} appears more than once (also at {previous})"
+                                    )));
+                                }
+                                source_timeline_origins.insert(view.clone(), location.clone());
+                            }
+                            source_view_origins.entry(view.clone()).or_insert(location);
+                        }
+                        tabs.push(TabConfig {
+                            label: tab.title,
+                            panes: sources_list.into_iter().map(PaneConfig::Simple).collect(),
+                            rows: Vec::new(),
+                        });
+                    }
+                    (None, Some(raw_rows)) => {
+                        let (panes, rows) = parse_v2_rows(i, &raw_rows, &known_views)?;
+                        for (j, row) in rows.iter().enumerate() {
+                            for (k, view) in row.views.iter().enumerate() {
+                                let location = format!("ui.tabs[{i}].rows[{j}].views[{k}]");
+                                if let Some(previous) = row_view_origins.get(view) {
+                                    return Err(ConfigError::validation(format!(
+                                        "{location} view {view:?} appears more than once (also at {previous})"
+                                    )));
+                                }
+                                if let Some(previous) = source_view_origins.get(view) {
+                                    return Err(ConfigError::validation(format!(
+                                        "{location} view {view:?} appears more than once (also at {previous})"
+                                    )));
+                                }
+                                row_view_origins.insert(view.clone(), location);
+                            }
+                        }
+                        tabs.push(TabConfig {
+                            label: tab.title,
+                            panes,
+                            rows,
+                        });
+                    }
+                }
+            }
+            tabs
+        }
         None => sources
             .iter()
             .map(|source| TabConfig {
                 label: source.label.clone().unwrap_or_else(|| source.name.clone()),
                 panes: vec![PaneConfig::Simple(source.name.clone())],
+                rows: Vec::new(),
             })
             .collect(),
     };
@@ -265,6 +350,7 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
         version: 2,
         sources,
         tabs,
+        timelines,
         merges: v2.merges,
         server,
         logs: v2.logs,
@@ -272,6 +358,374 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
         frontend_plugins: Default::default(),
         level_profiles: v2.level_profiles,
     })
+}
+
+fn parse_v2_timelines(
+    raw: Option<&serde_yaml::Value>,
+    sources: &[SourceConfig],
+    merges: &[MergeConfig],
+) -> Result<Vec<TimelineConfig>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = raw.as_sequence().ok_or_else(|| {
+        ConfigError::validation("ui.timelines must be a list of timeline definitions")
+    })?;
+    let source_types: std::collections::HashMap<&str, &str> = sources
+        .iter()
+        .map(|source| (source.name.as_str(), source.parser.parser_type.as_str()))
+        .collect();
+    let reserved: HashSet<&str> = sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .chain(merges.iter().map(|merge| merge.name.as_str()))
+        .collect();
+    let mut timelines = Vec::with_capacity(items.len());
+    let mut ids = HashSet::new();
+    let mut used_sources: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for (i, item) in items.iter().enumerate() {
+        let loc = format!("ui.timelines[{i}]");
+        let map = item
+            .as_mapping()
+            .ok_or_else(|| ConfigError::validation(format!("{loc} must be a mapping")))?;
+        for key in map.keys() {
+            let key = key.as_str().unwrap_or_default();
+            if !matches!(key, "id" | "title" | "span" | "tracks") {
+                return Err(ConfigError::validation(format!(
+                    "{loc} unknown field {key:?}"
+                )));
+            }
+        }
+        let id = match map.get(serde_yaml::Value::String("id".to_string())) {
+            Some(value) => value
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::validation(format!("{loc}.id must be a non-empty string"))
+                })?
+                .to_string(),
+            None => {
+                return Err(ConfigError::validation(format!("{loc}.id is required")));
+            }
+        };
+        if reserved.contains(id.as_str()) {
+            return Err(ConfigError::validation(format!(
+                "{loc}.id must not match a source or merge: {id:?}"
+            )));
+        }
+        if !ids.insert(id.clone()) {
+            return Err(ConfigError::validation(format!(
+                "{loc}.id duplicate timeline id: {id:?}"
+            )));
+        }
+        let title = match map.get(serde_yaml::Value::String("title".to_string())) {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => {
+                let title = value.as_str().ok_or_else(|| {
+                    ConfigError::validation(format!("{loc}.title must be a string"))
+                })?;
+                if title.trim().is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "{loc}.title must not be empty"
+                    )));
+                }
+                Some(title.to_string())
+            }
+        };
+        let span = match map.get(serde_yaml::Value::String("span".to_string())) {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => {
+                let span = value.as_str().ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "{loc}.span must be a duration such as 30s or 500ms"
+                    ))
+                })?;
+                if !valid_timeline_span(span) {
+                    return Err(ConfigError::validation(format!(
+                        "{loc}.span must be a positive duration such as 30s or 500ms (got {span:?})"
+                    )));
+                }
+                Some(span.to_string())
+            }
+        };
+        let track_items = map
+            .get(serde_yaml::Value::String("tracks".to_string()))
+            .and_then(serde_yaml::Value::as_sequence)
+            .filter(|tracks| !tracks.is_empty())
+            .ok_or_else(|| {
+                ConfigError::validation(format!("{loc}.tracks must contain at least one track"))
+            })?;
+        let mut tracks = Vec::with_capacity(track_items.len());
+        for (j, raw_track) in track_items.iter().enumerate() {
+            let track_loc = format!("{loc}.tracks[{j}]");
+            let track = raw_track
+                .as_mapping()
+                .ok_or_else(|| ConfigError::validation(format!("{track_loc} must be a mapping")))?;
+            for key in track.keys() {
+                let key = key.as_str().unwrap_or_default();
+                if !matches!(key, "source" | "lanes") {
+                    return Err(ConfigError::validation(format!(
+                        "{track_loc} unknown field {key:?}"
+                    )));
+                }
+            }
+            let source = match track.get(serde_yaml::Value::String("source".to_string())) {
+                Some(value) => value
+                    .as_str()
+                    .filter(|source| !source.trim().is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "{track_loc}.source must be a non-empty string"
+                        ))
+                    })?
+                    .to_string(),
+                None => {
+                    return Err(ConfigError::validation(format!(
+                        "{track_loc}.source is required"
+                    )));
+                }
+            };
+            let parser_type = source_types.get(source.as_str()).copied().ok_or_else(|| {
+                ConfigError::validation(format!("{track_loc}.source unknown source: {source:?}"))
+            })?;
+            if parser_type != "zephyr-trace" {
+                return Err(ConfigError::validation(format!(
+                    "{track_loc}.source {source:?} is not a zephyr-trace source (parser: {parser_type:?})"
+                )));
+            }
+            if let Some(previous) = used_sources.insert(source.clone(), i) {
+                let where_ = if previous == i {
+                    loc.clone()
+                } else {
+                    format!("ui.timelines[{previous}]")
+                };
+                return Err(ConfigError::validation(format!(
+                    "{track_loc}.source {source:?} is already in {where_}; a source may be in one timeline only"
+                )));
+            }
+            let lanes = match track.get(serde_yaml::Value::String("lanes".to_string())) {
+                None | Some(serde_yaml::Value::Null) => None,
+                Some(value) => {
+                    let values = value.as_sequence().ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "{track_loc}.lanes must be a list of lanes"
+                        ))
+                    })?;
+                    let mut lanes = Vec::with_capacity(values.len());
+                    for (k, raw_lane) in values.iter().enumerate() {
+                        let lane = raw_lane.as_str().ok_or_else(|| {
+                            ConfigError::validation(format!(
+                                "{track_loc}.lanes[{k}] must be a string"
+                            ))
+                        })?;
+                        if !matches!(lane, "threads" | "isr" | "spans") {
+                            return Err(ConfigError::validation(format!(
+                                "{track_loc}.lanes contains unknown lane: {lane:?} (use threads, isr or spans)"
+                            )));
+                        }
+                        lanes.push(lane.to_string());
+                    }
+                    Some(lanes)
+                }
+            };
+            tracks.push(TimelineTrackConfig { source, lanes });
+        }
+        timelines.push(TimelineConfig {
+            id,
+            title,
+            span,
+            tracks,
+        });
+    }
+    Ok(timelines)
+}
+
+fn valid_timeline_span(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let Ok(value) = number.parse::<f64>() else {
+        return false;
+    };
+    value.is_finite() && value > 0.0 && matches!(unit, "ns" | "us" | "µs" | "ms" | "s" | "m")
+}
+
+fn parse_v2_rows(
+    tab_index: usize,
+    raw_rows: &serde_yaml::Value,
+    known_views: &HashSet<String>,
+) -> Result<(Vec<PaneConfig>, Vec<RowConfig>), ConfigError> {
+    let tab = format!("ui.tabs[{tab_index}]");
+    let raw_rows = raw_rows.as_sequence().ok_or_else(|| {
+        ConfigError::validation(format!("{tab}.rows must be a list of 1 to 4 rows"))
+    })?;
+    if raw_rows.is_empty() || raw_rows.len() > 4 {
+        return Err(ConfigError::validation(format!(
+            "{tab}.rows must contain 1 to 4 rows"
+        )));
+    }
+
+    let mut parsed = Vec::with_capacity(raw_rows.len());
+    for (j, raw_row) in raw_rows.iter().enumerate() {
+        let loc = format!("{tab}.rows[{j}]");
+        let map = raw_row
+            .as_mapping()
+            .ok_or_else(|| ConfigError::validation(format!("{loc} must be a mapping")))?;
+        for key in map.keys() {
+            let key = key.as_str().unwrap_or_default();
+            if !matches!(key, "views" | "height" | "widths") {
+                return Err(ConfigError::validation(format!(
+                    "{loc} unknown field {key:?}"
+                )));
+            }
+        }
+
+        let views_value = map
+            .get(serde_yaml::Value::String("views".to_string()))
+            .ok_or_else(|| {
+                ConfigError::validation(format!("{loc}.views must contain 1 to 3 views"))
+            })?;
+        let views_seq = views_value.as_sequence().ok_or_else(|| {
+            ConfigError::validation(format!("{loc}.views must contain 1 to 3 views"))
+        })?;
+        if views_seq.is_empty() || views_seq.len() > 3 {
+            return Err(ConfigError::validation(format!(
+                "{loc}.views must contain 1 to 3 views"
+            )));
+        }
+        let mut views = Vec::with_capacity(views_seq.len());
+        for (k, raw_view) in views_seq.iter().enumerate() {
+            let view = raw_view.as_str().ok_or_else(|| {
+                ConfigError::validation(format!("{loc}.views[{k}] must be a string"))
+            })?;
+            if !known_views.contains(view) {
+                return Err(ConfigError::validation(format!(
+                    "{loc}.views[{k}] unknown view: {view:?}"
+                )));
+            }
+            views.push(view.to_string());
+        }
+
+        let height = match map.get(serde_yaml::Value::String("height".to_string())) {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => {
+                let height = value.as_f64().ok_or_else(|| {
+                    ConfigError::validation(format!("{loc}.height must be a number from 10 to 90"))
+                })?;
+                if !height.is_finite() || !(10.0..=90.0).contains(&height) {
+                    return Err(ConfigError::validation(format!(
+                        "{loc}.height must be from 10 to 90 (got {height})"
+                    )));
+                }
+                Some(height)
+            }
+        };
+
+        let widths = match map.get(serde_yaml::Value::String("widths".to_string())) {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => {
+                let values = value.as_sequence().ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "{loc}.widths must have one positive number per view"
+                    ))
+                })?;
+                if values.len() != views.len() {
+                    return Err(ConfigError::validation(format!(
+                        "{loc}.widths must have one number per view ({} views, {} widths)",
+                        views.len(),
+                        values.len()
+                    )));
+                }
+                let mut widths = Vec::with_capacity(values.len());
+                for (k, raw_width) in values.iter().enumerate() {
+                    let width = raw_width.as_f64().ok_or_else(|| {
+                        ConfigError::validation(format!(
+                            "{loc}.widths[{k}] must be a positive number"
+                        ))
+                    })?;
+                    if !width.is_finite() || width <= 0.0 {
+                        return Err(ConfigError::validation(format!(
+                            "{loc}.widths[{k}] must be a positive number (got {width})"
+                        )));
+                    }
+                    widths.push(width);
+                }
+                Some(widths)
+            }
+        };
+
+        parsed.push((views, height, widths));
+    }
+
+    let missing: Vec<usize> = parsed
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, height, _))| height.is_none())
+        .map(|(index, _)| index)
+        .collect();
+    let explicit_sum: f64 = parsed.iter().filter_map(|(_, height, _)| *height).sum();
+    let heights = if missing.is_empty() {
+        let explicit: Vec<f64> = parsed
+            .iter()
+            .map(|(_, height, _)| height.expect("all heights present"))
+            .collect();
+        scale_to_100(&explicit)
+    } else {
+        let share = (100.0 - explicit_sum) / missing.len() as f64;
+        if share < 10.0 - 1e-9 {
+            let at = missing[0];
+            return Err(ConfigError::validation(format!(
+                "{tab}.rows[{at}].height must leave at least 10 per row (heights are 10 to 90)"
+            )));
+        }
+        let values: Vec<f64> = parsed
+            .iter()
+            .map(|(_, height, _)| height.unwrap_or(share))
+            .collect();
+        fill_last_to_100(values)
+    };
+
+    let mut panes = Vec::new();
+    let mut rows = Vec::with_capacity(parsed.len());
+    for ((views, _, widths), height) in parsed.into_iter().zip(heights) {
+        let widths = match widths {
+            Some(widths) => scale_to_100(&widths),
+            None => scale_to_100(&vec![1.0; views.len()]),
+        };
+        panes.extend(views.iter().cloned().map(PaneConfig::Simple));
+        rows.push(RowConfig {
+            views,
+            height,
+            widths,
+        });
+    }
+    Ok((panes, rows))
+}
+
+fn scale_to_100(values: &[f64]) -> Vec<f64> {
+    let sum: f64 = values.iter().sum();
+    let scaled: Vec<f64> = values.iter().map(|value| value * 100.0 / sum).collect();
+    fill_last_to_100(scaled)
+}
+
+fn fill_last_to_100(mut values: Vec<f64>) -> Vec<f64> {
+    if values.len() > 1 {
+        let prior: f64 = values[..values.len() - 1].iter().sum();
+        if let Some(last) = values.last_mut() {
+            *last = 100.0 - prior;
+        }
+    }
+    values
 }
 
 /// Serialize the normalized runtime configuration using canonical YAML v2.
@@ -319,10 +773,28 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
         .tabs
         .iter()
         .map(|tab| {
-            serde_json::json!({
-                "title": tab.label,
-                "sources": tab.panes.iter().map(PaneConfig::source_name).collect::<Vec<_>>(),
-            })
+            if tab.rows.is_empty() {
+                serde_json::json!({
+                    "title": tab.label,
+                    "sources": tab.panes.iter().map(PaneConfig::source_name).collect::<Vec<_>>(),
+                })
+            } else {
+                let rows: Vec<_> = tab
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "views": row.views,
+                            "height": row.height,
+                            "widths": row.widths,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "title": tab.label,
+                    "rows": rows,
+                })
+            }
         })
         .collect();
     let mut server = serde_json::Map::new();
@@ -363,12 +835,20 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
         }
     }
 
+    let mut ui = serde_json::Map::new();
+    if !config.timelines.is_empty() {
+        ui.insert(
+            "timelines".to_string(),
+            serde_json::to_value(&config.timelines)?,
+        );
+    }
+    ui.insert("tabs".to_string(), serde_json::Value::Array(tabs));
     let mut root = serde_json::json!({
         "version": 2,
         "server": server,
         "logs": { "dir": config.logs.dir },
         "sources": source_map,
-        "ui": { "tabs": tabs },
+        "ui": serde_json::Value::Object(ui),
     });
     if !config.merges.is_empty() {
         root["merges"] = serde_json::to_value(&config.merges)?;
@@ -783,13 +1263,23 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
     }
 
     // ── Validate tabs ──
+    let timeline_names: HashSet<String> = config
+        .timelines
+        .iter()
+        .map(|timeline| timeline.id.clone())
+        .collect();
     if config.tabs.is_empty() && !config.sources.is_empty() {
         // Tabs are optional; if missing, each source gets its own tab.
         // We'll handle this in the runtime, not here.
     }
 
+    let ui_tabs_prefix = if config.version == 2 {
+        "ui.tabs"
+    } else {
+        "tabs"
+    };
     for (i, tab) in config.tabs.iter().enumerate() {
-        let ctx = || format!("tabs[{i}]");
+        let ctx = || format!("{ui_tabs_prefix}[{i}]");
 
         if tab.label.is_empty() {
             return Err(ConfigError::validation(format!(
@@ -797,7 +1287,7 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                 ctx()
             )));
         }
-        if tab.panes.is_empty() || tab.panes.len() > 3 {
+        if tab.rows.is_empty() && (tab.panes.is_empty() || tab.panes.len() > 3) {
             return Err(ConfigError::validation(format!(
                 "{}.panes must contain 1 to 3 pane definitions",
                 ctx()
@@ -806,7 +1296,10 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
 
         for (j, pane) in tab.panes.iter().enumerate() {
             let pane_source = pane.source_name();
-            if !source_names.contains(pane_source) && !merge_names.contains(pane_source) {
+            if !source_names.contains(pane_source)
+                && !merge_names.contains(pane_source)
+                && !timeline_names.contains(pane_source)
+            {
                 return Err(ConfigError::validation(format!(
                     "{}.panes[{j}] unknown source: {pane_source:?}",
                     ctx()
@@ -1088,6 +1581,7 @@ sources:
         cfg.tabs.push(TabConfig {
             label: "DUT".to_string(),
             panes: vec![PaneConfig::Simple("DUT".to_string())],
+            rows: Vec::new(),
         });
         let yaml = config_to_v2_yaml(&cfg).unwrap();
         assert!(yaml.contains("version: 2"));

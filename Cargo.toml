@@ -5,6 +5,7 @@ members = [
     "crates/embed-log-cli",
     "crates/embed-log-tui",
     "crates/embed-log-trace",
+    "crates/embed-log-trace-wasm",
 ]
 
 [workspace.package]

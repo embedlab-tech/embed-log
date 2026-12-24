@@ -11,6 +11,7 @@ pub mod runtime;
 pub mod session;
 pub mod sources;
 
+pub mod trace_api;
 pub mod trace_lib;
 pub mod trace_live;
 

@@ -1,4 +1,4 @@
-//! Prints what the library says, one JSON value per line, for the Python acceptance tests.
+//! Prints what the library says, one JSON value per line, for the Python acceptance tests. Locked.
 //!
 //! probe decode METADATA CTF
 //! probe frames STREAM CHUNK_SIZE [swo]

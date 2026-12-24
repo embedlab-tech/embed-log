@@ -1,6 +1,7 @@
 # Trace contract
 
-What a Zephyr device sends and how embed-log (the host) stores and reports it.
+Status: approved 2026-12-22. Shared by `embed-log` (host) and `zephyr-trace` (firmware); both keep an identical copy.
+Changing it needs a human: no lane owns this file.
 
 ## 1. Events
 

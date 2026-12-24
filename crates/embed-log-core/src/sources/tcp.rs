@@ -12,6 +12,7 @@ use super::traits::LogSource;
 use crate::config::models::ParserConfig;
 use crate::models::LogEntry;
 use crate::parsers::create_parser;
+use crate::trace_live::TraceLine;
 
 const MIN_RECONNECT: Duration = Duration::from_millis(200);
 const MAX_RECONNECT: Duration = Duration::from_secs(2);
@@ -55,13 +56,16 @@ impl TcpSource {
     }
 }
 
-async fn emit_lines(tx: &mpsc::Sender<LogEntry>, name: &str, lines: Vec<String>) -> bool {
+async fn emit_lines(tx: &mpsc::Sender<LogEntry>, name: &str, lines: Vec<TraceLine>) -> bool {
     for line in lines {
-        let trimmed = line.trim_end();
+        let trimmed = line.message.trim_end();
         if trimmed.is_empty() {
             continue;
         }
-        let entry = LogEntry::new(Local::now(), name.to_string(), trimmed.to_string());
+        let mut entry = LogEntry::new(Local::now(), name.to_string(), trimmed.to_string());
+        if let Some(meta) = line.meta {
+            entry = entry.with_meta(meta);
+        }
         if tx.send(entry).await.is_err() {
             return false;
         }
@@ -116,9 +120,15 @@ impl LogSource for TcpSource {
                         }
                         Ok(n) => {
                             let lines = if let Some(trace) = &trace {
-                                trace.lock().unwrap().feed(&name, &buf[..n])
+                                trace.lock().unwrap().feed_lines(&name, &buf[..n])
                             } else {
-                                parser.as_mut().expect("parser").feed(&buf[..n])
+                                parser
+                                    .as_mut()
+                                    .expect("parser")
+                                    .feed(&buf[..n])
+                                    .into_iter()
+                                    .map(TraceLine::plain)
+                                    .collect()
                             };
                             if !emit_lines(&tx, &name, lines).await {
                                 return Ok(());
@@ -131,7 +141,13 @@ impl LogSource for TcpSource {
                     },
                     _ = tick.tick() => {
                         if let Some(trace) = &trace {
-                            let lines = trace.lock().unwrap().tick(&name);
+                            let lines = trace
+                                .lock()
+                                .unwrap()
+                                .tick_async(&name)
+                                .into_iter()
+                                .map(TraceLine::plain)
+                                .collect();
                             if !emit_lines(&tx, &name, lines).await {
                                 return Ok(());
                             }
@@ -141,11 +157,17 @@ impl LogSource for TcpSource {
             }
 
             if let Some(trace) = &trace {
-                let lines = trace.lock().unwrap().disconnect(&name);
+                let lines = trace.lock().unwrap().disconnect_lines(&name);
                 if !emit_lines(&tx, &name, lines).await {
                     return Ok(());
                 }
-                let lines = trace.lock().unwrap().flush_source(&name);
+                let lines = trace
+                    .lock()
+                    .unwrap()
+                    .flush_source(&name)
+                    .into_iter()
+                    .map(TraceLine::plain)
+                    .collect();
                 if !emit_lines(&tx, &name, lines).await {
                     return Ok(());
                 }

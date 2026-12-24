@@ -34,10 +34,11 @@ export async function exportHtmlSnapshot(options = {}) {
         // whatever the browser has cached from a previous page load.
         // ------------------------------------------------------------------
         const ASSETS = [
-            "profile.js", "keyboard.js", "renderPane.js", "renderToolbar.js", "viewer.css",
+            "profile.js", "keyboard.js", "windowSpace.js", "renderPane.js", "renderToolbar.js", "viewer.css",
             "pluginRuntime.js", "state.js", "themes.js", "settings.js", "fontsize.js",
             "ansi.js", "levels.js", "search.js", "timeSync.js", "lines.js", "tabs.js", "tabcreate.js",
             "ui.js", "export.js", "postprocess.js", "selection.js", "tsparse.js", "import.js",
+            "traceData.js", "traceConfig.js", "timeline.js", "tracePanels.js", "trace.js",
         ];
 
 
@@ -66,8 +67,9 @@ export async function exportHtmlSnapshot(options = {}) {
             const src = await r.text();
             return a.endsWith(".js") ? _escJs(_stripModuleSyntax(src)) : src;
         }));
-        const [profileJs, keyboardJs, renderPaneJs, renderToolbarJs, css, pluginRuntimeJs, stateJs, themesJs, settingsJs, fontsizeJs,
-               ansiJs, levelsJs, searchJs, timeSyncJs, linesJs, tabsJs, tabcreateJs, uiJs, exportJs, postprocessJs, selectionJs, tsparseJs, importJs] = texts;
+        const [profileJs, keyboardJs, windowSpaceJs, renderPaneJs, renderToolbarJs, css, pluginRuntimeJs, stateJs, themesJs, settingsJs, fontsizeJs,
+               ansiJs, levelsJs, searchJs, timeSyncJs, linesJs, tabsJs, tabcreateJs, uiJs, exportJs, postprocessJs, selectionJs, tsparseJs, importJs,
+               traceDataJs, traceConfigJs, traceTimelineJs, tracePanelsJs, traceJs] = texts;
 
 
         // ------------------------------------------------------------------
@@ -113,6 +115,7 @@ export async function exportHtmlSnapshot(options = {}) {
             `window.__embedLogPanePlugins = ${_safeJson(panePlugins)};\n` +
             `window.__embedLogPluginScripts = ${_safeJson(pluginScripts)};\n` +
             `window.__embedLogMerges = ${_safeJson(window.__embedLogMerges || [])};\n` +
+            `window.__embedLogTimelines = ${_safeJson(window.__embedLogTimelines || [])};\n` +
             (window.__embedLogSourceLevels ? `window.__embedLogSourceLevels = ${_safeJson(window.__embedLogSourceLevels)};\n` : "") +
             `window.__embedLogInitialPanePluginUiState = ${_safeJson(panePluginUiState)};\n` +
             `window.__embedLogInitialThemeState = ${_safeJson(themeState)};\n` +
@@ -154,6 +157,8 @@ export async function exportHtmlSnapshot(options = {}) {
             if (Number.isFinite(line.sequence)) meta.sequence = line.sequence;
             if (Number.isFinite(line.recordOrdinal)) meta.recordOrdinal = line.recordOrdinal;
             if (Number.isFinite(line.originalBytes)) meta.originalBytes = line.originalBytes;
+            if (line.traceSource) meta.traceSource = line.traceSource;
+            if (Number.isFinite(line.traceNs)) meta.traceNs = line.traceNs;
             return [line.ts, text ?? _rawOf(line), line.isTx, Object.keys(meta).length ? meta : null];
         }
 
@@ -200,6 +205,9 @@ export async function exportHtmlSnapshot(options = {}) {
         const bootstrapJs = `(function () {
     "use strict";
     window.wsSend = function () {};
+    if (typeof rebuildLayout === "function") {
+        rebuildLayout();
+    }
     if (typeof hydratePanesFromJson === "function") {
         hydratePanesFromJson();
     }
@@ -295,6 +303,7 @@ ${paneDataTags}
 <script>${pluginRuntimeJs}</script>
 ${pluginScriptTags}
 <script>${stateJs}</script>
+<script>${windowSpaceJs}</script>
 <script>${themesJs}</script>
 <script>${settingsJs}</script>
 <script>${fontsizeJs}</script>
@@ -311,6 +320,11 @@ ${pluginScriptTags}
 <script>${selectionJs}</script>
 <script>${tsparseJs}</script>
 <script>${importJs}</script>
+<script>${traceDataJs}</script>
+<script>${traceConfigJs}</script>
+<script>${traceTimelineJs}</script>
+<script>${tracePanelsJs}</script>
+<script>${traceJs}</script>
 <script>${bootstrapJs}</script>
 </body>
 </html>`;

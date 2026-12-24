@@ -142,6 +142,9 @@ pub(crate) enum SessionsCommand {
         output: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = ExportFormat::Html)]
         format: ExportFormat,
+        /// Limit for all embedded trace parts, in MB (1,000,000 report characters).
+        #[arg(long, default_value_t = 50.0)]
+        max_trace_mb: f64,
     },
     /// Print or follow the session-wide combined JSONL stream.
     #[command(visible_alias = "tail-combined")]
@@ -543,13 +546,14 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             log_dir,
             output,
             format,
+            max_trace_mb,
         } => {
             let dir = resolve_sessions_dir(&log_dir)?;
             let session = resolve_session(&dir, &session_id)?;
             match format {
                 ExportFormat::Html => {
                     let output = output.unwrap_or_else(|| session.dir.join("session.html"));
-                    export_session_html(&session, output)?;
+                    export_session_html_with_limit(&session, output, max_trace_mb)?;
                 }
                 ExportFormat::Raw => {
                     let output = output.unwrap_or_else(|| session.dir.join("session.raw.log"));
@@ -1928,6 +1932,14 @@ fn manifest_source_files(session: &SessionRecord) -> Result<HashMap<String, Stri
 }
 
 pub(crate) fn export_session_html(session: &SessionRecord, output: PathBuf) -> Result<()> {
+    export_session_html_with_limit(session, output, 50.0)
+}
+
+fn export_session_html_with_limit(
+    session: &SessionRecord,
+    output: PathBuf,
+    max_trace_mb: f64,
+) -> Result<()> {
     // New manifests can reconstruct virtual panes from members. Older manifests
     // lack merge definitions, so retain their materialized source file in HTML.
     let merge_names = manifest_virtual_merge_names(session);
@@ -2006,7 +2018,9 @@ pub(crate) fn export_session_html(session: &SessionRecord, output: PathBuf) -> R
     .with_combined_file(manifest_combined_file(session)?)
     .with_merges(merges)
     .with_plugins(frontend_plugins, pane_plugins, plugin_scripts)
-    .with_markers(markers);
+    .with_markers(markers)
+    .with_trace_dir(session.dir.clone())
+    .with_max_trace_mb(max_trace_mb);
     if let Some(source_levels) = source_levels {
         exporter = exporter.with_source_levels(source_levels);
     }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use clap::Subcommand;
-use embed_log_core::trace_lib::{Gap, GapReason, Metadata, Trace};
+use embed_log_core::trace_lib::{Gap, GapReason, Metadata, Trace, Viewer};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -98,22 +98,44 @@ pub(crate) enum TraceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show events around one event index or relative time.
+    /// Show events around one event index, relative time, or log sequence.
     Around {
         /// Session id, session directory, or .ctf file.
         trace: String,
         /// Event index to centre on.
-        #[arg(long, required_unless_present = "time", conflicts_with = "time")]
+        #[arg(long, required_unless_present_any = ["time", "log_seq"], conflicts_with_all = ["time", "log_seq"])]
         event: Option<u64>,
         /// Time relative to the first event, with a unit (for example 75us).
-        #[arg(long, required_unless_present = "event", conflicts_with = "event")]
+        #[arg(long, required_unless_present_any = ["event", "log_seq"], conflicts_with_all = ["event", "log_seq"])]
         time: Option<String>,
+        /// Session-global sequence of a log line.
+        #[arg(long, required_unless_present_any = ["event", "time"], conflicts_with_all = ["event", "time"])]
+        log_seq: Option<u64>,
         /// Events before the target.
         #[arg(long, default_value_t = 20)]
         before: usize,
         /// Events after the target.
         #[arg(long, default_value_t = 20)]
         after: usize,
+        #[command(flatten)]
+        read: TraceReadArgs,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Map a trace moment and a log line to each other.
+    Link {
+        /// Session id, session directory, or .ctf file.
+        trace: String,
+        /// Session-global sequence of the log line.
+        #[arg(long, required_unless_present_any = ["event", "time"], conflicts_with_all = ["event", "time"])]
+        log_seq: Option<u64>,
+        /// Event index in the trace.
+        #[arg(long, required_unless_present_any = ["log_seq", "time"], conflicts_with_all = ["log_seq", "time"])]
+        event: Option<u64>,
+        /// Time relative to the first event, with a unit (for example 75us).
+        #[arg(long, required_unless_present_any = ["log_seq", "event"], conflicts_with_all = ["log_seq", "event"])]
+        time: Option<String>,
         #[command(flatten)]
         read: TraceReadArgs,
         /// Machine-readable JSON output.
@@ -194,11 +216,29 @@ pub(crate) fn cmd_trace(command: TraceCommand) -> Result<()> {
             trace,
             event,
             time,
+            log_seq,
             before,
             after,
             read,
             json,
-        } => around_trace(&trace, event, time.as_deref(), before, after, &read, json),
+        } => around_trace(
+            &trace,
+            event,
+            time.as_deref(),
+            log_seq,
+            before,
+            after,
+            &read,
+            json,
+        ),
+        TraceCommand::Link {
+            trace,
+            log_seq,
+            event,
+            time,
+            read,
+            json,
+        } => link_trace(&trace, log_seq, event, time.as_deref(), &read, json),
         TraceCommand::Diff { a, b, read, json } => diff_trace(&a, &b, &read, json),
         TraceCommand::Check {
             trace,
@@ -224,6 +264,7 @@ impl TraceCommand {
             | TraceCommand::Blocked { json, .. }
             | TraceCommand::Events { json, .. }
             | TraceCommand::Around { json, .. }
+            | TraceCommand::Link { json, .. }
             | TraceCommand::Diff { json, .. }
             | TraceCommand::Check { json, .. }
             | TraceCommand::Export { json, .. } => *json,
@@ -238,9 +279,25 @@ struct TraceInfo {
     version: u32,
     #[serde(default)]
     gaps: Vec<InfoGap>,
+    #[serde(default)]
+    clocks: Vec<InfoClock>,
+    #[serde(default)]
+    host: Vec<InfoHost>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+struct InfoClock {
+    #[serde(default)]
+    ticks_per_sec: u32,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct InfoHost {
+    trace_ns: u64,
+    host_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
 struct InfoGap {
     offset: u64,
     reason: InfoGapReason,
@@ -272,6 +329,9 @@ struct LoadedTrace {
     metadata: Metadata,
     bytes: Vec<u8>,
     trace: Trace,
+    info: TraceInfo,
+    source: String,
+    session: Option<SessionRecord>,
 }
 
 impl LoadedTrace {
@@ -292,6 +352,244 @@ impl LoadedTrace {
         }
         Ok(output)
     }
+
+    fn viewer(&self) -> Result<Viewer> {
+        let gaps: Vec<Gap> = self.info.gaps.iter().map(|gap| gap.into_gap()).collect();
+        let mut viewer = Viewer::new(self.metadata.clone());
+        viewer
+            .push(&self.bytes, &gaps)
+            .map_err(|error| anyhow::anyhow!("decode trace: {error}"))?;
+        if let Some(ticks) = self
+            .info
+            .clocks
+            .last()
+            .map(|clock| clock.ticks_per_sec)
+            .filter(|ticks| *ticks > 0)
+        {
+            viewer.ticks_per_sec(ticks);
+        }
+        for host in &self.info.host {
+            viewer.clock(host.trace_ns, host.host_ms);
+        }
+        Ok(viewer)
+    }
+
+    fn log_records(&self) -> Result<Option<Vec<LogRecord>>> {
+        let Some(session) = &self.session else {
+            return Ok(None);
+        };
+        let path = session
+            .manifest
+            .get("combined_file")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| session.dir.join("combined.jsonl"));
+        if !path.is_file() {
+            return Ok(Some(Vec::new()));
+        }
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("read combined log {}", path.display()))?;
+        let mut records = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(line).with_context(|| {
+                format!("parse combined log {} line {}", path.display(), index + 1)
+            })?;
+            if value.get("source_kind").and_then(Value::as_str) == Some("merge") {
+                continue;
+            }
+            if let Some(record) = LogRecord::from_value(&value) {
+                records.push(record);
+            }
+        }
+        Ok(Some(records))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LogRecord {
+    sequence: u64,
+    source_id: String,
+    message: String,
+    timestamp_iso: Option<String>,
+    trace_source: Option<String>,
+    trace_time_ns: Option<u64>,
+}
+
+impl LogRecord {
+    fn from_value(value: &Value) -> Option<Self> {
+        let sequence = value.get("sequence")?.as_u64()?;
+        let source_id = value.get("source_id")?.as_str()?.to_string();
+        let message = value.get("message")?.as_str()?.to_string();
+        let timestamp_iso = value
+            .get("timestamp_iso")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let trace = value.get("trace");
+        let trace_source = trace
+            .and_then(|trace| trace.get("source"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let trace_time_ns = trace
+            .and_then(|trace| trace.get("time_ns"))
+            .and_then(Value::as_u64);
+        Some(Self {
+            sequence,
+            source_id,
+            message,
+            timestamp_iso,
+            trace_source,
+            trace_time_ns,
+        })
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "sequence": self.sequence,
+            "source_id": self.source_id,
+            "message": self.message,
+        })
+    }
+
+    fn receive_host_ms(&self) -> Result<f64> {
+        let iso = self.timestamp_iso.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("log sequence {} has no timestamp_iso", self.sequence)
+        })?;
+        let when = chrono::DateTime::parse_from_rfc3339(iso).map_err(|error| {
+            anyhow::anyhow!(
+                "log sequence {} timestamp_iso {iso:?}: {error}",
+                self.sequence
+            )
+        })?;
+        Ok(when.timestamp() as f64 * 1000.0 + when.timestamp_subsec_nanos() as f64 / 1_000_000.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlainMoment {
+    time_ns: u64,
+    uncertainty_ns: u64,
+    outside: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate<'a> {
+    record: &'a LogRecord,
+    moment: u64,
+    exact: bool,
+    uncertainty_ns: u64,
+    outside: bool,
+}
+
+fn parse_viewer_answer(viewer: &Viewer, question: Value) -> Result<Value, String> {
+    let raw = viewer.query(&question.to_string());
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|error| format!("invalid viewer answer: {error}"))?;
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        return Err(error.to_string());
+    }
+    Ok(value)
+}
+
+fn viewer_link_host(viewer: &Viewer, host_ms: f64) -> Result<Option<PlainMoment>, String> {
+    match parse_viewer_answer(viewer, json!({"get": "link", "host_ms": host_ms})) {
+        Ok(value) => Ok(Some(PlainMoment {
+            time_ns: value.get("time").and_then(Value::as_u64).unwrap_or(0),
+            uncertainty_ns: value
+                .get("uncertainty_ns")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            outside: value
+                .get("outside")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })),
+        Err(error) if error.to_lowercase().contains("clock") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn viewer_link_time(viewer: &Viewer, time_ns: u64) -> Result<Option<f64>, String> {
+    match parse_viewer_answer(viewer, json!({"get": "link", "time": time_ns})) {
+        Ok(value) => Ok(value.get("host_ms").and_then(Value::as_f64)),
+        Err(error) if error.to_lowercase().contains("clock") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn plain_moment(viewer: &Viewer, record: &LogRecord) -> Result<Option<PlainMoment>> {
+    let host_ms = record.receive_host_ms()?;
+    viewer_link_host(viewer, host_ms).map_err(|error| anyhow::anyhow!(error))
+}
+
+fn last_event_at_or_before(events: &[Value], time_ns: u64) -> Option<usize> {
+    let mut found = None;
+    for (index, event) in events.iter().enumerate() {
+        let timestamp = event.get("time_ns").and_then(Value::as_u64).unwrap_or(0);
+        if timestamp <= time_ns {
+            found = Some(index);
+        } else {
+            break;
+        }
+    }
+    found
+}
+
+fn find_record(records: &[LogRecord], sequence: u64) -> Result<&LogRecord> {
+    records
+        .iter()
+        .find(|record| record.sequence == sequence)
+        .ok_or_else(|| anyhow::anyhow!("sequence {sequence} does not exist in the session log"))
+}
+
+fn nearest_log<'a>(
+    loaded: &LoadedTrace,
+    viewer: &Viewer,
+    records: &'a [LogRecord],
+    target_ns: u64,
+) -> Result<Option<Candidate<'a>>> {
+    let mut best: Option<(u64, Candidate<'a>)> = None;
+    for record in records {
+        let candidate = if let Some(trace_source) = &record.trace_source {
+            if trace_source != &loaded.source {
+                continue;
+            }
+            let Some(time_ns) = record.trace_time_ns else {
+                continue;
+            };
+            Candidate {
+                record,
+                moment: time_ns,
+                exact: true,
+                uncertainty_ns: 0,
+                outside: false,
+            }
+        } else {
+            let moment = match plain_moment(viewer, record) {
+                Ok(Some(moment)) => moment,
+                Ok(None) => continue,
+                Err(_) => continue,
+            };
+            Candidate {
+                record,
+                moment: moment.time_ns,
+                exact: false,
+                uncertainty_ns: moment.uncertainty_ns,
+                outside: moment.outside,
+            }
+        };
+        let distance = candidate.moment.abs_diff(target_ns);
+        let replace = match &best {
+            None => true,
+            Some((best_distance, _)) => distance < *best_distance,
+        };
+        if replace {
+            best = Some((distance, candidate));
+        }
+    }
+    Ok(best.map(|(_, candidate)| candidate))
 }
 
 fn import_trace(
@@ -417,9 +715,9 @@ fn allocate_session_id(root: &Path) -> String {
     format!("{base}_{}", std::process::id())
 }
 
-fn read_info(path: &Path) -> Result<Vec<Gap>> {
+fn read_info(path: &Path) -> Result<TraceInfo> {
     if !path.is_file() {
-        return Ok(Vec::new());
+        return Ok(TraceInfo::default());
     }
     let bytes = fs::read(path).with_context(|| format!("read trace info {}", path.display()))?;
     let info: TraceInfo = serde_json::from_slice(&bytes)
@@ -431,7 +729,7 @@ fn read_info(path: &Path) -> Result<Vec<Gap>> {
             info.version
         );
     }
-    Ok(info.gaps.into_iter().map(InfoGap::into_gap).collect())
+    Ok(info)
 }
 
 fn read_trace(ctf: &Path, metadata_path: &Path, info: &Path) -> Result<LoadedTrace> {
@@ -442,13 +740,21 @@ fn read_trace(ctf: &Path, metadata_path: &Path, info: &Path) -> Result<LoadedTra
     let metadata = Metadata::parse(metadata_text)
         .map_err(|error| anyhow::anyhow!("metadata {}: {error}", metadata_path.display()))?;
     let bytes = fs::read(ctf).with_context(|| format!("read trace {}", ctf.display()))?;
-    let gaps = read_info(info)?;
+    let info = read_info(info)?;
+    let gaps: Vec<Gap> = info.gaps.iter().map(|gap| gap.into_gap()).collect();
     let trace = Trace::build(&metadata, &bytes, &gaps)
         .map_err(|error| anyhow::anyhow!("decode trace {}: {error}", ctf.display()))?;
     Ok(LoadedTrace {
         metadata,
         bytes,
         trace,
+        info,
+        source: ctf
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_string(),
+        session: None,
     })
 }
 
@@ -632,6 +938,7 @@ fn around_trace(
     trace_arg: &str,
     event: Option<u64>,
     time: Option<&str>,
+    log_seq: Option<u64>,
     before: usize,
     after: usize,
     read: &TraceReadArgs,
@@ -643,8 +950,11 @@ fn around_trace(
         bail!("trace has no events");
     }
     let first_ns = events[0]["time_ns"].as_u64().unwrap_or(0);
-    let target = match (event, time) {
-        (Some(index), None) => {
+    let mut log_line: Option<Value> = None;
+    let mut uncertainty_ns: Option<u64> = None;
+    let mut outside = false;
+    let target = match (event, time, log_seq) {
+        (Some(index), None, None) => {
             let index = usize::try_from(index).context("event index is too large")?;
             if index >= events.len() {
                 bail!(
@@ -654,24 +964,47 @@ fn around_trace(
             }
             index
         }
-        (None, Some(time)) => {
+        (None, Some(time), None) => {
             let relative_ns = parse_relative_ns(time)?;
             let target_ns = first_ns.saturating_add(relative_ns);
-            let mut found = None;
-            for (index, value) in events.iter().enumerate() {
-                let ts = value["time_ns"].as_u64().unwrap_or(0);
-                if ts <= target_ns {
-                    found = Some(index);
-                } else {
-                    break;
-                }
-            }
-            match found {
+            match last_event_at_or_before(&events, target_ns) {
                 Some(index) => index,
                 None => bail!("no event at or before {time}"),
             }
         }
-        _ => unreachable!("clap requires exactly one of --event or --time"),
+        (None, None, Some(sequence)) => {
+            let viewer = loaded.viewer()?;
+            let records = loaded.log_records()?;
+            let record = match records.as_deref() {
+                Some(records) => find_record(records, sequence)?,
+                None => bail!("session has no log for sequence {sequence}"),
+            };
+            let moment = if let Some(trace_source) = &record.trace_source {
+                if trace_source != &loaded.source {
+                    bail!(
+                        "log sequence {sequence} belongs to trace {trace_source}, not {}",
+                        loaded.source
+                    );
+                }
+                let trace_time = record
+                    .trace_time_ns
+                    .ok_or_else(|| anyhow::anyhow!("log sequence {sequence} has no trace time"))?;
+                uncertainty_ns = Some(0);
+                trace_time
+            } else {
+                let moment = plain_moment(&viewer, record)?
+                    .ok_or_else(|| anyhow::anyhow!("no clock pair is known (clock)"))?;
+                uncertainty_ns = Some(moment.uncertainty_ns);
+                outside = moment.outside;
+                moment.time_ns
+            };
+            log_line = Some(record.json());
+            match last_event_at_or_before(&events, moment) {
+                Some(index) => index,
+                None => bail!("no event at or before log sequence {sequence}"),
+            }
+        }
+        _ => unreachable!("clap requires exactly one of --event, --time or --log-seq"),
     };
     let start = target.saturating_sub(before);
     let end = target
@@ -680,17 +1013,187 @@ fn around_trace(
         .min(events.len());
     let selected: Vec<&Value> = events[start..end].iter().collect();
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "total": events.len(),
-                "events": selected,
-            }))?
-        );
+        let mut output = json!({
+            "total": events.len(),
+            "events": selected,
+        });
+        if let Some(log) = log_line {
+            output["log"] = log;
+            output["uncertainty_ns"] = json!(uncertainty_ns.unwrap_or(0));
+            if outside {
+                output["outside"] = Value::Bool(true);
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
-    print_events_text_around(&selected, first_ns, selected.len() as u64, target - start);
+    if let Some(log) = log_line {
+        let log_text = format!(
+            "log seq={} {} | {}",
+            log["sequence"], log["source_id"], log["message"]
+        );
+        print_around_with_log(
+            &log_text,
+            &selected,
+            first_ns,
+            selected.len() as u64,
+            target - start,
+        );
+    } else {
+        print_events_text_around(&selected, first_ns, selected.len() as u64, target - start);
+    }
     Ok(())
+}
+
+fn link_trace(
+    trace_arg: &str,
+    log_seq: Option<u64>,
+    event: Option<u64>,
+    time: Option<&str>,
+    read: &TraceReadArgs,
+    json_output: bool,
+) -> Result<()> {
+    let loaded = load_trace(trace_arg, read)?;
+    let events = loaded.events()?;
+    if events.is_empty() {
+        bail!("trace has no events");
+    }
+    let viewer = loaded.viewer()?;
+    let records = loaded.log_records()?;
+    let first_ns = events[0]["time_ns"].as_u64().unwrap_or(0);
+    let answer = if let Some(sequence) = log_seq {
+        let record = match records.as_deref() {
+            Some(records) => find_record(records, sequence)?,
+            None => bail!("session has no log for sequence {sequence}"),
+        };
+        if let Some(trace_source) = &record.trace_source {
+            if trace_source != &loaded.source {
+                bail!(
+                    "log sequence {sequence} belongs to trace {trace_source}, not {}",
+                    loaded.source
+                );
+            }
+            let time_ns = record
+                .trace_time_ns
+                .ok_or_else(|| anyhow::anyhow!("log sequence {sequence} has no trace time"))?;
+            let event = last_event_at_or_before(&events, time_ns)
+                .ok_or_else(|| anyhow::anyhow!("no event at or before trace time {time_ns}"))?;
+            let host_ms =
+                viewer_link_time(&viewer, time_ns).map_err(|error| anyhow::anyhow!(error))?;
+            json!({
+                "time_ns": time_ns,
+                "event": event,
+                "host_ms": host_ms,
+                "uncertainty_ns": 0,
+                "exact": true,
+                "log": record.json(),
+            })
+        } else {
+            let moment = plain_moment(&viewer, record)?
+                .ok_or_else(|| anyhow::anyhow!("no clock pair is known (clock)"))?;
+            let event = last_event_at_or_before(&events, moment.time_ns)
+                .ok_or_else(|| anyhow::anyhow!("no event at or before log sequence {sequence}"))?;
+            let host_ms = viewer_link_time(&viewer, moment.time_ns)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            let mut output = json!({
+                "time_ns": moment.time_ns,
+                "event": event,
+                "host_ms": host_ms,
+                "uncertainty_ns": moment.uncertainty_ns,
+                "exact": false,
+                "log": record.json(),
+            });
+            if moment.outside {
+                output["outside"] = Value::Bool(true);
+            }
+            output
+        }
+    } else {
+        let (time_ns, event) = match (event, time) {
+            (Some(index), None) => {
+                let index = usize::try_from(index).context("event index is too large")?;
+                if index >= events.len() {
+                    bail!(
+                        "event {index} does not exist; the trace has {} events",
+                        events.len()
+                    );
+                }
+                (events[index]["time_ns"].as_u64().unwrap_or(0), index)
+            }
+            (None, Some(time)) => {
+                let relative_ns = parse_relative_ns(time)?;
+                let time_ns = first_ns.saturating_add(relative_ns);
+                let index = last_event_at_or_before(&events, time_ns)
+                    .ok_or_else(|| anyhow::anyhow!("no event at or before {time}"))?;
+                (time_ns, index)
+            }
+            _ => unreachable!("clap requires exactly one of --log-seq, --event or --time"),
+        };
+        let candidate = match records.as_deref() {
+            Some(records) => nearest_log(&loaded, &viewer, records, time_ns)?,
+            None => None,
+        };
+        let host_ms = viewer_link_time(&viewer, time_ns).map_err(|error| anyhow::anyhow!(error))?;
+        let mut output = json!({
+            "time_ns": time_ns,
+            "event": event,
+            "host_ms": host_ms,
+            "uncertainty_ns": Value::Null,
+            "exact": false,
+            "log": Value::Null,
+        });
+        if let Some(candidate) = candidate {
+            output["uncertainty_ns"] = json!(candidate.uncertainty_ns);
+            output["exact"] = json!(candidate.exact);
+            output["log"] = candidate.record.json();
+            if candidate.outside {
+                output["outside"] = Value::Bool(true);
+            }
+        }
+        output
+    };
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&answer)?);
+    } else {
+        print_link_text(&answer);
+    }
+    Ok(())
+}
+
+fn print_link_text(answer: &Value) {
+    let time_ns = answer.get("time_ns").and_then(Value::as_u64).unwrap_or(0);
+    let event = answer.get("event").and_then(Value::as_u64).unwrap_or(0);
+    let host = match answer.get("host_ms").and_then(Value::as_f64) {
+        Some(host) => format!("{host:.3}"),
+        None => "-".to_string(),
+    };
+    let uncertainty = match answer.get("uncertainty_ns").and_then(Value::as_u64) {
+        Some(value) => value.to_string(),
+        None => "-".to_string(),
+    };
+    let exact = answer
+        .get("exact")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut lines = vec![
+        format!("time: {}", format_relative_time(time_ns)),
+        format!("event: {event}"),
+        format!("host_ms: {host}"),
+        format!("uncertainty_ns: {uncertainty}"),
+        format!("exact: {exact}"),
+    ];
+    if let Some(log) = answer.get("log").and_then(Value::as_object) {
+        lines.push(format!(
+            "log seq={} {} | {}",
+            log.get("sequence").and_then(Value::as_u64).unwrap_or(0),
+            log.get("source_id").and_then(Value::as_str).unwrap_or("?"),
+            log.get("message").and_then(Value::as_str).unwrap_or(""),
+        ));
+    }
+    if answer.get("outside").and_then(Value::as_bool) == Some(true) {
+        lines.push("outside: true".to_string());
+    }
+    print_bounded(lines, "lines");
 }
 
 fn diff_trace(a: &str, b: &str, read: &TraceReadArgs, json_output: bool) -> Result<()> {
@@ -950,13 +1453,35 @@ fn print_events_text_around(events: &[&Value], first_ns: u64, omitted_after: u64
     }
 }
 
+fn print_around_with_log(
+    log_text: &str,
+    events: &[&Value],
+    first_ns: u64,
+    omitted_after: u64,
+    center: usize,
+) {
+    println!("{log_text}");
+    for line in render_events_text_limited(events, first_ns, omitted_after, Some(center), 98) {
+        println!("{line}");
+    }
+}
+
 fn render_events_text(
     events: &[&Value],
     first_ns: u64,
     omitted_after: u64,
     center: Option<usize>,
 ) -> Vec<String> {
-    let cap = 99usize;
+    render_events_text_limited(events, first_ns, omitted_after, center, 99)
+}
+
+fn render_events_text_limited(
+    events: &[&Value],
+    first_ns: u64,
+    omitted_after: u64,
+    center: Option<usize>,
+    cap: usize,
+) -> Vec<String> {
     let printed = events.len().min(cap);
     let mut lines = Vec::new();
     if events.len() <= cap {
@@ -1179,7 +1704,15 @@ fn load_session_trace(session: &SessionRecord, source: Option<&str>) -> Result<L
         Some(name) => session.dir.join(name),
         None => ctf.with_extension("trace.json"),
     };
-    read_trace(&ctf, &metadata, &info)
+    let source = entry
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut loaded = read_trace(&ctf, &metadata, &info)?;
+    loaded.source = source;
+    loaded.session = Some(session.clone());
+    Ok(loaded)
 }
 
 fn print_summary_text(trace: &Trace) {

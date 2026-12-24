@@ -260,6 +260,8 @@ async function _handleConfigMessage(msg) {
     window.__embedLogUpdateTimestampModeUi?.();
 
     window.__embedLogSession = msg.session || null;
+    window.__embedLogTimelines = Array.isArray(msg.timelines) ? msg.timelines : [];
+    window.__embedLogTracePrepare?.();
     const paneLabels = msg.pane_labels && typeof msg.pane_labels === "object" ? msg.pane_labels : {};
     window.__embedLogPaneKinds = msg.pane_kinds && typeof msg.pane_kinds === "object" ? msg.pane_kinds : {};
     window.__embedLogPaneCommands = msg.pane_commands && typeof msg.pane_commands === "object" ? msg.pane_commands : {};
@@ -277,7 +279,11 @@ async function _handleConfigMessage(msg) {
 
     if (TABS.length === 0 && msg.tabs && msg.tabs.length > 0) {
         msg.tabs.forEach(tab =>
-            createTabWithPanes(tab.label, tab.panes, { switchTo: false, paneLabels: tab.pane_labels || paneLabels })
+            createTabWithPanes(tab.label, tab.panes, {
+                switchTo: false,
+                paneLabels: tab.pane_labels || paneLabels,
+                rows: Array.isArray(tab.rows) && tab.rows.length ? tab.rows : null,
+            })
         );
         switchTab(0);
         window.__embedLogApplySavedLayout?.();
@@ -292,9 +298,11 @@ async function _handleConfigMessage(msg) {
         });
         window.applyMarkers?.();
         window.__embedLogOnMarkers?.();
+        window.dispatchEvent(new CustomEvent('embed-log:markers-changed'));
     }
     // Allow rendering immediately — plugins will catch up asynchronously.
     configReady = true;
+    window.dispatchEvent(new CustomEvent('embed-log:session-changed', { detail: { kind: 'config', session: window.__embedLogSession } }));
     if (pendingLogMessages.length > 0 && !pendingLogFlush) {
         pendingLogFlush = true;
         requestAnimationFrame(flushLogMessages);
@@ -385,6 +393,7 @@ function wsConnect() {
             window.__embedLogSession = msg.session || null;
             window.__embedLogSetSession?.(msg.session || null);
             window.__embedLogSchedulePersist?.();
+            window.dispatchEvent(new CustomEvent('embed-log:session-changed', { detail: { kind: 'rotated', session: window.__embedLogSession } }));
             return;
         }
 
@@ -397,6 +406,7 @@ function wsConnect() {
             });
             window.applyMarkers?.();
             window.__embedLogOnMarkers?.();
+            window.dispatchEvent(new CustomEvent('embed-log:markers-changed'));
             return;
         }
 
@@ -418,10 +428,15 @@ function wsConnect() {
             return;
         }
 
+        if (msg.type === "trace") {
+            window.dispatchEvent(new CustomEvent('embed-log:trace-progress', { detail: msg }));
+            return;
+        }
+
         if (msg.type !== "rx" && msg.type !== "tx") return;
 
         const { type, data, timestamp, timestamp_iso, timestamp_num, source_id,
-                absTs, absNum, relTs, relNum, line_idx, sequence, session_id, level, message } = msg;
+                absTs, absNum, relTs, relNum, line_idx, sequence, session_id, level, message, trace } = msg;
         if (!source_id) return;
         if (Number.isFinite(sequence) && (!session_id || session_id === currentSessionId)) {
             // Sequences are contiguous. If the first record after a reconnect starts past
@@ -460,6 +475,9 @@ function wsConnect() {
             originalBytes: utf8ByteLength(typeof message === "string" ? message : text),
             ...(Number.isFinite(sequence) ? { sequence } : { recordOrdinal: nextRecordOrdinal++ }),
             ...(typeof level === "string" && level ? { level } : {}),
+            ...(trace && typeof trace === 'object' && typeof trace.source === 'string' && trace.source
+                && Number.isFinite(Number(trace.time_ns))
+                ? { traceSource: trace.source, traceNs: Number(trace.time_ns) } : {}),
         };
         destinations.forEach(({ paneId, virtual }) => enqueueLogMessage({
             paneId,

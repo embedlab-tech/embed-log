@@ -55,3 +55,12 @@ def cli(embed_log, tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     return Cli(embed_log, home)
+
+
+@pytest.fixture(scope="session")
+def viewer():
+    """viewer(files, ticks=0, pushes=()) opens a trace in the native library; files as story.save returns them."""
+    from viewer import Library
+    subprocess.run(["cargo", "build", "--locked", "-q", "--release", "-p", "embed-log-trace", "--example", "viewer"],
+                   cwd=ROOT, check=True)
+    return lambda *a, **k: Library(ROOT / "target/release/examples/viewer", *a, **k)

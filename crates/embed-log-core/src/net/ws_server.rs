@@ -19,6 +19,7 @@ use crate::frontend_assets::FrontendAssets;
 use crate::net::control_ws::{control_ws_handler, SourceInfo};
 use crate::session::SessionManager;
 use crate::sources::TxCommand;
+use crate::trace_api::{api_trace_list_handler, api_trace_question_handler, TraceHub};
 
 /// Callback type for session export requests.
 pub type ExportCallback = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
@@ -157,6 +158,10 @@ pub struct ServerState {
     pub watch_counter: Arc<AtomicU64>,
     /// Whether the /api/v1/control WebSocket endpoint is enabled.
     pub control_api: bool,
+    /// Viewers for live traces and a few cached old ones.
+    pub trace_hub: Arc<TraceHub>,
+    /// Live trace capture state, locked when taking a file snapshot for a live question.
+    pub trace_manager: Option<Arc<Mutex<crate::trace_live::TraceManager>>>,
 }
 
 /// Start the axum HTTP + WebSocket server.
@@ -207,6 +212,14 @@ pub async fn start_server(
         )
         .route("/api/sessions", axum::routing::get(api_sessions_handler))
         .route("/api/stats", axum::routing::get(api_stats_handler))
+        .route(
+            "/api/v1/trace/{session}",
+            axum::routing::get(api_trace_list_handler),
+        )
+        .route(
+            "/api/v1/trace/{session}/{source}/{question}",
+            axum::routing::get(api_trace_question_handler),
+        )
         .route(
             "/sessions/{session_id}/{filename}",
             axum::routing::get(session_file_handler),
@@ -1107,11 +1120,14 @@ mod tests {
 
     fn test_state(dir: PathBuf) -> (ServerState, broadcast::Receiver<String>) {
         let (broadcast_tx, rx) = broadcast::channel::<String>(16);
+        let trace_hub = Arc::new(TraceHub::new(broadcast_tx.clone()));
         let manager = test_manager(dir.clone());
         let state = ServerState {
             config_msg: Arc::new(Mutex::new(json!({ "type": "config" }).to_string())),
             commit_lock: Arc::new(Mutex::new(())),
             broadcast_tx,
+            trace_hub,
+            trace_manager: None,
             replay: Arc::new(Mutex::new(VecDeque::new())),
             on_export: Some(Arc::new(|| Ok("/tmp/session.html".to_string()))),
             on_rotate: None,

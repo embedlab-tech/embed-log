@@ -8,6 +8,7 @@ use super::traits::LogSource;
 use crate::config::models::ParserConfig;
 use crate::models::LogEntry;
 use crate::parsers::create_parser;
+use crate::trace_live::TraceLine;
 
 /// Watches a file for new content and emits lines as [`LogEntry`].
 ///
@@ -98,8 +99,14 @@ impl LogSource for FileSource {
                 _ = poll.tick() => {}
             }
 
-            let mut lines = if let Some(trace) = &self.trace {
-                trace.lock().unwrap().tick(&self.name)
+            let mut lines: Vec<TraceLine> = if let Some(trace) = &self.trace {
+                trace
+                    .lock()
+                    .unwrap()
+                    .tick_async(&self.name)
+                    .into_iter()
+                    .map(TraceLine::plain)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -116,9 +123,9 @@ impl LogSource for FileSource {
                     offset += n as u64;
 
                     if let Some(trace) = &self.trace {
-                        lines.extend(trace.lock().unwrap().feed(&self.name, &buf[..n]));
+                        lines.extend(trace.lock().unwrap().feed_lines(&self.name, &buf[..n]));
                     } else {
-                        lines.extend(parser.feed(&buf[..n]));
+                        lines.extend(parser.feed(&buf[..n]).into_iter().map(TraceLine::plain));
                     }
                 } else if new_len < offset {
                     // File was truncated — reset.
@@ -127,11 +134,14 @@ impl LogSource for FileSource {
                 }
             }
             for line in lines {
-                let trimmed = line.trim_end();
+                let trimmed = line.message.trim_end();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
+                let mut entry = LogEntry::new(Local::now(), self.name.clone(), trimmed.to_string());
+                if let Some(meta) = line.meta {
+                    entry = entry.with_meta(meta);
+                }
                 if tx.send(entry).await.is_err() {
                     return Ok(());
                 }

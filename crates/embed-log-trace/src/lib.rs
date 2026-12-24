@@ -7,6 +7,7 @@ mod analysis;
 mod frame;
 mod metadata;
 mod swo;
+mod viewer;
 
 pub use analysis::{
     Blocked, BlockedReason, Change, Interval, MarkKind, RuleError, RuleResult, Span, SpanStats,
@@ -15,3 +16,4 @@ pub use analysis::{
 pub use frame::{FrameDecoder, Gap, GapReason, Info, Item};
 pub use metadata::{DecodeError, Event, Metadata, MetadataError, Value};
 pub use swo::SwoFilter;
+pub use viewer::Viewer;

@@ -169,6 +169,7 @@ fn quick_run_config(
         config.tabs.push(TabConfig {
             label,
             panes: vec![PaneConfig::Simple(source.name.clone())],
+            rows: Vec::new(),
         });
     }
     Ok(config)

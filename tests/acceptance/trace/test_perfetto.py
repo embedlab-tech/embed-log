@@ -1,4 +1,4 @@
-"""The Perfetto export loses nothing."""
+"""The Perfetto export loses nothing (task A8)."""
 import json
 
 import pytest

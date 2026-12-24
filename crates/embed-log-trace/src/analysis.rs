@@ -354,10 +354,9 @@ impl Trace {
                         let q = if *stat == Stat::P50 { 50 } else { 99 };
                         let mut sorted = evidence;
                         sorted.sort_unstable();
-                        // Nearest-rank, the same rule as `SpanStats`.
-                        let rank = (sorted.len() as u64 * q).div_ceil(100) as usize - 1;
+                        let rank = nearest_rank_index(sorted.len(), q);
                         sorted
-                            .get(rank.min(sorted.len() - 1))
+                            .get(rank)
                             .map(|(length, event)| (*length as f64, Some(*event)))
                     }
                 }
@@ -577,41 +576,79 @@ fn unknown_reason(metric: &Metric) -> String {
 
 /// What a thread is doing right now, with the reason a block would report.
 #[derive(Debug, Default)]
-struct Thread {
-    state: State,
+pub(crate) struct Thread {
+    pub(crate) state: State,
     /// Start of the current state; the interval is closed when the state changes.
-    start: u64,
-    event: Option<u64>,
-    reason: Option<String>,
-    object: Option<u32>,
+    pub(crate) start: u64,
+    pub(crate) event: Option<u64>,
+    pub(crate) reason: Option<u32>,
+    pub(crate) object: Option<u32>,
+    pub(crate) priority: Option<i32>,
     /// `thread_sched_pend` since the thread was switched in.
     pend: bool,
     /// A sleep announced since the thread was switched in.
     slept: bool,
     ended: bool,
     /// For a mutex block: the thread that held it when this block began.
-    holder: Option<u32>,
+    pub(crate) holder: Option<u32>,
 }
 
-/// A closed `Blocked` interval, kept so the blocked report can say who ran during the longest
-/// wait and which thread held the mutex when it began.
-#[derive(Debug, Clone)]
-struct BlockedRecord {
-    thread: u32,
-    reason: Option<String>,
-    object: Option<u32>,
-    start: u64,
-    end: u64,
-    event: Option<u64>,
-    holder: Option<u32>,
+/// A closed interval, compact enough for ten million events: its strings are interned ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawInterval {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    /// The event that started the state; `u64::MAX` when there is none.
+    pub(crate) event: u64,
+    pub(crate) state: State,
+    /// Reason id from `reasons`, 0 when it has none.
+    pub(crate) reason: u32,
+    /// Object address; `NO_ID` when there is none.
+    pub(crate) object: u32,
+    /// Holder thread id; `NO_ID` when there is none.
+    pub(crate) holder: u32,
 }
 
-/// Blocked records grouped by thread, reason and object.
-type Waits<'a> = BTreeMap<(u32, Option<String>, Option<u32>), Vec<&'a BlockedRecord>>;
+pub(crate) const NO_ID: u32 = u32::MAX;
+
+impl Thread {
+    /// The interval of the current state, closed at `end`, if it has a length.
+    pub(crate) fn raw_until(&self, end: u64) -> Option<RawInterval> {
+        (self.start < end).then(|| RawInterval {
+            start: self.start,
+            end,
+            state: self.state,
+            reason: if self.state == State::Blocked {
+                self.reason.unwrap_or(0)
+            } else {
+                0
+            },
+            object: if self.state == State::Blocked {
+                self.object.unwrap_or(NO_ID)
+            } else {
+                NO_ID
+            },
+            event: self.event.unwrap_or(u64::MAX),
+            holder: self.holder.unwrap_or(NO_ID),
+        })
+    }
+}
+
+impl RawInterval {
+    pub(crate) fn event(&self) -> Option<u64> {
+        (self.event != u64::MAX).then_some(self.event)
+    }
+    pub(crate) fn object(&self) -> Option<u32> {
+        (self.object != NO_ID).then_some(self.object)
+    }
+    pub(crate) fn holder(&self) -> Option<u32> {
+        (self.holder != NO_ID).then_some(self.holder)
+    }
+}
 
 /// Where a span lives: a thread, the ISR lane, or nowhere (after a gap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum SpanCtx {
+pub(crate) enum SpanCtx {
     Free,
     Thread(u32),
     Isr,
@@ -619,65 +656,67 @@ enum SpanCtx {
 
 /// A span still waiting for its `E:`.
 #[derive(Debug)]
-struct OpenSpan {
-    label: String,
-    context: SpanCtx,
-    start: u64,
-    event: u64,
+pub(crate) struct OpenSpan {
+    pub(crate) label: u32,
+    slot: usize,
 }
 
-/// A span between `B:` and `E:`; its context is a name only once the whole trace is read, because
-/// a thread is shown under the name it ends up with.
-#[derive(Debug)]
-struct ClosedSpan {
-    label: String,
-    context: SpanCtx,
-    start: u64,
-    end: u64,
-    event: u64,
+/// A completed span between `B:` and `E:`; its context is a name only once the trace is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawSpan {
+    pub(crate) label: u32,
+    pub(crate) context: SpanCtx,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) event: u64,
+}
+
+/// A span slot reserved at `B:` and filled with its end at `E:`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SpanSlot {
+    pub(crate) span: RawSpan,
+    pub(crate) closed: bool,
 }
 
 /// A `V:` or `I:` mark, with the same late context as a span.
-#[derive(Debug)]
-struct Mark {
-    label: String,
-    context: SpanCtx,
-    kind: MarkKind,
-    start: u64,
-    event: u64,
-    value: i32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawMark {
+    pub(crate) label: u32,
+    pub(crate) context: SpanCtx,
+    pub(crate) kind: MarkKind,
+    pub(crate) start: u64,
+    pub(crate) event: u64,
+    pub(crate) value: i32,
 }
 
-#[derive(Debug, Default)]
-struct SpanAgg {
-    count: u64,
-    incomplete: u64,
-    /// Lengths of complete spans.
-    lengths: Vec<u64>,
-    /// (length, start event) of complete spans.
-    worst: Vec<(u64, u64)>,
-}
+/// Blocked intervals grouped by thread, reason and object.
+type Waits = BTreeMap<(u32, u32, Option<u32>), Vec<RawInterval>>;
 
 #[derive(Debug, Default)]
-struct Analysis {
-    threads: BTreeMap<u32, Thread>,
-    intervals: BTreeMap<u32, Vec<Interval>>,
+pub(crate) struct Analysis {
+    pub(crate) threads: BTreeMap<u32, Thread>,
+    pub(crate) intervals: BTreeMap<u32, Vec<RawInterval>>,
     /// Last name seen per thread id.
-    names: BTreeMap<u32, String>,
-    first: Option<u64>,
-    last: Option<u64>,
-    events: u64,
-    gaps: u64,
-    drops: u64,
+    pub(crate) names: BTreeMap<u32, String>,
+    pub(crate) first: Option<u64>,
+    pub(crate) last: Option<u64>,
+    pub(crate) events: u64,
+    pub(crate) gaps: u64,
+    pub(crate) drops: u64,
     /// Thread on the CPU, if known.
     current: Option<u32>,
-    isr_depth: u32,
-    isr_start: u64,
-    isr: Vec<(u64, u64)>,
-    open: BTreeMap<SpanCtx, Vec<OpenSpan>>,
-    spans: Vec<ClosedSpan>,
-    values: Vec<Mark>,
-    stats: BTreeMap<String, SpanAgg>,
+    pub(crate) isr_depth: u32,
+    pub(crate) isr_start: u64,
+    pub(crate) isr: Vec<(u64, u64)>,
+    pub(crate) open: BTreeMap<SpanCtx, Vec<OpenSpan>>,
+    /// One span slot per context in start order, reserved at `B:` and closed at `E:`.
+    pub(crate) span_slots: BTreeMap<SpanCtx, Vec<SpanSlot>>,
+    pub(crate) values: Vec<RawMark>,
+    pub(crate) labels: Vec<String>,
+    label_ids: HashMap<String, u32>,
+    pub(crate) reasons: Vec<String>,
+    reason_ids: HashMap<String, u32>,
+    pub(crate) incomplete: HashMap<u32, u64>,
     /// Which thread holds which mutex, by object address, with how deeply it has locked it.
     mutex_holders: HashMap<u32, (u32, u32)>,
     /// Per mutex, the threads blocked on it in the order they blocked; the order `k_mutex_unlock`
@@ -688,8 +727,6 @@ struct Analysis {
     /// `(thread, mutex)` a thread was given inside another thread's `k_mutex_unlock`: the
     /// `mutex_lock_exit` that completes its own lock must not deepen the hold it was handed.
     handed_off: HashSet<(u32, u32)>,
-    /// Every closed blocked interval, in stream order.
-    blocked_records: Vec<BlockedRecord>,
 }
 
 fn field_u32(ev: &Event, key: &str) -> Option<u32> {
@@ -757,6 +794,35 @@ fn blocking(name: &str) -> Option<(&str, &'static str)> {
     })
 }
 
+/// The zero-based nearest-rank position of percentile `q` among `len` sorted values.
+pub(crate) fn nearest_rank_index(len: usize, q: u64) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let rank = (len as u64 * q).div_ceil(100);
+    usize::try_from(rank.saturating_sub(1))
+        .unwrap_or(0)
+        .min(len - 1)
+}
+
+/// The nearest-rank percentile `q` of sorted lengths.
+pub(crate) fn nearest_rank(lengths: &[u64], q: u64) -> u64 {
+    if lengths.is_empty() {
+        return 0;
+    }
+    lengths[nearest_rank_index(lengths.len(), q)]
+}
+
+/// Orders spans longest first, then by start event, and returns the start events of the worst five.
+pub(crate) fn worst_five<T>(
+    items: &mut [T],
+    length: impl Fn(&T) -> u64,
+    event: impl Fn(&T) -> u64,
+) -> Vec<u64> {
+    items.sort_unstable_by(|a, b| length(b).cmp(&length(a)).then(event(a).cmp(&event(b))));
+    items.iter().take(5).map(event).collect()
+}
+
 /// ns of [start, end) that fall inside the (merged, sorted, non-overlapping) ISR intervals.
 fn isr_overlap(isr: &[(u64, u64)], start: u64, end: u64) -> u64 {
     // Sorted by start: skip everything that ended before `start`, stop at the first one that starts
@@ -770,6 +836,65 @@ fn isr_overlap(isr: &[(u64, u64)], start: u64, end: u64) -> u64 {
 }
 
 impl Analysis {
+    fn intern_label(&mut self, label: &str) -> u32 {
+        match self.label_ids.get(label) {
+            Some(&id) => id,
+            None => {
+                let id = self.labels.len() as u32;
+                self.labels.push(label.to_owned());
+                self.label_ids.insert(label.to_owned(), id);
+                id
+            }
+        }
+    }
+
+    fn intern_reason(&mut self, reason: &str) -> u32 {
+        match self.reason_ids.get(reason) {
+            Some(&id) => id,
+            None => {
+                let id = self.reasons.len() as u32 + 1;
+                self.reasons.push(reason.to_owned());
+                self.reason_ids.insert(reason.to_owned(), id);
+                id
+            }
+        }
+    }
+
+    fn mutex_reason(&self) -> Option<u32> {
+        self.reason_ids.get("mutex").copied()
+    }
+
+    pub(crate) fn reason_str(&self, id: u32) -> Option<&str> {
+        if id == 0 {
+            None
+        } else {
+            self.reasons.get((id - 1) as usize).map(String::as_str)
+        }
+    }
+
+    pub(crate) fn label_str(&self, id: u32) -> Option<&str> {
+        self.labels.get(id as usize).map(String::as_str)
+    }
+
+    /// The shown name of every thread id, after last names and duplicate renames.
+    pub(crate) fn shown_names(&self) -> HashMap<u32, String> {
+        let mut repeats: HashMap<String, usize> = HashMap::new();
+        for name in self.names.values() {
+            *repeats.entry(name.clone()).or_default() += 1;
+        }
+        self.threads
+            .keys()
+            .map(|id| {
+                let shown = match self.names.get(id) {
+                    Some(name) if repeats[name] > 1 => format!("{name}@0x{id:x}"),
+                    Some(name) => name.clone(),
+                    None => format!("0x{id:x}"),
+                };
+                (*id, shown)
+            })
+            .collect()
+    }
+
     fn thread(&mut self, id: u32) -> &mut Thread {
         let start = self.first.unwrap_or(0);
         self.threads.entry(id).or_insert_with(|| Thread {
@@ -784,9 +909,10 @@ impl Analysis {
         let Some(before) = self.threads.get(&id) else {
             return;
         };
+        let mutex = self.mutex_reason();
         // The mutex this thread waits for, once its `*_blocking` event has named it.
         let waiting = |th: &Thread| {
-            (th.reason.as_deref() == Some("mutex"))
+            (th.reason.is_some() && th.reason == mutex)
                 .then_some(th.object)
                 .flatten()
         };
@@ -807,33 +933,7 @@ impl Analysis {
         if th.state == state {
             return;
         }
-        if th.state == State::Blocked && th.start < t {
-            self.blocked_records.push(BlockedRecord {
-                thread: id,
-                reason: th.reason.clone(),
-                object: th.object,
-                start: th.start,
-                end: t,
-                event: th.event,
-                holder: th.holder,
-            });
-        }
-        let pending = (th.start < t).then(|| Interval {
-            start: th.start,
-            end: t,
-            state: th.state,
-            reason: if th.state == State::Blocked {
-                th.reason.clone()
-            } else {
-                None
-            },
-            object: if th.state == State::Blocked {
-                th.object
-            } else {
-                None
-            },
-            event: th.event,
-        });
+        let pending = th.raw_until(t);
         th.state = state;
         th.start = t;
         th.event = event;
@@ -895,9 +995,11 @@ impl Analysis {
         if owner == waiter {
             return;
         }
+        let mutex = self.mutex_reason();
         let waiting = self.threads.get(&waiter).is_some_and(|th| {
             th.state == State::Blocked
-                && th.reason.as_deref() == Some("mutex")
+                && th.reason.is_some()
+                && th.reason == mutex
                 && th.object == Some(object)
         });
         // Only the last unlock lets go of the mutex, and so hands it to a waiter.
@@ -912,7 +1014,7 @@ impl Analysis {
 
     /// Nothing continues across a gap: every state, the ISR lane, open spans and the reasons
     /// collected so far end here; what follows starts unknown.
-    fn gap(&mut self, gap: &Gap) {
+    pub(crate) fn gap(&mut self, gap: &Gap) {
         self.gaps += 1;
         self.drops += u64::from(gap.events.unwrap_or(0));
         // Who held what before the gap is not known after it.
@@ -936,12 +1038,12 @@ impl Analysis {
         }
         for (_, stack) in std::mem::take(&mut self.open) {
             for span in stack {
-                self.stats.entry(span.label).or_default().incomplete += 1;
+                *self.incomplete.entry(span.label).or_default() += 1;
             }
         }
     }
 
-    fn event(&mut self, ev: &Event) {
+    pub(crate) fn event(&mut self, ev: &Event) {
         let t = ev.timestamp_ns;
         self.first.get_or_insert(t);
         self.last = Some(t);
@@ -1089,6 +1191,16 @@ impl Analysis {
                     }
                 }
             }
+            "thread_priority_set" => {
+                if let (Some(id), Some(prio)) = (
+                    tid,
+                    field_i32(ev, "prio").or_else(|| field_i32(ev, "priority")),
+                ) {
+                    if let Some(th) = self.threads.get_mut(&id) {
+                        th.priority = Some(prio);
+                    }
+                }
+            }
             "named_event" => self.mark(ev, n, t),
             "mutex_lock_exit" => {
                 // A successful lock gives the mutex to the thread that was running: the same thread
@@ -1174,8 +1286,9 @@ impl Analysis {
                             .is_some_and(|th| th.state == State::Running)
                     });
                     if let Some(id) = running {
+                        let rid = self.intern_reason(reason);
                         if let Some(th) = self.threads.get_mut(&id) {
-                            th.reason = Some(reason.to_owned());
+                            th.reason = Some(rid);
                             th.object = field_u32(ev, field);
                         }
                     }
@@ -1206,46 +1319,59 @@ impl Analysis {
         // The context stays a thread id until the end: a thread is shown under the name it ends up
         // with, which a mark written before a `thread_name_set` must not pre-empt.
         match kind {
-            "B" => self.open.entry(ctx).or_default().push(OpenSpan {
-                label: label.to_owned(),
-                context: ctx,
-                start: t,
-                event: n,
-            }),
+            "B" => {
+                let label = self.intern_label(label);
+                let slots = self.span_slots.entry(ctx).or_default();
+                let slot = slots.len();
+                slots.push(SpanSlot {
+                    span: RawSpan {
+                        label,
+                        context: ctx,
+                        start: t,
+                        end: t,
+                        event: n,
+                    },
+                    closed: false,
+                });
+                self.open
+                    .entry(ctx)
+                    .or_default()
+                    .push(OpenSpan { label, slot });
+            }
             "E" => {
                 match self.open.get_mut(&ctx).and_then(Vec::pop) {
                     Some(s) => {
-                        let length = t.saturating_sub(s.start);
-                        self.spans.push(ClosedSpan {
-                            label: s.label.clone(),
-                            context: s.context,
-                            start: s.start,
-                            end: t,
-                            event: s.event,
-                        });
-                        let agg = self.stats.entry(s.label).or_default();
-                        agg.count += 1;
-                        agg.lengths.push(length);
-                        agg.worst.push((length, s.event));
+                        if let Some(slot) = self
+                            .span_slots
+                            .get_mut(&ctx)
+                            .and_then(|slots| slots.get_mut(s.slot))
+                        {
+                            slot.span.end = t;
+                            slot.closed = true;
+                        }
                     }
                     // An `E:` without a `B:` is incomplete and never enters the statistics.
                     None => {
-                        self.stats.entry(label.to_owned()).or_default().incomplete += 1;
+                        let label = self.intern_label(label);
+                        *self.incomplete.entry(label).or_default() += 1;
                     }
                 }
             }
-            "V" | "I" => self.values.push(Mark {
-                label: label.to_owned(),
-                context: ctx,
-                kind: if kind == "V" {
-                    MarkKind::Value
-                } else {
-                    MarkKind::Event
-                },
-                start: t,
-                event: n,
-                value: field_i32(ev, "arg0").unwrap_or(0),
-            }),
+            "V" | "I" => {
+                let label = self.intern_label(label);
+                self.values.push(RawMark {
+                    label,
+                    context: ctx,
+                    kind: if kind == "V" {
+                        MarkKind::Value
+                    } else {
+                        MarkKind::Event
+                    },
+                    start: t,
+                    event: n,
+                    value: field_i32(ev, "arg0").unwrap_or(0),
+                });
+            }
             _ => {}
         }
     }
@@ -1257,76 +1383,47 @@ impl Analysis {
             self.isr_depth = 0;
         }
         // A span still open at the end of the trace never enters the statistics.
-        for stack in self.open.values_mut() {
+        for stack in self.open.values() {
             for span in stack.iter() {
-                self.stats.entry(span.label.clone()).or_default().incomplete += 1;
+                *self.incomplete.entry(span.label).or_default() += 1;
             }
         }
         // Close every open interval at the end of the trace.
         for id in self.threads.keys().copied().collect::<Vec<u32>>() {
-            let (pending, record) = self
-                .threads
-                .get(&id)
-                .map(|th| {
-                    (
-                        (th.start < end).then(|| Interval {
-                            start: th.start,
-                            end,
-                            state: th.state,
-                            reason: if th.state == State::Blocked {
-                                th.reason.clone()
-                            } else {
-                                None
-                            },
-                            object: if th.state == State::Blocked {
-                                th.object
-                            } else {
-                                None
-                            },
-                            event: th.event,
-                        }),
-                        (th.state == State::Blocked && th.start < end).then(|| BlockedRecord {
-                            thread: id,
-                            reason: th.reason.clone(),
-                            object: th.object,
-                            start: th.start,
-                            end,
-                            event: th.event,
-                            holder: th.holder,
-                        }),
-                    )
-                })
-                .unwrap_or((None, None));
+            let pending = self.threads.get(&id).and_then(|th| th.raw_until(end));
             if let Some(interval) = pending {
                 self.intervals.entry(id).or_default().push(interval);
-            }
-            if let Some(record) = record {
-                self.blocked_records.push(record);
             }
         }
 
         // A thread is shown under its last name; two threads with the same last name are shown as `name@0x<id>`.
-        let mut repeats: HashMap<String, usize> = HashMap::new();
-        for name in self.names.values() {
-            *repeats.entry(name.clone()).or_default() += 1;
-        }
-        let shown = |id: u32| match self.names.get(&id) {
-            Some(name) if repeats[name] > 1 => format!("{name}@0x{id:x}"),
-            Some(name) => name.clone(),
-            None => format!("0x{id:x}"),
+        let shown_map = self.shown_names();
+        let shown_id = |id: u32| {
+            shown_map
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("0x{id:x}"))
         };
         let context = |ctx| match ctx {
             SpanCtx::Isr => Some("ISR".to_owned()),
-            SpanCtx::Thread(id) => Some(shown(id)),
+            SpanCtx::Thread(id) => Some(shown_id(id)),
             // After a gap the trace does not say who wrote the mark: say so instead of guessing.
             SpanCtx::Free => None,
         };
         let mut threads: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
         for id in self.threads.keys() {
+            let intervals = self.intervals.get(id).cloned().unwrap_or_default();
             threads
-                .entry(shown(*id))
+                .entry(shown_id(*id))
                 .or_default()
-                .extend(self.intervals.get(id).cloned().unwrap_or_default());
+                .extend(intervals.into_iter().map(|ri| Interval {
+                    start: ri.start,
+                    end: ri.end,
+                    state: ri.state,
+                    reason: self.reason_str(ri.reason).map(str::to_owned),
+                    object: ri.object(),
+                    event: ri.event(),
+                }));
         }
 
         let duration_ns = end.saturating_sub(self.first.unwrap_or(0));
@@ -1361,53 +1458,54 @@ impl Analysis {
             threads: times,
         };
 
-        let span_stats = self
-            .stats
-            .iter()
-            .map(|(label, agg)| {
-                let mut lengths = agg.lengths.clone();
-                lengths.sort_unstable();
-                // Percentiles are nearest-rank over all complete spans.
-                let rank = |q: u64| -> u64 {
-                    if lengths.is_empty() {
-                        return 0;
-                    }
-                    let rank = (lengths.len() as u64 * q).div_ceil(100);
-                    lengths[usize::try_from(rank - 1)
-                        .unwrap_or(0)
-                        .min(lengths.len() - 1)]
-                };
-                let mut worst = agg.worst.clone();
-                worst.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-                (
-                    label.clone(),
-                    SpanStats {
-                        count: agg.count,
-                        incomplete: agg.incomplete,
-                        min_ns: lengths.first().copied().unwrap_or(0),
-                        p50_ns: rank(50),
-                        p99_ns: rank(99),
-                        max_ns: lengths.last().copied().unwrap_or(0),
-                        worst: worst.into_iter().take(5).map(|(_, event)| event).collect(),
-                    },
-                )
-            })
-            .collect();
+        let labels = self.labels.clone();
+        // Complete spans by label, and the incomplete counts of the whole trace.
+        type SpanLabelAgg = (Vec<u64>, Vec<(u64, u64)>);
+        let mut by_label: HashMap<u32, SpanLabelAgg> = HashMap::new();
+        for slots in self.span_slots.values() {
+            for slot in slots.iter().filter(|slot| slot.closed) {
+                let span = &slot.span;
+                let length = span.end.saturating_sub(span.start);
+                let agg = by_label.entry(span.label).or_default();
+                agg.0.push(length);
+                agg.1.push((length, span.event));
+            }
+        }
+        let mut label_ids: HashSet<u32> = by_label.keys().copied().collect();
+        label_ids.extend(self.incomplete.keys().copied());
+        let mut span_stats: BTreeMap<String, SpanStats> = BTreeMap::new();
+        let mut span_evidence: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+        for label_id in label_ids {
+            let label = labels[label_id as usize].clone();
+            let (mut lengths, worst) = by_label.remove(&label_id).unwrap_or_default();
+            lengths.sort_unstable();
+            let mut ordered = worst.clone();
+            let worst_events = worst_five(&mut ordered, |x| x.0, |x| x.1);
+            span_stats.insert(
+                label.clone(),
+                SpanStats {
+                    count: lengths.len() as u64,
+                    incomplete: self.incomplete.get(&label_id).copied().unwrap_or(0),
+                    min_ns: lengths.first().copied().unwrap_or(0),
+                    p50_ns: nearest_rank(&lengths, 50),
+                    p99_ns: nearest_rank(&lengths, 99),
+                    max_ns: lengths.last().copied().unwrap_or(0),
+                    worst: worst_events,
+                },
+            );
+            span_evidence.insert(label, worst);
+        }
 
-        // The evidence behind every span statistic: (length, start event) in stream order.
-        let span_evidence: BTreeMap<String, Vec<(u64, u64)>> = self
-            .stats
-            .iter()
-            .map(|(label, agg)| (label.clone(), agg.worst.clone()))
-            .collect();
         // Blocked report: per thread, the reasons grouped by (reason, object); the longest wait of
         // each group says who ran meanwhile and who held the mutex when it began.
         let mut waits: Waits = BTreeMap::new();
-        for record in &self.blocked_records {
-            waits
-                .entry((record.thread, record.reason.clone(), record.object))
-                .or_default()
-                .push(record);
+        for (thread, intervals) in &self.intervals {
+            for interval in intervals.iter().filter(|i| i.state == State::Blocked) {
+                waits
+                    .entry((*thread, interval.reason, interval.object()))
+                    .or_default()
+                    .push(*interval);
+            }
         }
         // Every thread the trace knows gets a report, even one that never blocked: the caller can
         // tell that from a name the trace has never seen, which has no report at all.
@@ -1423,7 +1521,7 @@ impl Analysis {
                 )
             })
             .collect();
-        for ((thread, reason, object), waits) in waits {
+        for ((thread, reason_id, object), waits) in waits {
             let count = waits.len() as u64;
             let total_ns: u64 = waits.iter().map(|w| w.end.saturating_sub(w.start)).sum();
             let longest = waits
@@ -1452,12 +1550,12 @@ impl Analysis {
                             }
                         })
                         .sum();
-                    (shown(*other), ns)
+                    (shown_id(*other), ns)
                 })
                 .filter(|(_, ns)| *ns > 0)
                 .collect();
             ran.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            let name = shown(thread);
+            let name = shown_id(thread);
             blocked
                 .entry(name.clone())
                 .or_insert_with(|| Blocked {
@@ -1466,14 +1564,14 @@ impl Analysis {
                 })
                 .reasons
                 .push(BlockedReason {
-                    reason,
+                    reason: self.reason_str(reason_id).map(str::to_owned),
                     object,
                     count,
                     total_ns,
                     max_ns: longest.end.saturating_sub(longest.start),
-                    max_event: longest.event.unwrap_or(0),
+                    max_event: longest.event().unwrap_or(0),
                     ran,
-                    holder: longest.holder.map(shown),
+                    holder: longest.holder().map(shown_id),
                 });
         }
         for report in blocked.values_mut() {
@@ -1492,21 +1590,25 @@ impl Analysis {
                 // A mark is shown under the name its thread ends up with, the same rule as the
                 // intervals; a mark the trace cannot place in any thread has no context.
                 spans: self
-                    .spans
-                    .into_iter()
-                    .map(|s| Span {
-                        label: s.label,
-                        context: context(s.context),
-                        start: s.start,
-                        end: s.end,
-                        event: s.event,
+                    .span_slots
+                    .values()
+                    .flat_map(|slots| slots.iter().filter(|slot| slot.closed))
+                    .map(|slot| {
+                        let s = &slot.span;
+                        Span {
+                            label: labels[s.label as usize].clone(),
+                            context: context(s.context),
+                            start: s.start,
+                            end: s.end,
+                            event: s.event,
+                        }
                     })
                     .collect(),
                 values: self
                     .values
-                    .into_iter()
+                    .iter()
                     .map(|m| ValueMark {
-                        label: m.label,
+                        label: labels[m.label as usize].clone(),
                         context: context(m.context),
                         kind: m.kind,
                         start: m.start,

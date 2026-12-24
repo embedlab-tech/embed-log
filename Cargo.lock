@@ -585,6 +585,7 @@ dependencies = [
  "base64",
  "chrono",
  "embed-log-trace",
+ "flate2",
  "fs2",
  "futures",
  "libc",
@@ -613,6 +614,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "embed-log-trace-wasm"
+version = "1.7.1"
+dependencies = [
+ "embed-log-trace",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

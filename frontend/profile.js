@@ -24,6 +24,8 @@ export const STATIC_PROFILE = {
         wsStatus: false,
         dynamicTabs: false,
         markers: false,
+        traceWasm: true,
+        traceHttp: false,
     },
 };
 
@@ -43,6 +45,8 @@ const LIVE_PROFILE = {
         wsStatus: true,
         dynamicTabs: false,
         markers: true,
+        traceWasm: false,
+        traceHttp: true,
     },
 };
 

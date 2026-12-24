@@ -1,4 +1,4 @@
-"""Damage is reported where it is, once, and never turns into events."""
+"""Criterion 2: damage is reported where it is, once, and never turns into events."""
 import random
 import struct
 

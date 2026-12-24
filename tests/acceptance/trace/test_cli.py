@@ -1,4 +1,4 @@
-"""Every command works on a session and on a file, is bounded, and has valid --json (docs/trace-cli.md)."""
+"""Criterion 5: every command works on a session and on a file, is bounded, and has valid --json (docs/trace-cli.md)."""
 import json
 import shutil
 
