@@ -584,6 +584,7 @@ dependencies = [
  "axum",
  "base64",
  "chrono",
+ "embed-log-instrument",
  "embed-log-trace",
  "flate2",
  "fs2",
@@ -605,6 +606,15 @@ dependencies = [
  "tokio-tungstenite 0.29.0",
  "tower-http",
  "tracing",
+]
+
+[[package]]
+name = "embed-log-instrument"
+version = "1.7.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

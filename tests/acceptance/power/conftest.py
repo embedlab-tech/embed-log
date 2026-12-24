@@ -1,4 +1,4 @@
-"""Runs the real program with a simulated instrument."""
+"""Runs the real program with a simulated instrument. Contract: docs/instrument-contract.md, section 7."""
 import http.client
 import json
 import os

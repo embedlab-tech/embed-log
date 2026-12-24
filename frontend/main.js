@@ -16,3 +16,4 @@ import './ws.js';
 import './dictionaries.js';
 import './export.js';
 import './trace.js';
+import './power.js';

@@ -62,7 +62,7 @@ fn capability_index(root: &Command) -> Value {
         "commands": commands,
         "topics": ["config", "errors"],
         "interfaces": ["browser", "tui", "http", "websocket", "cli"],
-        "source_types": ["uart", "file", "udp"],
+        "source_types": ["uart", "file", "udp", "instrument"],
         "parser_types": ["text", "hex-coap", "slip-coap", "zephyr-dict", "zephyr-dict-hex"],
         "config_version": 2,
         "defaults": {
@@ -387,7 +387,7 @@ fn semantics(path: &str) -> Semantics {
     });
 
     match path {
-        "watch" | "sessions" | "trace" => Semantics {
+        "watch" | "sessions" | "trace" | "instrument" => Semantics {
             mutates: false,
             execution: "command_group",
             targeting: Value::Null,
@@ -466,6 +466,51 @@ fn semantics(path: &str) -> Semantics {
                 "expectations are armed before write and match RX records only",
                 "--context is capped at 1000",
             ],
+        },
+        "instrument.list" => Semantics {
+            mutates: false,
+            execution: "daemon",
+            targeting: mutation_target,
+            output: json_or_text,
+            errors: &[],
+            notes: &["reports configured instrument sources and their current state"],
+        },
+        "instrument.describe" => Semantics {
+            mutates: false,
+            execution: "daemon",
+            targeting: mutation_target,
+            output: json_or_text,
+            errors: &["UNKNOWN_INSTRUMENT", "INVALID_VALUE"],
+            notes: &["shows channels, controls, allowed policy and state before changing a control"],
+        },
+        "instrument.set" => Semantics {
+            mutates: true,
+            execution: "daemon",
+            targeting: mutation_target,
+            output: json_or_text,
+            errors: &["POLICY_DENIED", "INVALID_VALUE", "NOT_CONNECTED", "UNKNOWN_INSTRUMENT", "NOT_AVAILABLE"],
+            notes: &[
+                "voltage accepts volts up to 5 (3.3V) or millivolts from 800 (3300mV)",
+                "output accepts on or off",
+                "the server checks the instrument policy and refusal sends nothing",
+                "a command that cannot be sent within 1 s fails and is never sent later",
+            ],
+        },
+        "instrument.capture" => Semantics {
+            mutates: true,
+            execution: "daemon",
+            targeting: mutation_target,
+            output: json_or_text,
+            errors: &["POLICY_DENIED", "INVALID_VALUE", "NOT_CONNECTED", "UNKNOWN_INSTRUMENT", "CAPTURE_BUSY", "NOT_AVAILABLE"],
+            notes: &["captures full detail from now for a duration and returns when saved"],
+        },
+        "instrument.save" => Semantics {
+            mutates: true,
+            execution: "daemon",
+            targeting: mutation_target,
+            output: json_or_text,
+            errors: &["POLICY_DENIED", "INVALID_VALUE", "UNKNOWN_INSTRUMENT", "NOT_AVAILABLE"],
+            notes: &["saves the last period of full detail kept in memory"],
         },
         "watch.add" => Semantics {
             mutates: true,
@@ -593,6 +638,12 @@ fn error_catalog() -> Value {
             {"code":"CURSOR_INVALID","commands":["sessions.read","sessions.around"],"meaning":"Stored sequence or requested cursor/context is invalid."},
             {"code":"SCHEMA_SELECTOR_NOT_FOUND","commands":["schema"],"meaning":"The requested command or schema topic is unknown."},
             {"code":"EXPECT_TIMEOUT","commands":["tx"],"meaning":"No matching RX record arrived before the expectation deadline."},
+            {"code":"POLICY_DENIED","commands":["instrument.set","instrument.capture","instrument.save"],"meaning":"The instrument policy does not allow the requested control or duration."},
+            {"code":"INVALID_VALUE","commands":["instrument.set","instrument.capture","instrument.save"],"meaning":"The control value, duration or name is invalid for the instrument."},
+            {"code":"UNKNOWN_INSTRUMENT","commands":["instrument.describe","instrument.set","instrument.capture","instrument.save"],"meaning":"The selected source is not a configured instrument."},
+            {"code":"NOT_CONNECTED","commands":["instrument.set","instrument.capture"],"meaning":"The instrument is disconnected, so the command was refused."},
+            {"code":"NOT_AVAILABLE","commands":["instrument.set","instrument.capture","instrument.save"],"meaning":"The command was unavailable, or asked for more detail than is kept."},
+            {"code":"CAPTURE_BUSY","commands":["instrument.capture"],"meaning":"Another capture is already running for this instrument."},
             {"code":"WATCH_EXPIRED","commands":["watch.wait"],"meaning":"The server-side watch TTL elapsed before a match."},
             {"code":"WATCH_WAIT_TIMEOUT","commands":["watch.wait"],"meaning":"This wait invocation ended while the server-side watch remains active."},
             {"code":"WATCH_NOT_FOUND","commands":["watch.wait","watch.remove"],"meaning":"The watch ID is unknown to the selected process."},
@@ -610,8 +661,27 @@ fn config_capabilities() -> Value {
         "format": "yaml",
         "strict_unknown_fields": true,
         "top_level": ["version", "server", "logs", "sources", "ui"],
-        "source_types": ["uart", "file", "udp"],
+        "source_types": ["uart", "file", "udp", "instrument"],
         "parser_types": ["text", "hex-coap", "slip-coap", "zephyr-dict", "zephyr-dict-hex"],
+        "instrument_source_fields": ["driver", "path", "mode", "voltage_mv", "on_exit", "policy", "record"],
+        "instrument_drivers": ["ppk2", "sim"],
+        "instrument_modes": ["source", "ampere"],
+        "instrument_on_exit": ["off", "keep"],
+        "instrument_policy": {
+            "output": "allow",
+            "voltage_mv": {"fields": ["min", "max"], "unit": "mV", "min": 800, "max": 5000},
+            "capture": {"fields": ["max_duration"], "max": "300s"}
+        },
+        "instrument_record": {
+            "fields": ["interval", "recent", "max_session_size"],
+            "interval": "1ms to 1s",
+            "recent": "0s to 300s",
+            "max_session_size": "MB or GB (powers of 1000)"
+        },
+        "instrument_units": {
+            "duration": ["ms", "s", "min"],
+            "size": ["MB", "GB"]
+        },
         "default_endpoint": "127.0.0.1:18080",
         "diagnostic_command": "embed-log doctor --config <PATH> --json",
         "documentation": "docs/configuration.md",

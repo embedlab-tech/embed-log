@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::TimestampMode;
 
+use super::policy::{InstrumentMode, InstrumentPolicy, OnExit, RecordConfig};
+
 /// One log level of a level profile, e.g. `err` / "Error".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,6 +196,24 @@ pub struct SourceConfig {
     /// Log level detection; `None` means the built-in `zephyr` profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub levels: Option<SourceLevels>,
+    /// Instrument driver; only for `type: instrument`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// Instrument mode; only for `type: instrument`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<InstrumentMode>,
+    /// Configured start voltage in millivolts; only for `type: instrument`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_mv: Option<u32>,
+    /// What happens on normal exit; only for `type: instrument`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_exit: Option<OnExit>,
+    /// Instrument policy; only for `type: instrument`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<InstrumentPolicy>,
+    /// Recording settings; only for `type: instrument`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<RecordConfig>,
 }
 
 impl SourceConfig {
@@ -284,13 +304,18 @@ pub struct TabConfig {
     pub rows: Vec<RowConfig>,
 }
 
-/// One track of a timeline view. For now only a Zephyr trace source is
-/// supported; instrument tracks come later.
+/// One track of a timeline view: the lanes of a Zephyr trace source or the
+/// channels of an instrument source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineTrackConfig {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lanes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Vec<String>>,
+    /// `log` or `linear` (default); only for channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<String>,
 }
 
 /// A timeline view defined in `ui.timelines`.

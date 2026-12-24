@@ -109,10 +109,10 @@ jobs:
           shared-key: cli
 
       - name: Clippy CLI/core
-        run: cargo clippy --locked --package embed-log-trace --package embed-log-core --package embed-log-cli --all-targets -- -D warnings
+        run: cargo clippy --locked --package embed-log-trace --package embed-log-instrument --package embed-log-core --package embed-log-cli --all-targets -- -D warnings
 
       - name: Rust unit tests CLI/core
-        run: cargo test --locked --package embed-log-trace --package embed-log-core --package embed-log-cli
+        run: cargo test --locked --package embed-log-trace --package embed-log-instrument --package embed-log-core --package embed-log-cli
 
       - name: Set up Python
         uses: actions/setup-python@v5

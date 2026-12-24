@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+embed-log-instrument.workspace = true
 embed-log-trace.workspace = true
 flate2.workspace = true
 tokio.workspace = true
@@ -22,7 +23,7 @@ slug.workspace = true
 fs2.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["fs"] }
-serialport = "4"
+serialport = { version = "4", features = ["usbportinfo-interface"] }
 notify = "7"
 regex = "1"
 rust-embed = "8"

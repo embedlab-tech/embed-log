@@ -18,6 +18,7 @@ use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use commands::daemon::{cmd_mark, cmd_start_daemon, cmd_stats, cmd_status, cmd_stop};
 use commands::dictionary::{cmd_dictionary, DictionaryArgs};
 use commands::export::cmd_export;
+use commands::instrument::{cmd_instrument, InstrumentArgs};
 use commands::misc;
 use commands::run::{cmd_run, cmd_run_quick, RunOverrides};
 use commands::schema::cmd_schema;
@@ -258,6 +259,9 @@ enum Command {
     /// Stage, activate or inspect a UART dictionary without restarting capture.
     Dictionary(DictionaryArgs),
 
+    /// List, describe and set controls of configured instruments.
+    Instrument(InstrumentArgs),
+
     /// Manage temporary server-side log watches.
     Watch {
         #[command(subcommand)]
@@ -422,6 +426,7 @@ impl Cli {
             | Some(Command::Doctor { json, .. })
             | Some(Command::Ports { json }) => *json,
             Some(Command::Dictionary(args)) => args.json,
+            Some(Command::Instrument(args)) => args.machine_output(),
             Some(Command::Watch { command }) => command.machine_output(),
             Some(Command::Sessions { command }) => command.machine_output(),
             Some(Command::Trace { command }) => command.machine_output(),
@@ -582,6 +587,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             .await
         }
         Some(Command::Dictionary(args)) => cmd_dictionary(args).await,
+        Some(Command::Instrument(args)) => cmd_instrument(args).await,
         Some(Command::Watch { command }) => cmd_watch(command).await,
         Some(Command::Stop {
             instance,

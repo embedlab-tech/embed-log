@@ -92,10 +92,22 @@ impl<const N: usize> From<[String; N]> for ControlSubscription {
     }
 }
 
+/// Outcome of handling one control command.
+enum ControlReply {
+    /// The answer is ready immediately.
+    Immediate(Option<String>),
+    /// A capture was reserved; its completion answer arrives asynchronously.
+    CaptureStarted {
+        runtime: std::sync::Arc<crate::instrument::InstrumentRuntime>,
+        msg_id: Option<String>,
+    },
+}
+
 /// Run the control protocol for one connected client.
 async fn handle_control_client(mut socket: WebSocket, state: super::ServerState) {
     let mut rx = state.broadcast_tx.subscribe();
     let mut subscribed_sources: ControlSubscription = ControlSubscription::new();
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<String>(64);
 
     loop {
         tokio::select! {
@@ -103,16 +115,72 @@ async fn handle_control_client(mut socket: WebSocket, state: super::ServerState)
             msg = socket.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        let response = handle_control_command(&text, &state, &mut subscribed_sources).await;
-                        if let Some(resp) = response {
-                            if let Err(e) = socket.send(Message::Text(resp.into())).await {
-                                warn!("control WS send error: {e}");
-                                break;
+                        let parsed_type = serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|cmd| {
+                                cmd.get("type")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_owned)
+                            });
+                        if parsed_type.as_deref() == Some("instrument.capture") {
+                            let cmd = serde_json::from_str::<serde_json::Value>(&text).unwrap();
+                            let msg_id = cmd.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+                            match handle_instrument_capture(&cmd, &state, msg_id.as_deref()) {
+                                ControlReply::Immediate(response) => {
+                                    if let Some(resp) = response {
+                                        if let Err(e) =
+                                            socket.send(Message::Text(resp.into())).await
+                                        {
+                                            warn!("control WS send error: {e}");
+                                            break;
+                                        }
+                                    }
+                                }
+                                ControlReply::CaptureStarted { runtime, msg_id } => {
+                                    let resp_tx = resp_tx.clone();
+                                    tokio::spawn(async move {
+                                        let response = match runtime.wait_capture_json().await {
+                                            Ok(data) => make_response(
+                                                "instrument.capture.result",
+                                                msg_id.as_deref(),
+                                                data,
+                                            ),
+                                            Err(failure) => instrument_error(
+                                                "instrument.capture",
+                                                msg_id.as_deref(),
+                                                &failure,
+                                            ),
+                                        };
+                                        let _ = resp_tx.send(response).await;
+                                    });
+                                }
+                            }
+                        } else {
+                            let response = handle_control_command(
+                                &text,
+                                &state,
+                                &mut subscribed_sources,
+                            )
+                            .await;
+                            if let Some(resp) = response {
+                                if let Err(e) = socket.send(Message::Text(resp.into())).await {
+                                    warn!("control WS send error: {e}");
+                                    break;
+                                }
                             }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => {}
+                }
+            }
+
+            // Completion answers from asynchronous commands
+            response = resp_rx.recv() => {
+                let Some(resp) = response else { break };
+                if let Err(e) = socket.send(Message::Text(resp.into())).await {
+                    warn!("control WS send error: {e}");
+                    break;
                 }
             }
 
@@ -270,6 +338,27 @@ async fn handle_control_command(
         "unsubscribe" => Some(handle_unsubscribe(&cmd, state, subscribed_sources, msg_id)),
         "log.inject" => Some(handle_log_inject(&cmd, state, msg_id).await),
         "tx.write" => Some(handle_tx_write(&cmd, state, msg_id).await),
+        "instrument.list" => Some(handle_instrument_list(state, msg_id)),
+        "instrument.describe" => Some(handle_instrument_describe(&cmd, state, msg_id)),
+        "instrument.set" => Some(handle_instrument_set(&cmd, state, msg_id).await),
+        "instrument.capture" => match handle_instrument_capture(&cmd, state, msg_id) {
+            ControlReply::Immediate(response) => response,
+            ControlReply::CaptureStarted { runtime, msg_id } => {
+                match runtime.wait_capture_json().await {
+                    Ok(data) => Some(make_response(
+                        "instrument.capture.result",
+                        msg_id.as_deref(),
+                        data,
+                    )),
+                    Err(failure) => Some(instrument_error(
+                        "instrument.capture",
+                        msg_id.as_deref(),
+                        &failure,
+                    )),
+                }
+            }
+        },
+        "instrument.save" => Some(handle_instrument_save(&cmd, state, msg_id)),
         "dictionary.stage"
         | "dictionary.activate"
         | "dictionary.auto"
@@ -291,7 +380,6 @@ async fn handle_control_command(
         }
     }
 }
-
 async fn handle_dictionary(
     cmd: &serde_json::Value,
     state: &super::ServerState,
@@ -729,6 +817,231 @@ async fn handle_tx_write(
     }
 }
 
+fn unknown_instrument(
+    state: &super::ServerState,
+    source_id: &str,
+) -> crate::instrument::InstrumentFailure {
+    let mut known: Vec<&str> = state.instruments.keys().map(String::as_str).collect();
+    known.sort_unstable();
+    let message = if known.is_empty() {
+        format!("unknown instrument {source_id:?}; no instrument sources are configured")
+    } else {
+        format!(
+            "unknown instrument {source_id:?}; configured instruments: {}",
+            known.join(", ")
+        )
+    };
+    crate::instrument::InstrumentFailure {
+        code: "UNKNOWN_INSTRUMENT",
+        message,
+        details: serde_json::json!({"source": source_id, "known": known}),
+    }
+}
+
+fn instrument_error(
+    resp_type: &str,
+    msg_id: Option<&str>,
+    failure: &crate::instrument::InstrumentFailure,
+) -> String {
+    let mut resp = serde_json::json!({
+        "ok": false,
+        "error": failure.to_json(),
+    });
+    if let Some(id) = msg_id {
+        resp["id"] = serde_json::Value::String(id.to_string());
+    }
+    resp["type"] = serde_json::Value::String(format!("{resp_type}.result"));
+    resp.to_string()
+}
+
+fn handle_instrument_list(state: &super::ServerState, msg_id: Option<&str>) -> String {
+    let mut names: Vec<&String> = state.instruments.keys().collect();
+    names.sort();
+    let instruments: Vec<serde_json::Value> = names
+        .into_iter()
+        .map(|name| state.instruments[name].list_json())
+        .collect();
+    make_response(
+        "instrument.list.result",
+        msg_id,
+        serde_json::json!({"ok": true, "instruments": instruments}),
+    )
+}
+
+fn handle_instrument_describe(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    let source_id = cmd.get("source_id").and_then(|value| value.as_str());
+    let Some(source_id) = source_id else {
+        let failure = crate::instrument::InstrumentFailure {
+            code: "INVALID_VALUE",
+            message: "missing 'source_id'".to_string(),
+            details: serde_json::json!({}),
+        };
+        return instrument_error("instrument.describe", msg_id, &failure);
+    };
+    let Some(runtime) = state.instruments.get(source_id) else {
+        return instrument_error(
+            "instrument.describe",
+            msg_id,
+            &unknown_instrument(state, source_id),
+        );
+    };
+    let mut data = runtime.describe_json();
+    if let Some(object) = data.as_object_mut() {
+        object.insert("ok".to_string(), serde_json::json!(true));
+    }
+    make_response("instrument.describe.result", msg_id, data)
+}
+
+async fn handle_instrument_set(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    let Some(source_id) = cmd.get("source_id").and_then(|value| value.as_str()) else {
+        let failure = crate::instrument::InstrumentFailure {
+            code: "INVALID_VALUE",
+            message: "missing 'source_id'".to_string(),
+            details: serde_json::json!({}),
+        };
+        return instrument_error("instrument.set", msg_id, &failure);
+    };
+    let Some(runtime) = state.instruments.get(source_id) else {
+        return instrument_error(
+            "instrument.set",
+            msg_id,
+            &unknown_instrument(state, source_id),
+        );
+    };
+    let Some(control) = cmd.get("control").and_then(|value| value.as_str()) else {
+        let failure = crate::instrument::InstrumentFailure {
+            code: "INVALID_VALUE",
+            message: "missing 'control'".to_string(),
+            details: serde_json::json!({}),
+        };
+        return instrument_error("instrument.set", msg_id, &failure);
+    };
+    let Some(value) = cmd.get("value") else {
+        let failure = crate::instrument::InstrumentFailure {
+            code: "INVALID_VALUE",
+            message: "missing 'value'".to_string(),
+            details: serde_json::json!({"control": control}),
+        };
+        return instrument_error("instrument.set", msg_id, &failure);
+    };
+    let origin = cmd
+        .get("origin")
+        .and_then(|value| value.as_str())
+        .filter(|origin| !origin.trim().is_empty())
+        .unwrap_or("api");
+    match runtime.submit_json(control, value, origin) {
+        Ok(outcome) => {
+            if outcome.changed {
+                runtime.write_log_line(&outcome.message).await;
+            }
+            make_response(
+                "instrument.set.result",
+                msg_id,
+                serde_json::json!({
+                    "ok": true,
+                    "source": outcome.source,
+                    "control": outcome.control,
+                    "value": outcome.value,
+                    "applied": outcome.applied.as_str(),
+                    "state": outcome.state,
+                }),
+            )
+        }
+        Err(failure) => instrument_error("instrument.set", msg_id, &failure),
+    }
+}
+
+fn handle_instrument_capture(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> ControlReply {
+    let Some(source_id) = cmd.get("source_id").and_then(|value| value.as_str()) else {
+        let failure = crate::instrument::InstrumentFailure {
+            code: "INVALID_VALUE",
+            message: "missing 'source_id'".to_string(),
+            details: serde_json::json!({}),
+        };
+        return ControlReply::Immediate(Some(instrument_error(
+            "instrument.capture",
+            msg_id,
+            &failure,
+        )));
+    };
+    let Some(runtime) = state.instruments.get(source_id) else {
+        return ControlReply::Immediate(Some(instrument_error(
+            "instrument.capture",
+            msg_id,
+            &unknown_instrument(state, source_id),
+        )));
+    };
+    let Some(duration_ms) = cmd.get("duration_ms").and_then(|value| value.as_u64()) else {
+        let failure = crate::instrument::InstrumentFailure {
+            code: "INVALID_VALUE",
+            message: "missing or invalid 'duration_ms'".to_string(),
+            details: serde_json::json!({"source": source_id}),
+        };
+        return ControlReply::Immediate(Some(instrument_error(
+            "instrument.capture",
+            msg_id,
+            &failure,
+        )));
+    };
+    match runtime.begin_capture_json(duration_ms) {
+        Ok(()) => ControlReply::CaptureStarted {
+            runtime: runtime.clone(),
+            msg_id: msg_id.map(str::to_owned),
+        },
+        Err(failure) => ControlReply::Immediate(Some(instrument_error(
+            "instrument.capture",
+            msg_id,
+            &failure,
+        ))),
+    }
+}
+
+fn handle_instrument_save(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    let Some(source_id) = cmd.get("source_id").and_then(|value| value.as_str()) else {
+        let failure = crate::instrument::InstrumentFailure {
+            code: "INVALID_VALUE",
+            message: "missing 'source_id'".to_string(),
+            details: serde_json::json!({}),
+        };
+        return instrument_error("instrument.save", msg_id, &failure);
+    };
+    let Some(runtime) = state.instruments.get(source_id) else {
+        return instrument_error(
+            "instrument.save",
+            msg_id,
+            &unknown_instrument(state, source_id),
+        );
+    };
+    let Some(last_ms) = cmd.get("last_ms").and_then(|value| value.as_u64()) else {
+        let failure = crate::instrument::InstrumentFailure {
+            code: "INVALID_VALUE",
+            message: "missing or invalid 'last_ms'".to_string(),
+            details: serde_json::json!({"source": source_id}),
+        };
+        return instrument_error("instrument.save", msg_id, &failure);
+    };
+    match runtime.save_json(last_ms) {
+        Ok(data) => make_response("instrument.save.result", msg_id, data),
+        Err(failure) => instrument_error("instrument.save", msg_id, &failure),
+    }
+}
+
 /// Create a temporary one-shot watch matched directly against committed logs.
 pub(crate) fn handle_watch_create(
     cmd: &serde_json::Value,
@@ -1108,7 +1421,7 @@ mod tests {
     use super::*;
     use crate::net::ws_server::ServerState;
     use crate::session::SessionManager;
-    use crate::sources::TxCommand;
+    use crate::sources::{LogSource, TxCommand};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::{Arc, Mutex};
@@ -1166,6 +1479,7 @@ mod tests {
             source_txs: Arc::new(source_txs),
             source_tx_senders: Arc::new(HashMap::new()),
             dictionaries: Arc::new(HashMap::new()),
+            instruments: Arc::new(HashMap::new()),
             source_metadata: Arc::new(source_metadata),
             line_counters: Arc::new(HashMap::new()),
             virtual_sources: Arc::new(HashMap::new()),
@@ -1232,6 +1546,178 @@ mod tests {
         assert_eq!(resp["sources"]["PYTEST"]["type"], "udp");
         assert_eq!(resp["sources"]["PYTEST"]["writable"], false);
         assert!(resp["session"]["id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn instrument_commands_answer_with_result_types() {
+        use crate::config::policy::{InstrumentMode, OnExit, PolicyOutput, VoltagePolicy};
+        use crate::instrument::{InstrumentRuntime, RuntimeConfig, SimDriver};
+
+        let dir = temp_session_dir("instrument-ws");
+        let scenario = dir.join("sim.json");
+        std::fs::write(
+            &scenario,
+            r#"{"rate":1000,"load_ohm":1000,"settle_ms":0,"confirms":false}"#,
+        )
+        .unwrap();
+        let driver = SimDriver::from_file(&scenario, InstrumentMode::Source, 3000).unwrap();
+        let config = RuntimeConfig {
+            driver: "sim".to_string(),
+            mode: InstrumentMode::Source,
+            voltage_mv: 3000,
+            on_exit: OnExit::Off,
+            interval_ns: 1_000_000,
+            recent_ns: 60_000_000_000,
+            max_session_size_bytes: 500_000_000,
+            policy: Some(crate::config::policy::InstrumentPolicy {
+                output: Some(PolicyOutput::Allow),
+                voltage_mv: Some(VoltagePolicy {
+                    min: 1800,
+                    max: 5000,
+                }),
+                capture: None,
+            }),
+        };
+        let runtime = Arc::new(InstrumentRuntime::new(
+            "power".to_string(),
+            Box::new(driver),
+            config,
+        ));
+
+        let (tx, _rx) = mpsc::channel(8);
+        let source = crate::instrument::InstrumentSource::new("power".to_string(), runtime.clone());
+        let handle = tokio::spawn(async move {
+            let _ = Box::new(source).run(tx).await;
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !runtime.state().connected && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(runtime.state().connected, "instrument connects");
+
+        let mut instruments = HashMap::new();
+        instruments.insert("power".to_string(), runtime.clone());
+        let mut state = test_control_state();
+        state.instruments = Arc::new(instruments);
+        let mut sub = ControlSubscription::new();
+
+        let response =
+            handle_control_command(r#"{"id":"i1","type":"instrument.list"}"#, &state, &mut sub)
+                .await
+                .unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(resp["type"], "instrument.list.result", "got: {:?}", resp);
+        assert_eq!(resp["ok"], true);
+
+        let response = handle_control_command(
+            r#"{"id":"i2","type":"instrument.describe","source_id":"power"}"#,
+            &state,
+            &mut sub,
+        )
+        .await
+        .unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            resp["type"], "instrument.describe.result",
+            "got: {:?}",
+            resp
+        );
+        assert_eq!(resp["ok"], true);
+
+        let response = handle_control_command(
+            r#"{"id":"i3","type":"instrument.set","source_id":"power","control":"voltage","value":4000,"origin":"test"}"#,
+            &state,
+            &mut sub,
+        )
+        .await
+        .unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(resp["type"], "instrument.set.result", "got: {:?}", resp);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["value"], 4000);
+
+        runtime.shutdown().await;
+        handle.abort();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn overlapping_captures_get_capture_busy() {
+        use crate::config::policy::{
+            CapturePolicy, InstrumentMode, OnExit, PolicyOutput, VoltagePolicy,
+        };
+        use crate::instrument::{InstrumentRuntime, RuntimeConfig, SimDriver};
+
+        let dir = temp_session_dir("capture-busy");
+        let scenario = dir.join("sim.json");
+        std::fs::write(
+            &scenario,
+            r#"{"rate":1000,"load_ohm":1000,"settle_ms":0,"confirms":false}"#,
+        )
+        .unwrap();
+        let driver = SimDriver::from_file(&scenario, InstrumentMode::Source, 3000).unwrap();
+        let config = RuntimeConfig {
+            driver: "sim".to_string(),
+            mode: InstrumentMode::Source,
+            voltage_mv: 3000,
+            on_exit: OnExit::Off,
+            interval_ns: 1_000_000,
+            recent_ns: 60_000_000_000,
+            max_session_size_bytes: 500_000_000,
+            policy: Some(crate::config::policy::InstrumentPolicy {
+                output: Some(PolicyOutput::Allow),
+                voltage_mv: Some(VoltagePolicy {
+                    min: 1800,
+                    max: 5000,
+                }),
+                capture: Some(CapturePolicy {
+                    max_duration_ns: 1_000_000_000,
+                }),
+            }),
+        };
+        let runtime = Arc::new(InstrumentRuntime::new(
+            "power".to_string(),
+            Box::new(driver),
+            config,
+        ));
+        runtime.set_session_dir(dir.clone());
+
+        let (tx, _rx) = mpsc::channel(8);
+        let source = crate::instrument::InstrumentSource::new("power".to_string(), runtime.clone());
+        let handle = tokio::spawn(async move {
+            let _ = Box::new(source).run(tx).await;
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !runtime.state().connected && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(runtime.state().connected, "instrument connects");
+
+        let mut instruments = HashMap::new();
+        instruments.insert("power".to_string(), runtime.clone());
+        let mut state = test_control_state();
+        state.instruments = Arc::new(instruments);
+        let cmd: serde_json::Value = serde_json::json!({"source_id":"power","duration_ms":100});
+
+        let first = handle_instrument_capture(&cmd, &state, Some("c1"));
+        match first {
+            ControlReply::CaptureStarted { .. } => {}
+            ControlReply::Immediate(other) => panic!("first capture not started: {:?}", other),
+        }
+
+        let second = handle_instrument_capture(&cmd, &state, Some("c2"));
+        let ControlReply::Immediate(Some(response)) = second else {
+            panic!("second capture should be refused immediately");
+        };
+        let resp: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(resp["id"], "c2");
+        assert_eq!(resp["error"]["code"], "CAPTURE_BUSY", "got: {:?}", resp);
+
+        runtime.shutdown().await;
+        handle.abort();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -1740,6 +2226,7 @@ mod tests {
             source_txs: Arc::new(source_txs),
             source_tx_senders: Arc::new(HashMap::new()),
             dictionaries: Arc::new(HashMap::new()),
+            instruments: Arc::new(HashMap::new()),
             source_metadata: Arc::new(source_metadata),
             line_counters: Arc::new(line_counters),
             virtual_sources: Arc::new(HashMap::new()),
@@ -2031,6 +2518,7 @@ mod tests {
             source_txs: Arc::new(source_txs),
             source_tx_senders: Arc::new(HashMap::new()),
             dictionaries: Arc::new(HashMap::new()),
+            instruments: Arc::new(HashMap::new()),
             source_metadata: Arc::new(source_metadata),
             line_counters: Arc::new(line_counters),
             virtual_sources: Arc::new(HashMap::new()),

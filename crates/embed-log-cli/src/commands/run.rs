@@ -158,6 +158,12 @@ fn quick_run_config(
                 baudrate: (kind == "UART").then_some(baudrate),
                 label: Some(label),
                 levels: None,
+                driver: None,
+                mode: None,
+                voltage_mv: None,
+                on_exit: None,
+                policy: None,
+                record: None,
             });
         }
     }

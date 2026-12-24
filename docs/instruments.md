@@ -1,0 +1,58 @@
+# Instruments: measuring current with a PPK2
+
+An instrument source records the current of a device next to its logs and traces. The supported device is the Nordic Power Profiler Kit II (PPK2). `driver: sim` behaves like one without hardware.
+
+```yaml
+version: 2
+sources:
+  power:
+    type: instrument
+    driver: ppk2
+    path: auto            # or a serial port, needed with more than one PPK2
+    mode: source          # source: the PPK2 supplies the device. ampere: it measures an external supply
+    voltage_mv: 3300      # 800 to 5000
+    policy:               # without it, nobody can switch the output on
+      output: allow
+      voltage_mv: { min: 1800, max: 3600 }
+  dut: { type: uart, path: /dev/ttyACM0, baud: 115200 }
+ui:
+  timelines:
+    - id: current
+      title: Current
+      span: 30s
+      tracks: [{ source: power, channels: [current, D0], scale: linear }]
+  tabs:
+    - title: Debug
+      rows:
+        - { views: [current], height: 40 }
+        - { views: [dut, power] }
+```
+
+`channels` (default: both) and `scale` (`linear` or `log`) are optional. Without a timeline for it, an instrument gets a graph above the tab that lists it. A timeline shows either traces or an instrument, not both.
+
+## The window
+
+It moves, resizes and closes like every other window. Closing it only hides it: recording goes on and the output does not change.
+
+- **Graph:** the line is the average, the band reaches from the minimum to the maximum. Red areas were lost or disconnected, yellow ones are settling after a change, and vertical lines mark changes of voltage or output. The digital input D0 is below.
+- **Follow:** the graph follows the newest data until you zoom, move or select. **Live** follows again.
+- **Zoom:** wheel at the pointer, buttons, or `+` and `-`. Drag or the arrow keys move, `0` shows everything. The smallest range is 1 ms.
+- **Select:** Shift-drag. Average, minimum, maximum, charge and energy then cover the selection, otherwise the visible range. Energy is calculated from the set voltage, because the PPK2 does not measure voltage.
+
+The source also has an ordinary log window with one line per second.
+
+## Controlling the supply
+
+Only from the command line, and only within the policy:
+
+```bash
+embed-log instrument describe power --instance NAME
+embed-log instrument set power voltage 3.3V --instance NAME
+embed-log instrument set power output on --instance NAME
+```
+
+The output is switched off at the start and on a normal exit, unless `on_exit: keep`.
+
+## Not there yet
+
+Supply controls and saving in the window, the graph in exported reports, and a shared time axis with logs and traces. The plan is in the [timeline UI spec](timeline-ui-spec.md). All settings, files and answers are in the [instrument contract](instrument-contract.md).

@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
@@ -16,6 +17,7 @@ use tower_http::services::ServeDir;
 use tracing::{info, warn};
 
 use crate::frontend_assets::FrontendAssets;
+use crate::instrument::api_instrument_question_handler;
 use crate::net::control_ws::{control_ws_handler, SourceInfo};
 use crate::net::live::{LiveEvent, LiveMessage};
 use crate::session::SessionManager;
@@ -153,6 +155,8 @@ pub struct ServerState {
     /// Per-source TX command channels for writing bytes to writable sources (e.g. UART).
     pub source_tx_senders: Arc<HashMap<String, mpsc::Sender<TxCommand>>>,
     pub dictionaries: Arc<HashMap<String, crate::sources::dictionary::DictionaryControl>>,
+    /// Instrument runtimes by configured source name for the control API.
+    pub instruments: Arc<HashMap<String, Arc<crate::instrument::InstrumentRuntime>>>,
     /// Source metadata for the control API (name → type, label, writable).
     pub source_metadata: Arc<HashMap<String, SourceInfo>>,
     /// Per-source line counters for stable `line_idx` in log entries.
@@ -226,6 +230,10 @@ pub async fn start_server(
         .route(
             "/api/v1/trace/{session}/{source}/{question}",
             axum::routing::get(api_trace_question_handler),
+        )
+        .route(
+            "/api/v1/instrument/{session}/{source}/{question}",
+            axum::routing::get(api_instrument_question_handler),
         )
         .route(
             "/sessions/{session_id}/{filename}",
@@ -371,11 +379,25 @@ async fn handle_ws_client(mut socket: WebSocket, state: ServerState) {
         return;
     }
 
+    let mut instrument_per_second: u32 = 10;
+    let mut last_instrument: Option<Instant> = None;
+
     loop {
         tokio::select! {
             result = rx.recv() => {
                 match result {
                     Ok(data) => {
+                        if data.value()["type"] == "instrument" {
+                            let interval = Duration::from_secs_f64(1.0 / instrument_per_second as f64);
+                            let allowed = instrument_per_second >= 30
+                                || last_instrument.map_or(true, |last| {
+                                    last.elapsed() + Duration::from_millis(1) >= interval
+                                });
+                            if !allowed {
+                                continue;
+                            }
+                            last_instrument = Some(Instant::now());
+                        }
                         if let Some(rotated_id) =
                             session_message_id(data.value(), "session_rotated")
                         {
@@ -410,6 +432,20 @@ async fn handle_ws_client(mut socket: WebSocket, state: ServerState) {
             msg = socket.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if value.get("type").and_then(|value| value.as_str())
+                                == Some("instrument.rate")
+                            {
+                                if let Some(per_second) =
+                                    value.get("per_second").and_then(|value| value.as_u64())
+                                {
+                                    if (1..=30).contains(&per_second) {
+                                        instrument_per_second = per_second as u32;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         let response = handle_client_command(&text, &state).await;
                         if let Some(resp) = response {
                             if socket.send(Message::Text(resp.into())).await.is_err() {
@@ -1216,6 +1252,7 @@ mod tests {
             source_txs: Arc::new(HashMap::new()),
             source_tx_senders: Arc::new(HashMap::new()),
             dictionaries: Arc::new(HashMap::new()),
+            instruments: Arc::new(HashMap::new()),
             source_metadata: Arc::new(HashMap::new()),
             line_counters: Arc::new(HashMap::new()),
             virtual_sources: Arc::new(HashMap::new()),

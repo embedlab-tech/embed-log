@@ -9,10 +9,17 @@ export function parseTraceSpan(value) {
     return Number.isFinite(ns) && ns > 0 ? ns : null;
 }
 
+// The server lists the channels of every instrument track, and never of a trace track.
+export function isInstrumentTimeline(timeline) {
+    return !!timeline && Array.isArray(timeline.tracks)
+        && timeline.tracks.some(track => track && Array.isArray(track.channels));
+}
+
 export function configuredTraceTimelines(raw) {
     const list = Array.isArray(raw) ? raw : [];
     return list
         .filter(timeline => timeline && typeof timeline.id === 'string' && timeline.id)
+        .filter(timeline => !isInstrumentTimeline(timeline))
         .map(timeline => {
             const tracks = (Array.isArray(timeline.tracks) ? timeline.tracks : [])
                 .filter(track => track && typeof track.source === 'string' && track.source)

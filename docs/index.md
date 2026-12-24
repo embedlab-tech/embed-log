@@ -9,10 +9,11 @@
 - [Status API](api-status.md) — readiness and source discovery.
 - [Runtime dictionaries](runtime-dictionaries.md) — explicit per-UART staging, activation and FWU limitations.
 - [Architecture](architecture.md) — runtime and session design.
-- [Instrument sources design](instrument-sources-design.md) — proposal for power measurement and control, starting with the PPK2.
+- [Instruments](instruments.md) — current measurement with a PPK2 and its window.
+- [Instrument sources design](instrument-sources-design.md) — design of power measurement and control, starting with the PPK2.
 - [Timeline UI spec](timeline-ui-spec.md) — proposal for current, supply control and trace views, with a [mockup](mockups/instrument-pane.html).
 - [Window space spec](window-space-spec.md) — proposal for movable views and a layout from YAML.
-- [Instrument contract](instrument-contract.md) — proposed formats, commands and answers for instruments.
+- [Instrument contract](instrument-contract.md) — formats, commands and answers for instruments.
 - [Live share design](live-share-design.md) — proposal for read-only session links on a local network.
 - [Development](development.md) — local build and test workflow.
 - [Releasing](releasing.md) — release artifacts and installers.

@@ -5,6 +5,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use super::models::*;
+use super::policy::*;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -78,6 +79,18 @@ struct V2SourceConfig {
     parser: ParserConfig,
     #[serde(default)]
     levels: Option<SourceLevels>,
+    #[serde(default)]
+    driver: Option<serde_yaml::Value>,
+    #[serde(default)]
+    mode: Option<serde_yaml::Value>,
+    #[serde(default)]
+    voltage_mv: Option<serde_yaml::Value>,
+    #[serde(default)]
+    on_exit: Option<serde_yaml::Value>,
+    #[serde(default)]
+    policy: Option<serde_yaml::Value>,
+    #[serde(default)]
+    record: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,7 +171,40 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
         let name = name
             .as_str()
             .ok_or_else(|| ConfigError::validation("version 2 source names must be strings"))?;
-        let source: V2SourceConfig = serde_yaml::from_value(raw_source)?;
+        let raw_keys: Vec<String> = raw_source
+            .as_mapping()
+            .map(|map| {
+                map.keys()
+                    .filter_map(|key| key.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let source: V2SourceConfig = serde_yaml::from_value(raw_source)
+            .map_err(|e| ConfigError::validation(format!("sources.{name}: {e}")))?;
+        if source.source_type == "instrument" {
+            for key in ["host", "port", "baud", "parser", "levels"] {
+                if raw_keys.iter().any(|raw_key| raw_key == key) {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.{key} is not valid for instrument sources"
+                    )));
+                }
+            }
+        } else {
+            for key in [
+                "driver",
+                "mode",
+                "voltage_mv",
+                "on_exit",
+                "policy",
+                "record",
+            ] {
+                if raw_keys.iter().any(|raw_key| raw_key == key) {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.{key} is only valid for instrument sources"
+                    )));
+                }
+            }
+        }
         let has_path = source.path.is_some();
         let has_host = source.host.is_some();
         let has_port = source.port.is_some();
@@ -183,6 +229,7 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
                 "sources.{name}.baud is only valid for uart sources"
             )));
         }
+        let mut instrument = None;
         let port = match source.source_type.as_str() {
             "uart" | "file" => serde_yaml::Value::String(source.path.clone().ok_or_else(|| {
                 ConfigError::validation(format!(
@@ -190,6 +237,12 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
                     source.source_type
                 ))
             })?),
+            "instrument" => {
+                let parsed = parse_instrument_source(name, &source)?;
+                let port = parsed.port.clone();
+                instrument = Some(parsed);
+                port
+            }
             "udp" => {
                 let udp_port = source.port.as_ref().and_then(yaml_u64).ok_or_else(|| {
                     ConfigError::validation(format!(
@@ -237,6 +290,17 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
             }
             _ => serde_yaml::Value::Null,
         };
+        let (driver, mode, voltage_mv, on_exit, policy, record) = match instrument {
+            Some(parsed) => (
+                Some(parsed.driver),
+                Some(parsed.mode),
+                Some(parsed.voltage_mv),
+                Some(parsed.on_exit),
+                parsed.policy,
+                Some(parsed.record),
+            ),
+            None => (None, None, None, None, None, None),
+        };
         sources.push(SourceConfig {
             name: name.to_string(),
             source_type: source.source_type,
@@ -245,6 +309,12 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
             baudrate: source.baud,
             label: source.label,
             levels: source.levels,
+            driver,
+            mode,
+            voltage_mv,
+            on_exit,
+            policy,
+            record,
         });
     }
 
@@ -374,9 +444,9 @@ fn parse_v2_timelines(
     let items = raw.as_sequence().ok_or_else(|| {
         ConfigError::validation("ui.timelines must be a list of timeline definitions")
     })?;
-    let source_types: std::collections::HashMap<&str, &str> = sources
+    let sources_by_name: std::collections::HashMap<&str, &SourceConfig> = sources
         .iter()
-        .map(|source| (source.name.as_str(), source.parser.parser_type.as_str()))
+        .map(|source| (source.name.as_str(), source))
         .collect();
     let reserved: HashSet<&str> = sources
         .iter()
@@ -461,6 +531,7 @@ fn parse_v2_timelines(
                 ConfigError::validation(format!("{loc}.tracks must contain at least one track"))
             })?;
         let mut tracks = Vec::with_capacity(track_items.len());
+        let mut kinds = HashSet::new();
         for (j, raw_track) in track_items.iter().enumerate() {
             let track_loc = format!("{loc}.tracks[{j}]");
             let track = raw_track
@@ -468,7 +539,7 @@ fn parse_v2_timelines(
                 .ok_or_else(|| ConfigError::validation(format!("{track_loc} must be a mapping")))?;
             for key in track.keys() {
                 let key = key.as_str().unwrap_or_default();
-                if !matches!(key, "source" | "lanes") {
+                if !matches!(key, "source" | "lanes" | "channels" | "scale") {
                     return Err(ConfigError::validation(format!(
                         "{track_loc} unknown field {key:?}"
                     )));
@@ -490,13 +561,32 @@ fn parse_v2_timelines(
                     )));
                 }
             };
-            let parser_type = source_types.get(source.as_str()).copied().ok_or_else(|| {
+            let config = sources_by_name.get(source.as_str()).ok_or_else(|| {
                 ConfigError::validation(format!("{track_loc}.source unknown source: {source:?}"))
             })?;
-            if parser_type != "zephyr-trace" {
+            let instrument = config.source_type == "instrument";
+            let parser_type = config.parser.parser_type.as_str();
+            if !instrument && parser_type != "zephyr-trace" {
                 return Err(ConfigError::validation(format!(
-                    "{track_loc}.source {source:?} is not a zephyr-trace source (parser: {parser_type:?})"
+                    "{track_loc}.source {source:?} is neither a zephyr-trace nor an instrument source (parser: {parser_type:?})"
                 )));
+            }
+            let other_fields: &[&str] = if instrument {
+                &["lanes"]
+            } else {
+                &["channels", "scale"]
+            };
+            for field in other_fields {
+                if track.contains_key(serde_yaml::Value::String(field.to_string())) {
+                    let kind = if instrument {
+                        "an instrument"
+                    } else {
+                        "a trace"
+                    };
+                    return Err(ConfigError::validation(format!(
+                        "{track_loc}.{field} does not apply to {kind} source"
+                    )));
+                }
             }
             if let Some(previous) = used_sources.insert(source.clone(), i) {
                 let where_ = if previous == i {
@@ -533,7 +623,61 @@ fn parse_v2_timelines(
                     Some(lanes)
                 }
             };
-            tracks.push(TimelineTrackConfig { source, lanes });
+            // Always filled for an instrument, so that the browser can tell the two kinds apart.
+            let channels = match track.get(serde_yaml::Value::String("channels".to_string())) {
+                None | Some(serde_yaml::Value::Null) => {
+                    instrument.then(|| vec!["current".to_string(), "D0".to_string()])
+                }
+                Some(value) => {
+                    let values = value
+                        .as_sequence()
+                        .filter(|values| !values.is_empty())
+                        .ok_or_else(|| {
+                            ConfigError::validation(format!(
+                                "{track_loc}.channels must be a list of channels"
+                            ))
+                        })?;
+                    let mut channels = Vec::with_capacity(values.len());
+                    for value in values {
+                        // Both drivers offer the same two channels.
+                        match value.as_str() {
+                            Some(channel @ ("current" | "D0")) => channels.push(channel.to_string()),
+                            _ => {
+                                return Err(ConfigError::validation(format!(
+                                    "{track_loc}.channels contains unknown channel: {} (use current or D0)",
+                                    yaml_text(value)
+                                )))
+                            }
+                        }
+                    }
+                    Some(channels)
+                }
+            };
+            let scale = match track.get(serde_yaml::Value::String("scale".to_string())) {
+                None | Some(serde_yaml::Value::Null) => None,
+                Some(value) => match value.as_str() {
+                    Some(scale @ ("log" | "linear")) => Some(scale.to_string()),
+                    _ => {
+                        return Err(ConfigError::validation(format!(
+                            "{track_loc}.scale must be log or linear (got {})",
+                            yaml_text(value)
+                        )))
+                    }
+                },
+            };
+            kinds.insert(instrument);
+            tracks.push(TimelineTrackConfig {
+                source,
+                lanes,
+                channels,
+                scale,
+            });
+        }
+        // The two kinds have different clocks; one view for both needs the shared time axis.
+        if kinds.len() > 1 {
+            return Err(ConfigError::validation(format!(
+                "{loc}.tracks cannot mix trace and instrument sources yet; use one timeline for each"
+            )));
         }
         timelines.push(TimelineConfig {
             id,
@@ -728,6 +872,412 @@ fn fill_last_to_100(mut values: Vec<f64>) -> Vec<f64> {
     values
 }
 
+#[derive(Debug)]
+struct ParsedInstrument {
+    port: serde_yaml::Value,
+    driver: String,
+    mode: InstrumentMode,
+    voltage_mv: u32,
+    on_exit: OnExit,
+    policy: Option<InstrumentPolicy>,
+    record: RecordConfig,
+}
+
+fn parse_instrument_source(
+    name: &str,
+    source: &V2SourceConfig,
+) -> Result<ParsedInstrument, ConfigError> {
+    let driver = parse_instrument_driver(name, source.driver.as_ref())?;
+    let mode = parse_instrument_mode(name, source.mode.as_ref())?;
+    let voltage_mv = parse_instrument_voltage(name, source.voltage_mv.as_ref(), &driver)?;
+    let on_exit = parse_instrument_on_exit(name, source.on_exit.as_ref())?;
+    let policy = match source.policy.as_ref() {
+        Some(raw) => Some(parse_instrument_policy(name, raw)?),
+        None => None,
+    };
+    validate_policy_controls(name, &driver, mode, policy.as_ref())?;
+    if mode == InstrumentMode::Source {
+        if let Some(policy) = policy.as_ref() {
+            if policy.voltage_mv.is_some() {
+                if let PolicyCheck::Broken(rule) =
+                    check_policy(Some(policy), "voltage", PolicyValue::VoltageMv(voltage_mv))
+                {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.voltage_mv: {}",
+                        rule.message
+                    )));
+                }
+            }
+        }
+    }
+    let record = match source.record.as_ref() {
+        Some(raw) => parse_instrument_record(name, raw)?,
+        None => RecordConfig::default(),
+    };
+    let port = match source.path.as_deref() {
+        Some(path) if !path.trim().is_empty() => serde_yaml::Value::String(path.to_string()),
+        Some(_) => {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.path must not be empty for instrument sources"
+            )));
+        }
+        None if driver == "sim" => {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.path is required for driver sim"
+            )));
+        }
+        None => serde_yaml::Value::String("auto".to_string()),
+    };
+    Ok(ParsedInstrument {
+        port,
+        driver,
+        mode,
+        voltage_mv,
+        on_exit,
+        policy,
+        record,
+    })
+}
+
+fn parse_instrument_driver(
+    name: &str,
+    raw: Option<&serde_yaml::Value>,
+) -> Result<String, ConfigError> {
+    let Some(raw) = raw else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.driver is required for instrument sources (use 'ppk2' or 'sim')"
+        )));
+    };
+    let Some(value) = raw.as_str() else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.driver must be a string (got {})",
+            yaml_text(raw)
+        )));
+    };
+    match value {
+        "ppk2" | "sim" => Ok(value.to_string()),
+        other => Err(ConfigError::validation(format!(
+            "sources.{name}.driver unsupported: {other:?} (use 'ppk2' or 'sim')"
+        ))),
+    }
+}
+
+fn parse_instrument_mode(
+    name: &str,
+    raw: Option<&serde_yaml::Value>,
+) -> Result<InstrumentMode, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(InstrumentMode::Source);
+    };
+    let Some(value) = raw.as_str() else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.mode must be a string (got {})",
+            yaml_text(raw)
+        )));
+    };
+    match value {
+        "source" => Ok(InstrumentMode::Source),
+        "ampere" => Ok(InstrumentMode::Ampere),
+        other => Err(ConfigError::validation(format!(
+            "sources.{name}.mode unsupported: {other:?} (use 'source' or 'ampere')"
+        ))),
+    }
+}
+
+fn parse_instrument_on_exit(
+    name: &str,
+    raw: Option<&serde_yaml::Value>,
+) -> Result<OnExit, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(OnExit::Off);
+    };
+    let Some(value) = raw.as_str() else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.on_exit must be a string (got {})",
+            yaml_text(raw)
+        )));
+    };
+    match value {
+        "off" => Ok(OnExit::Off),
+        "keep" => Ok(OnExit::Keep),
+        other => Err(ConfigError::validation(format!(
+            "sources.{name}.on_exit unsupported: {other:?} (use 'off' or 'keep')"
+        ))),
+    }
+}
+
+fn parse_instrument_voltage(
+    name: &str,
+    raw: Option<&serde_yaml::Value>,
+    driver: &str,
+) -> Result<u32, ConfigError> {
+    let Some(raw) = raw else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.voltage_mv is required for instrument sources"
+        )));
+    };
+    let Some(value) = raw.as_i64() else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.voltage_mv must be an integer number of millivolts (got {})",
+            yaml_text(raw)
+        )));
+    };
+    if value < VOLTAGE_MV_MIN as i64 || value > VOLTAGE_MV_MAX as i64 {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.voltage_mv must be between {VOLTAGE_MV_MIN} and {VOLTAGE_MV_MAX} mV for {driver} (got {value})"
+        )));
+    }
+    Ok(value as u32)
+}
+
+fn parse_instrument_policy(
+    name: &str,
+    raw: &serde_yaml::Value,
+) -> Result<InstrumentPolicy, ConfigError> {
+    let serde_yaml::Value::Mapping(map) = raw else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.policy must be a mapping of policy controls (got {})",
+            yaml_text(raw)
+        )));
+    };
+    let mut policy = InstrumentPolicy::default();
+    for (key, value) in map {
+        let Some(key_name) = key.as_str() else {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.policy keys must be strings (got {})",
+                yaml_text(key)
+            )));
+        };
+        match key_name {
+            "output" => {
+                let Some(value_text) = value.as_str() else {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.policy.output must be 'allow' (got {})",
+                        yaml_text(value)
+                    )));
+                };
+                if value_text == "allow" {
+                    policy.output = Some(PolicyOutput::Allow);
+                } else {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.policy.output must be 'allow' (got {value_text:?})"
+                    )));
+                }
+            }
+            "voltage_mv" => {
+                policy.voltage_mv = Some(parse_voltage_policy(name, value)?);
+            }
+            "capture" => {
+                policy.capture = Some(parse_capture_policy(name, value)?);
+            }
+            other => {
+                return Err(ConfigError::validation(format!(
+                    "sources.{name}.policy.{other} unknown: not a policy control (use 'output', 'voltage_mv', or 'capture')"
+                )));
+            }
+        }
+    }
+    Ok(policy)
+}
+
+fn parse_voltage_policy(name: &str, raw: &serde_yaml::Value) -> Result<VoltagePolicy, ConfigError> {
+    let serde_yaml::Value::Mapping(map) = raw else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.policy.voltage_mv must be a mapping with both min and max (got {})",
+            yaml_text(raw)
+        )));
+    };
+    for key in map.keys() {
+        let Some(key_name) = key.as_str() else {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.policy.voltage_mv keys must be 'min' and 'max' (got {})",
+                yaml_text(key)
+            )));
+        };
+        if !matches!(key_name, "min" | "max") {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.policy.voltage_mv.{key_name} unknown: voltage_mv needs both min and max"
+            )));
+        }
+    }
+    let min_raw = map.get(serde_yaml::Value::String("min".to_string()));
+    let max_raw = map.get(serde_yaml::Value::String("max".to_string()));
+    let (min_raw, max_raw) = match (min_raw, max_raw) {
+        (None, None) => {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.policy.voltage_mv: both min and max are required (missing min and max)"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.policy.voltage_mv: min is required (voltage_mv needs both min and max)"
+            )));
+        }
+        (Some(_), None) => {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.policy.voltage_mv: max is required (voltage_mv needs both min and max)"
+            )));
+        }
+        (Some(min), Some(max)) => (min, max),
+    };
+    let min = parse_policy_mv(name, "min", min_raw)?;
+    let max = parse_policy_mv(name, "max", max_raw)?;
+    if min > max {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.policy.voltage_mv min {min} mV must not exceed max {max} mV"
+        )));
+    }
+    Ok(VoltagePolicy { min, max })
+}
+
+fn parse_policy_mv(name: &str, field: &str, raw: &serde_yaml::Value) -> Result<u32, ConfigError> {
+    let Some(value) = raw.as_i64() else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.policy.voltage_mv.{field} must be an integer mV (got {})",
+            yaml_text(raw)
+        )));
+    };
+    if value < VOLTAGE_MV_MIN as i64 || value > VOLTAGE_MV_MAX as i64 {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.policy.voltage_mv.{field} must be between {VOLTAGE_MV_MIN} and {VOLTAGE_MV_MAX} mV (got {value})"
+        )));
+    }
+    Ok(value as u32)
+}
+
+fn parse_capture_policy(name: &str, raw: &serde_yaml::Value) -> Result<CapturePolicy, ConfigError> {
+    let serde_yaml::Value::Mapping(map) = raw else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.policy.capture must be a mapping with max_duration (got {})",
+            yaml_text(raw)
+        )));
+    };
+    for key in map.keys() {
+        let Some(key_name) = key.as_str() else {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.policy.capture keys must be strings (got {})",
+                yaml_text(key)
+            )));
+        };
+        if key_name != "max_duration" {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.policy.capture.{key_name} unknown: use max_duration"
+            )));
+        }
+    }
+    let Some(raw_duration) = map.get(serde_yaml::Value::String("max_duration".to_string())) else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.policy.capture.max_duration is required"
+        )));
+    };
+    let text = yaml_text(raw_duration);
+    let ns = parse_duration_ns(&text).ok_or_else(|| {
+        ConfigError::validation(format!(
+            "sources.{name}.policy.capture.max_duration must be a duration with ms, s or min (got {text})"
+        ))
+    })?;
+    if ns > MAX_CAPTURE_NS {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.policy.capture.max_duration must be at most 300s (got {text})"
+        )));
+    }
+    Ok(CapturePolicy {
+        max_duration_ns: ns,
+    })
+}
+
+fn parse_instrument_record(
+    name: &str,
+    raw: &serde_yaml::Value,
+) -> Result<RecordConfig, ConfigError> {
+    let serde_yaml::Value::Mapping(map) = raw else {
+        return Err(ConfigError::validation(format!(
+            "sources.{name}.record must be a mapping (got {})",
+            yaml_text(raw)
+        )));
+    };
+    let mut record = RecordConfig::default();
+    for (key, value) in map {
+        let Some(key_name) = key.as_str() else {
+            return Err(ConfigError::validation(format!(
+                "sources.{name}.record keys must be strings (got {})",
+                yaml_text(key)
+            )));
+        };
+        let text = yaml_text(value);
+        match key_name {
+            "interval" => {
+                let ns = parse_duration_ns(&text).ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{name}.record.interval must be a duration with ms, s or min (got {text})"
+                    ))
+                })?;
+                if !(INTERVAL_NS_MIN..=INTERVAL_NS_MAX).contains(&ns) {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.record.interval must be between 1ms and 1s (got {text})"
+                    )));
+                }
+                record.interval_ns = ns;
+            }
+            "recent" => {
+                let ns = parse_duration_ns(&text).ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{name}.record.recent must be a duration with ms, s or min (got {text})"
+                    ))
+                })?;
+                if ns > RECENT_NS_MAX {
+                    return Err(ConfigError::validation(format!(
+                        "sources.{name}.record.recent must be between 0s and 300s (got {text})"
+                    )));
+                }
+                record.recent_ns = ns;
+            }
+            "max_session_size" => {
+                let bytes = parse_size_bytes(&text).ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "sources.{name}.record.max_session_size must be a size with MB or GB (got {text})"
+                    ))
+                })?;
+                record.max_session_size_bytes = bytes;
+            }
+            other => {
+                return Err(ConfigError::validation(format!(
+                    "sources.{name}.record.{other} unknown: use 'interval', 'recent', or 'max_session_size'"
+                )));
+            }
+        }
+    }
+    Ok(record)
+}
+
+fn validate_policy_controls(
+    name: &str,
+    driver: &str,
+    mode: InstrumentMode,
+    policy: Option<&InstrumentPolicy>,
+) -> Result<(), ConfigError> {
+    if mode == InstrumentMode::Ampere {
+        if let Some(policy) = policy {
+            if policy.voltage_mv.is_some() {
+                return Err(ConfigError::validation(format!(
+                    "sources.{name}.policy.voltage_mv is not available: driver {driver} in ampere mode has only the 'output' control"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn yaml_text(value: &serde_yaml::Value) -> String {
+    match value {
+        serde_yaml::Value::String(text) => text.clone(),
+        serde_yaml::Value::Number(number) => number.to_string(),
+        serde_yaml::Value::Bool(value) => value.to_string(),
+        serde_yaml::Value::Null => "null".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// Serialize the normalized runtime configuration using canonical YAML v2.
 pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
     let mut source_map = serde_json::Map::new();
@@ -765,6 +1315,51 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
         }
         if let Some(levels) = &source.levels {
             value.insert("levels".to_string(), serde_json::to_value(levels)?);
+        }
+        if source.source_type == "instrument" {
+            if let Some(driver) = &source.driver {
+                value.insert("driver".to_string(), serde_json::json!(driver));
+            }
+            if let Some(mode) = source.mode {
+                value.insert("mode".to_string(), serde_json::json!(mode.as_str()));
+            }
+            if let Some(voltage_mv) = source.voltage_mv {
+                value.insert("voltage_mv".to_string(), serde_json::json!(voltage_mv));
+            }
+            if let Some(on_exit) = source.on_exit {
+                value.insert("on_exit".to_string(), serde_json::json!(on_exit.as_str()));
+            }
+            if let Some(policy) = &source.policy {
+                let mut policy_map = serde_json::Map::new();
+                if policy.output.is_some() {
+                    policy_map.insert("output".to_string(), serde_json::json!("allow"));
+                }
+                if let Some(voltage) = policy.voltage_mv {
+                    policy_map.insert(
+                        "voltage_mv".to_string(),
+                        serde_json::json!({ "min": voltage.min, "max": voltage.max }),
+                    );
+                }
+                if let Some(capture) = policy.capture {
+                    policy_map.insert(
+                        "capture".to_string(),
+                        serde_json::json!({
+                            "max_duration": format_duration_ns(capture.max_duration_ns)
+                        }),
+                    );
+                }
+                value.insert("policy".to_string(), serde_json::Value::Object(policy_map));
+            }
+            if let Some(record) = &source.record {
+                value.insert(
+                    "record".to_string(),
+                    serde_json::json!({
+                        "interval": format_duration_ns(record.interval_ns),
+                        "recent": format_duration_ns(record.recent_ns),
+                        "max_session_size": format_size_bytes(record.max_session_size_bytes),
+                    }),
+                );
+            }
         }
         source_map.insert(source.name.clone(), serde_json::Value::Object(value));
     }
@@ -1008,6 +1603,20 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
                         ctx()
                     ))
                 })?;
+            }
+            "instrument" => {
+                let path = yaml_string(&src.port).ok_or_else(|| {
+                    ConfigError::validation(format!(
+                        "{}.port must be a string path for instrument sources",
+                        ctx()
+                    ))
+                })?;
+                if path.trim().is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "{}.port must not be empty",
+                        ctx()
+                    )));
+                }
             }
             "file" => {
                 let port = yaml_string(&src.port).ok_or_else(|| {
@@ -1581,6 +2190,12 @@ sources:
             baudrate: Some(115_200),
             label: None,
             levels: None,
+            driver: None,
+            mode: None,
+            voltage_mv: None,
+            on_exit: None,
+            policy: None,
+            record: None,
         });
         cfg.tabs.push(TabConfig {
             label: "DUT".to_string(),
