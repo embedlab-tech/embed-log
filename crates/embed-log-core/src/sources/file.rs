@@ -50,6 +50,18 @@ impl FileSource {
     }
 }
 
+/// Directory to watch for changes to `path`.
+///
+/// `Path::parent` returns `Some("")` (not `None`) for a bare file name such as
+/// `dut.log`, and watching `""` fails with "No path was found", so fall back to
+/// the current directory in that case.
+fn watch_dir(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    }
+}
+
 #[async_trait::async_trait]
 impl LogSource for FileSource {
     async fn run(self: Box<Self>, tx: mpsc::Sender<LogEntry>) -> Result<()> {
@@ -79,7 +91,7 @@ impl LogSource for FileSource {
             notify::Config::default(),
         )?;
 
-        watcher.watch(path.parent().unwrap_or(&path), RecursiveMode::NonRecursive)?;
+        watcher.watch(watch_dir(&path), RecursiveMode::NonRecursive)?;
 
         // Read from current end of file.
         let mut offset = std::fs::metadata(&path)?.len();
@@ -149,6 +161,14 @@ mod tests {
     use crate::sources::traits::LogSource;
     use std::io::Write;
     use tokio::time::{timeout, Duration};
+
+    #[test]
+    fn watch_dir_falls_back_to_cwd_for_bare_file_names() {
+        use std::path::Path;
+        assert_eq!(watch_dir(Path::new("dut.log")), Path::new("."));
+        assert_eq!(watch_dir(Path::new("logs/dut.log")), Path::new("logs"));
+        assert_eq!(watch_dir(Path::new("/tmp/dut.log")), Path::new("/tmp"));
+    }
 
     #[tokio::test]
     async fn file_source_emits_appended_lines() {
