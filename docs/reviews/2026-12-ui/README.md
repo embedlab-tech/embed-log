@@ -1,20 +1,20 @@
 # Reviews of the interface, December 2026
 
-Eight reviews by language models that used embed-log like a person would: the page in a browser with mouse and keys, and the command line with `embed-log skill`. They did not read its source code. They had four
-recordings of an STM32U585 board with a Zephyr trace over SWO and the current from a PPK2, one of them 11 minutes long with 825,000 trace events. The page was the state of this branch before its changes.
+Nine reviews by language models that used embed-log like a person would: the page in a browser with mouse and keys, and the command line with `embed-log skill`. They did not read its source code. They had four
+recordings of an STM32U585 board with a Zephyr trace over SWO and the current from a PPK2, one of them 11 minutes long with 825,000 trace events. They saw the page before any of the changes below.
 
 - **First look**, about 15 minutes: "find something interesting in the logs, the trace and the current, then say honestly what is good and what is bad."
 - **Speed and measuring**: "the page feels sluggish: find out where. Measure times and energy as in a logic analyzer, and describe how cursors should work."
 
-| Marks, 1 to 5 | [DeepSeek V4.1 Flash](deepseek-v4.1-flash.md) | [Kimi K3.2 Flash](kimi-k3.2-flash.md) | [GLM 5.3 Flash](glm-5.3-flash.md) | [Qwen4 Max](qwen4-max.md) | [Sonnet 5.5](sonnet-5.5.md) | [Opus 5.5](opus-5.5.md) |
-|---|---|---|---|---|---|---|
-| Browser | 4 | 4 | 4 | 4 | 4 | 4 |
-| Logs | 4 | 4 | 4 | 4 | 4 | 4 |
-| Traces | 4 | 4 | 5 | 5 | 4 | 5 |
-| Power | 4 | 3 | 4 | 4 | 3 | 3 |
-| Command line | 4 | 4 | 4 | 4 | 3 | 4 |
-| Skill | 2 | 4 | 4 | 4 | 3 | 3 |
-| Overall | 4 | 4 | 4 | 4 | 4 | 4 |
+| Marks, 1 to 5 | [DeepSeek V4.1 Flash](deepseek-v4.1-flash.md) | [Kimi K3.2 Flash](kimi-k3.2-flash.md) | [GLM 5.3 Flash](glm-5.3-flash.md) | [Qwen4 Max](qwen4-max.md) | [Sonnet 5.5](sonnet-5.5.md) | [Opus 5.5](opus-5.5.md) | [Mistral Nano](mistral-nemochonk-nano-95b.md) |
+|---|---|---|---|---|---|---|---|
+| Browser | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Logs | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Traces | 4 | 4 | 5 | 5 | 4 | 5 | 5 |
+| Power | 4 | 3 | 4 | 4 | 3 | 3 | 4 |
+| Command line | 4 | 4 | 4 | 4 | 3 | 4 | 4 |
+| Skill | 2 | 4 | 4 | 4 | 3 | 3 | 4 |
+| Overall | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
 
 | Marks, 1 to 5 | [DeepSeek V4.1 Flash](measure-deepseek-v4.1-flash.md) | [Opus 5.6](measure-opus-5.6.md) |
 |---|---|---|
@@ -31,7 +31,7 @@ Models agree with each other more easily than people do, and some of their remar
 
 A click on a block of the trace shows the matching log lines. `trace summary` and `trace blocked` answer quickly who waited for whom. Lost data is always said.
 
-## What this branch changes
+## Changed first: cursors and speed
 
 | Point | Raised by | Now |
 |---|---|---|
@@ -49,21 +49,33 @@ A click on a block of the trace shows the matching log lines. `trace summary` an
 | The log filter reacts 160 ms late | both of the second round | After 40 ms, and up to 150 ms only where filtering itself is slow |
 | The skill does not mention current and energy | DeepSeek, Opus 5.5 | One sentence with the command |
 
+## Changed next
+
+| Point | Raised by | Now |
+|---|---|---|
+| Nothing on the page says how to measure; a plain drag over the current does nothing | Mistral, and the first person who tried the cursors | **Measure** in both graphs: a plain drag measures, and a line says what else works |
+| The time range does not reach the logs | Mistral, Qwen | Log lines between the cursors have a coloured edge |
+| The statistics panel is cramped, its columns have no names | Mistral, Qwen, Sonnet, DeepSeek | As high as the graph, threads beside spans, with column names |
+| The search field promises threads and finds only labels | Opus 5.6 | It goes to the next time the thread runs |
+| The number of lines beside a filter counts all lines | Kimi | "4 of 74 lines" |
+| A wrong regular expression keeps the old result without a word | Kimi | The field says so when pointed at |
+| "Settling" looks like a tall block of current | Qwen | "settling", "output off" and "not measured" are written in the graph |
+| Energy of a span on the command line | DeepSeek, Kimi, Sonnet, Opus 5.5, Opus 5.6, Mistral | `trace energy`: every span, every run of one, or a range |
+| `instrument stats` insists on a range and a source | DeepSeek, Opus 5.5, Mistral | Without a range it takes the whole recording, and the source only where there are several |
+| `--session` and `--dir` in different places | GLM, Kimi, Sonnet | Both work everywhere in `sessions` and `trace`, `--dir` also before the subcommand |
+| A search over several sessions does not say which one a hit is from | Opus 5.5 | `@session=ID` before its hits |
+| `blocked` says "never blocked" of a thread that waited 2.4 s for the CPU | Opus 5.5 | It adds that time |
+| `sessions list --with-markers` prints nothing | DeepSeek | "no sessions with markers"; `--limit` counts only those with markers |
+| A literal `\r` at the end of sent lines | GLM, Kimi, Opus 5.5 | Gone; inside a line it stays visible |
+| `trace events` prints 99 events, whatever `--limit` says | Opus 5.6 | Still so, to keep answers short, but it says so and how to go on |
+| A moved or copied session folder looks empty | found while checking | Its own files are used |
+| `sessions search --json` prints nothing when it reaches its limit | found while checking | It answers, with `"truncated": true` |
+
 ## What is left
 
-**Command line**
-- Energy of a span or between two moments of the trace, without converting times by hand. (Kimi, Sonnet, Opus 5.5, Opus 5.6, DeepSeek)
-- `--session` and `--dir` in the same place everywhere. (GLM, Kimi, Sonnet)
-- `sessions search` over several sessions does not say which session a hit is from. (Opus 5.5)
-- A literal `\r` in sent lines. (GLM, Kimi, Opus 5.5)
-- A session folder that was moved or copied looks empty, without an error: its manifest holds absolute paths. (found while checking)
-- `trace events` prints 100 lines at most in its text form, whatever `--limit` says. (Opus 5.6)
-
-**Page**
-- The search field promises threads and finds only labels. (Opus 5.6)
-- The statistics panel is cramped. (Qwen, Sonnet, DeepSeek)
-- The number of lines beside a filter counts all lines, not the matches. (Kimi)
-- "Output off" looks like a tall block of current. (Qwen)
-- Nothing says that a current belongs to another board than the trace. (DeepSeek, Kimi)
-
-**Cursors, later:** keys to move them, more than one pair, the pair in the address of the page.
+- Energy columns in the statistics panel. (Kimi)
+- Nothing says that a current belongs to another board than the trace. (DeepSeek, Kimi) The recording does not know it either.
+- With **Wrap** on, long lines fill a small log pane. (Mistral)
+- **Live** and a field for sending on a finished recording. (Kimi, GLM, Sonnet)
+- `--dir` before `sessions` itself. (Kimi)
+- **Cursors:** keys to move them, more than one pair, the pair in the address of the page. (Opus 5.6)
