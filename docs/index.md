@@ -15,6 +15,7 @@
 - [Window space spec](window-space-spec.md) — proposal for movable views and a layout from YAML.
 - [Instrument contract](instrument-contract.md) — formats, commands and answers for instruments.
 - [Live share design](live-share-design.md) — proposal for read-only session links on a local network.
+- [Ideas, December 2026](ideas/2026-12-brainstorm.md) — 63 proposals for debugging and profiling, with votes; nothing decided.
 - [Development](development.md) — local build and test workflow.
 - [Releasing](releasing.md) — release artifacts and installers.
 - [STM hardware CI](hardware-ci.md) — dedicated lab-runner setup.
