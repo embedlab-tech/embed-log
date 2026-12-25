@@ -22,7 +22,7 @@ use commands::instrument::{cmd_instrument, InstrumentArgs};
 use commands::misc;
 use commands::run::{cmd_run, cmd_run_quick, RunOverrides};
 use commands::schema::cmd_schema;
-use commands::sessions::{cmd_sessions, SessionsCommand};
+use commands::sessions::{cmd_sessions, LogDirArgs, SessionsCommand};
 use commands::skill::cmd_skill;
 use commands::trace::{cmd_trace, TraceCommand};
 use commands::tx::{cmd_tx, parse_duration, TxInput, TxOptions};
@@ -319,12 +319,16 @@ enum Command {
     },
     /// Inspect and export recorded sessions
     Sessions {
+        #[command(flatten)]
+        log_dir: LogDirArgs,
         #[command(subcommand)]
         command: Box<SessionsCommand>,
     },
 
     /// Import Zephyr CTF traces and inspect their derived facts.
     Trace {
+        #[command(flatten)]
+        log_dir: LogDirArgs,
         #[command(subcommand)]
         command: TraceCommand,
     },
@@ -428,8 +432,8 @@ impl Cli {
             Some(Command::Dictionary(args)) => args.json,
             Some(Command::Instrument(args)) => args.machine_output(),
             Some(Command::Watch { command }) => command.machine_output(),
-            Some(Command::Sessions { command }) => command.machine_output(),
-            Some(Command::Trace { command }) => command.machine_output(),
+            Some(Command::Sessions { command, .. }) => command.machine_output(),
+            Some(Command::Trace { command, .. }) => command.machine_output(),
             Some(Command::Hello) | Some(Command::Update { .. }) | None => false,
         }
     }
@@ -605,8 +609,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }) => misc::cmd_doctor(config.as_deref(), &serial, json),
         Some(Command::Ports { json }) => misc::cmd_ports(json),
         Some(Command::Hello) => misc::cmd_hello(),
-        Some(Command::Sessions { command }) => cmd_sessions(*command),
-        Some(Command::Trace { command }) => cmd_trace(command),
+        Some(Command::Sessions { log_dir, command }) => cmd_sessions(log_dir, *command),
+        Some(Command::Trace { log_dir, command }) => cmd_trace(log_dir, command),
         None => {
             let open_browser = !cli.no_open_browser;
             cmd_run(

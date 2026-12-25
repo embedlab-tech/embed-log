@@ -1,6 +1,7 @@
 //! Instrument discovery and control through the daemon's control WebSocket.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -8,11 +9,15 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
 use super::daemon::resolve_mutating_endpoint;
+use super::sessions::{
+    resolve_session, resolve_sessions_dir, LogDirArgs, SessionArg, SessionRecord,
+};
 use super::watch::ControlClient;
 use crate::output::report_json_failure;
 use embed_log_core::config::parse_duration_ns;
 use embed_log_core::instrument::{
-    host_to_recording_t, load_session_recording, recording_clock, stats_json, Range,
+    host_to_recording_t, load_session_recording, recording_clock, stats_json, LoadedRecording,
+    Range,
 };
 
 #[derive(Debug, Args)]
@@ -64,13 +69,13 @@ pub(crate) enum InstrumentCommand {
         #[arg(long)]
         last: String,
     },
-    /// Average, charge and energy for a range of a saved session recording.
+    /// Average, charge and energy of a saved recording, or of a range of it.
     Stats {
-        /// Session id under the logs directory.
-        session: String,
-        /// Configured source name of the recording.
+        #[command(flatten)]
+        session: SessionArg,
+        /// Source name of the recording. Needed only where the session has several.
         #[arg(long)]
-        source: String,
+        source: Option<String>,
         /// Channel id, such as current.
         #[arg(long, default_value = "current")]
         channel: String,
@@ -86,9 +91,8 @@ pub(crate) enum InstrumentCommand {
         /// Receive time sequence of the log record that ends the range.
         #[arg(long)]
         to_seq: Option<u64>,
-        /// Logs directory containing the session.
-        #[arg(long)]
-        dir: Option<PathBuf>,
+        #[command(flatten)]
+        log_dir: LogDirArgs,
         /// Text charge unit: uAh, mAh, Ah or C.
         #[arg(long)]
         charge_unit: Option<String>,
@@ -110,20 +114,20 @@ pub(crate) async fn cmd_instrument(args: InstrumentArgs) -> Result<()> {
         to,
         from_seq,
         to_seq,
-        dir,
+        log_dir,
         charge_unit,
     } = &args.command
     {
         return cmd_instrument_stats(
             args.json,
-            session,
-            source,
+            session.get(),
+            source.as_deref(),
             channel,
             *from,
             *to,
             *from_seq,
             *to_seq,
-            dir.as_deref(),
+            log_dir,
             charge_unit.as_deref(),
         );
     }
@@ -334,34 +338,38 @@ pub(crate) async fn cmd_instrument(args: InstrumentArgs) -> Result<()> {
 fn cmd_instrument_stats(
     json_output: bool,
     session: &str,
-    source: &str,
+    source: Option<&str>,
     channel: &str,
     from: Option<u64>,
     to: Option<u64>,
     from_seq: Option<u64>,
     to_seq: Option<u64>,
-    dir: Option<&Path>,
+    log_dir: &LogDirArgs,
     charge_unit: Option<&str>,
 ) -> Result<()> {
-    let logs_root = dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("logs"));
-    let recording = match load_session_recording(&logs_root, session, source) {
-        Ok(recording) => recording,
+    let logs_root = resolve_sessions_dir(log_dir)?;
+    let found = resolve_session(&logs_root, session)
+        .and_then(|session| pick_recording(&session, source).map(|found| (session, found)));
+    let (session, (source, recording)) = match found {
+        Ok(found) => found,
         Err(error) => {
             return fail(
                 json_output,
                 "NOT_AVAILABLE",
-                error.clone(),
+                format!("{error:#}"),
                 json!({"session": session, "source": source, "dir": logs_root.display().to_string()}),
             )
         }
     };
     let range = match (from, to, from_seq, to_seq) {
+        (None, None, None, None) => Range {
+            from: 0,
+            to: recording.end(),
+        },
         (Some(from), Some(to), None, None) => Range { from, to },
         (None, None, Some(from_seq), Some(to_seq)) => {
             match sequence_range(
-                &logs_root.join(session),
+                &session.dir,
                 recording.metadata(),
                 from_seq,
                 to_seq,
@@ -382,7 +390,7 @@ fn cmd_instrument_stats(
                 json_output,
                 "INVALID_VALUE",
                 format!(
-                    "{} stats needs --from and --to, or --from-seq and --to-seq",
+                    "{} stats needs --from and --to, or --from-seq and --to-seq, or no range for the whole recording",
                     source
                 ),
                 json!({"from": from, "to": to, "from_seq": from_seq, "to_seq": to_seq}),
@@ -440,6 +448,40 @@ fn cmd_instrument_stats(
     Ok(())
 }
 
+/// The recording `source` of a session, or its only one.
+pub(crate) fn pick_recording(
+    session: &SessionRecord,
+    source: Option<&str>,
+) -> Result<(String, Arc<LoadedRecording>)> {
+    let names: Vec<&str> = session
+        .manifest
+        .get("recordings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("source").and_then(Value::as_str))
+        .collect();
+    let source = match (source, names.as_slice()) {
+        (Some(source), _) => source,
+        (None, [only]) => only,
+        (None, []) => anyhow::bail!("session {} has no recorded current", session.id),
+        (None, _) => anyhow::bail!(
+            "session {} has {} recordings; name one of: {}",
+            session.id,
+            names.len(),
+            names.join(", ")
+        ),
+    };
+    let folder = session
+        .dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let root = session.dir.parent().unwrap_or(Path::new("."));
+    let recording = load_session_recording(root, &folder, source).map_err(anyhow::Error::msg)?;
+    Ok((source.to_string(), recording))
+}
+
 fn sequence_range(
     session_dir: &Path,
     metadata: &serde_json::Value,
@@ -480,7 +522,7 @@ fn sequence_range(
     })
 }
 
-fn format_amps_opt(value: Option<f64>) -> String {
+pub(crate) fn format_amps_opt(value: Option<f64>) -> String {
     match value {
         Some(amps) => {
             let abs = amps.abs();
@@ -496,7 +538,7 @@ fn format_amps_opt(value: Option<f64>) -> String {
     }
 }
 
-fn format_charge(charge_c: Option<f64>, unit: Option<&str>) -> String {
+pub(crate) fn format_charge(charge_c: Option<f64>, unit: Option<&str>) -> String {
     let Some(charge) = charge_c else {
         return "unavailable".to_string();
     };
@@ -510,7 +552,7 @@ fn format_charge(charge_c: Option<f64>, unit: Option<&str>) -> String {
     }
 }
 
-fn format_energy(energy_j: Option<f64>) -> String {
+pub(crate) fn format_energy(energy_j: Option<f64>) -> String {
     let Some(energy) = energy_j else {
         return "unavailable".to_string();
     };
@@ -519,7 +561,7 @@ fn format_energy(energy_j: Option<f64>) -> String {
 }
 
 /// Three significant prefixes: micro, milli, whole.
-fn fitting_prefix(value: f64, suffix: &str) -> String {
+pub(crate) fn fitting_prefix(value: f64, suffix: &str) -> String {
     let abs = value.abs();
     if abs < 1e-3 {
         format!("{:.3} µ{}", value * 1e6, suffix)
