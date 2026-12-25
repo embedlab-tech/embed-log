@@ -24,6 +24,14 @@ function timelineCssVariable(name) {
     return value || '#888';
 }
 
+/** Setting a size, even the same one, makes the browser throw the canvas away and build it again. */
+function timelineSizeCanvas(canvas, width, height) {
+    const wide = Math.max(1, Math.round(width));
+    const high = Math.max(1, Math.round(height));
+    if (canvas.width !== wide) canvas.width = wide;
+    if (canvas.height !== high) canvas.height = high;
+}
+
 export class Timeline {
     constructor(options = {}) {
         this.canvas = options.canvas;
@@ -364,8 +372,7 @@ export class Timeline {
         const timeAt = x => this.timeAtPixel(x);
 
         const dpr = typeof devicePixelRatio === 'number' && devicePixelRatio > 0 ? devicePixelRatio : 1;
-        canvas.width = Math.max(1, Math.round(width * dpr));
-        canvas.height = Math.max(1, Math.round(height * dpr));
+        timelineSizeCanvas(canvas, width * dpr, height * dpr);
         const ctx = canvas.getContext('2d');
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, width, height);
@@ -391,6 +398,7 @@ export class Timeline {
             axisHeight,
             xOf,
             timeAt,
+            dpr,
             css: name => (name === '--accent' ? accent : name === '--border' ? border : name === '--text' ? textColor : name === '--bg' ? bg : timelineCssVariable(name)),
         };
         const marks = [];
@@ -484,8 +492,7 @@ export class Timeline {
         const height = rect.height;
         if (overview.hidden || width <= 0 || height <= 0) return;
         const dpr = typeof devicePixelRatio === 'number' && devicePixelRatio > 0 ? devicePixelRatio : 1;
-        overview.width = Math.max(1, Math.round(width * dpr));
-        overview.height = Math.max(1, Math.round(height * dpr));
+        timelineSizeCanvas(overview, width * dpr, height * dpr);
         const ctx = overview.getContext('2d');
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, width, height);

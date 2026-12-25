@@ -16,6 +16,10 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
 
     const traceConfigControllers = new Map();
     const traceControllers = new Set();
+    /** While the user moves the view, this share of it is also loaded on either side. */
+    const TRACE_MOVE_MARGIN = 0.25;
+    /** So long after the last movement, the exact picture is loaded. */
+    const TRACE_SETTLE_MS = 120;
     let traceFreeController = null;
     let traceFreeInitPromise = null;
     const tracePendingProgress = [];
@@ -324,6 +328,10 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
         let traceIdlePromise = Promise.resolve();
         let traceRenderToken = 0;
         let traceRenderRunning = null;
+        let traceDrawFrame = 0;         // the next picture of the data that is already here
+        let traceMoving = false;        // the user is zooming or dragging
+        let traceSettleTimer = null;
+        let traceSettled = null;        // resolves when the exact picture after a movement is wanted
         let traceRenderAgain = false;
         let traceWaitingTimer = null;
         let traceLanesAt = 0;
@@ -619,10 +627,16 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
                 timelineController.marks = [];
                 return;
             }
-            const px = Math.max(16, Math.min(4096, Math.round(rect.width)));
+            // While moving, some more on both sides, so that the next pictures have something to show at the edges.
+            const span = traceView.to - traceView.from;
+            const margin = traceMoving ? Math.round(span * TRACE_MOVE_MARGIN) : 0;
+            const { start, end } = timelineController.boundsValues();
+            const from = Math.max(start, traceView.from - margin);
+            const to = Math.max(from + 1, Math.min(Math.max(end, traceView.to), traceView.to + margin));
+            const px = Math.max(16, Math.min(4096, Math.round(rect.width * (to - from) / Math.max(1, span))));
             let reply;
             try {
-                reply = await handle.query({ get: 'window', from: traceView.from, to: traceView.to, px });
+                reply = await handle.query({ get: 'window', from, to, px });
             } catch (error) {
                 if (token !== traceRenderToken) return;
                 note.textContent = error && error.message ? error.message : String(error);
@@ -638,11 +652,20 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             const markerMoments = await traceMarkerMoments(token);
             if (token !== traceRenderToken || handle !== traceHandle || source !== traceView.source) return;
             traceTrack.setData({ windowReply: reply, lanes: traceLanes, markerMoments, laneFilter });
+            traceDraw();
+            traceUpdateUnitButton();
+            if (!stats.hidden && !traceMoving) await traceRenderStatsPanel(token);
+        }
+
+        /** Shows the data that is here over the range that is wanted now. */
+        function traceDraw() {
+            cancelAnimationFrame(traceDrawFrame);
+            traceDrawFrame = 0;
             timelineController.render();
             traceUpdateRange();
-            traceUpdateUnitButton();
-            if (traceProviderKind === 'http') window.dispatchEvent(new CustomEvent('embed-log:trace-view', { detail: { trace: controller.api } }));
-            if (!stats.hidden) await traceRenderStatsPanel(token);
+            if (traceProviderKind === 'http') window.dispatchEvent(new CustomEvent('embed-log:trace-view', {
+                detail: { trace: controller.api, used: traceLastUsedController === controller },
+            }));
         }
 
         /** A running device shows threads, labels and its tick rate only with time: ask again when a name is new, or now and then. */
@@ -701,13 +724,46 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             else traceScheduleRender();
         }
 
+        /**
+         * The picture follows the hand at once, with the data that is here. New data is asked for one question at a time:
+         * dropping an answer because the hand moved on would leave the old picture standing until it rests.
+         */
         function traceApplyInteractiveView() {
             if (!traceView) return;
             traceMarkUsed();
             traceUpdateFollowButton();
-            traceUpdateAddress();
             traceShowTip(null, null, null);
-            traceScheduleRender();
+            if (!traceDrawFrame) {
+                traceDrawFrame = requestAnimationFrame(() => {
+                    traceDrawFrame = 0;
+                    if (traceShown && traceHandle && traceLanes && traceTrack.windowReply) traceDraw();
+                });
+            }
+            if (!traceMoving) traceUpdateAddress();
+            traceMoving = true;
+            traceFollowRender();
+            if (!traceSettled) {
+                let done;
+                traceSettled = new Promise(resolve => { done = resolve; });
+                traceSettled.done = done;
+            }
+            clearTimeout(traceSettleTimer);
+            traceSettleTimer = setTimeout(traceSettle, TRACE_SETTLE_MS);
+        }
+
+        /** The movement ended: the exact picture of this range, its statistics and its address. */
+        function traceSettle() {
+            clearTimeout(traceSettleTimer);
+            traceMoving = false;
+            traceUpdateAddress();
+            if (traceHandle) traceScheduleRender();
+            traceSettled?.done();
+            traceSettled = null;
+        }
+
+        async function traceIdle() {
+            while (traceSettled) await traceSettled;
+            await traceIdlePromise;
         }
 
         function traceShow(from, to) {
@@ -1429,6 +1485,12 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
                 following: traceView.following,
             }),
             show: (from, to) => traceShow(from, to),
+            /** Like `show`, for a range that changes many times a second. */
+            move: (from, to) => {
+                if (!traceHandle || !traceLanes || !(to > from)) return;
+                timelineController.show(from, to);
+                traceApplyInteractiveView();
+            },
             /** Two moments of the trace with their time on the computer. */
             clock: async () => {
                 if (!traceHandle || !traceLanes) return null;
@@ -1436,7 +1498,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
                 const answers = await Promise.all(ends.map(time => traceHandle.query({ get: 'link', time: Math.round(time) })));
                 return answers.some(answer => !answer || answer.error) ? null : answers;
             },
-            idle: () => traceIdlePromise,
+            idle: () => traceIdle(),
             marks: () => timelineController.marksList(),
         };
         if (traceShown || !window.__embedLogTrace) window.__embedLogTrace = controller.api;

@@ -75,7 +75,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
     let statsAt = 0;
     let statsBusy = false;
     let linked = null;     // the trace whose range is shown, as {trace, line, source, at}
-    let latestTrace = null;
+    let latestTrace = null; // the trace that a link would follow
     let infoAt = 0;
 
     const timeline = new Timeline({
@@ -118,8 +118,8 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
     }
 
     function redraw() {
-        cancelAnimationFrame(animation);
-        animation = shown ? requestAnimationFrame(tick) : 0;
+        // A picture that is already planned stays planned: moving it on every time would skip frames.
+        if (shown && !animation) animation = requestAnimationFrame(tick);
     }
 
     function tick(now) {
@@ -219,7 +219,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
 
     function moveTrace() {
         const range = linkToTrace(linked.line, info?.clock, view.from, view.to);
-        if (range) linked.trace.show(range.from, range.to);
+        if (range) linked.trace.move(range.from, range.to);
         redraw();
     }
 
@@ -328,6 +328,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
         end = dataEnd = 0;
         lead = null;
         statsKey = '';
+        latestTrace = linked ? linked.trace : null;
         track.clear();
         timeline.setBounds(0, 0);
         timeline.clearCursor();
@@ -376,7 +377,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
         shown: visible => {
             shown = !!visible;
             if (shown) changed();
-            else cancelAnimationFrame(animation);
+            else { cancelAnimationFrame(animation); animation = 0; }
         },
         exportTimeline: isDefault ? () => ({ id, title, tracks: [{ source }] }) : null,
     });
@@ -396,10 +397,12 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
             if (shown && !view.following && view.to > dataEnd && performance.now() - lastLoad >= POWER_POLL_MS) load();
         },
         refreshInfo() { info = null; load(); },
-        onTrace(trace) {
+        /** Of several traces, the one that the user moved last is the one to link to. */
+        onTrace(trace, used) {
             part('link').hidden = false;
-            latestTrace = trace;
-            if (linked && linked.trace === trace) showTrace();
+            if (used || !latestTrace) latestTrace = trace;
+            if (linked && linked.trace !== latestTrace) link(latestTrace);
+            else if (linked && linked.trace === trace) showTrace();
         },
         api: {
             view: () => ({ from: view.from, to: view.to, following: view.following, delay_ms: POWER_DELAY / 1e6 }),
@@ -485,7 +488,7 @@ window.addEventListener('embed-log:instrument', event => {
     for (const controller of powerControllers.values()) if (controller.source === msg.source) controller.onMessage(msg);
 });
 window.addEventListener('embed-log:trace-view', event => {
-    for (const controller of powerControllers.values()) controller.onTrace(event.detail.trace);
+    for (const controller of powerControllers.values()) controller.onTrace(event.detail.trace, event.detail.used);
 });
 window.__embedLogTimeline = id => powerControllers.get(id)?.api || null;
 
