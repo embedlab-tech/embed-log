@@ -143,7 +143,10 @@ In source mode without a policy, the output can never be switched on. Loading su
 | --- | --- |
 | Wheel | Zoom at the pointer |
 | Drag | Pan |
-| Shift-drag | Select a range |
+| Shift-drag, or `A` and `B` | Put the measuring cursors |
+| Drag a cursor | Move it |
+| Double-click a block of a trace | A at its start, B at its end |
+| Esc | Remove the cursors |
 | Click | Set the cursor and scroll the logs to the nearest line |
 | Click a log line | Move the cursor there, and the view if needed |
 | `+` `-`, arrow keys, `0` | Zoom, pan, show everything |
@@ -156,6 +159,20 @@ These match the trace viewer; **Zoom to selection** is new for both.
 Zoom goes from the whole session down to 1 ms, and down to 20 µs where full detail was saved. The moment under the pointer stays where it is. While following, zooming with the buttons keeps the newest data at the right edge and **Live** stays on; zooming with the wheel at an older moment turns it off. The vertical scale fits what is visible, so a small current becomes readable when zoomed in. It never changes while a drag is going on.
 
 Statistics cover the selection, or the visible range without one: average, minimum, maximum, charge and calculated energy. Lost samples and settling time are left out and stated. The numbers come from the server and equal `embed-log instrument stats` for the same range.
+
+### Measuring
+
+Cursors A and B are one pair for a trace and the current beside it: placed in one, they appear in the other at the same moment, linked or not. They stay at their moments while the view changes, and a new session starts without them. A cursor outside the view leaves its flag at the edge.
+
+- **Exact:** in a trace a cursor within 8 pixels of an edge takes the time of that edge and its name, for example `manifest_check start`. Alt turns this off. Blocks merged from several have no edges until they are zoomed apart. The current has no edges to snap to.
+- **Below the trace:** both moments, counted from the start of the trace, and the time between them in full.
+- **Below the current:** length, average, minimum, maximum, charge and energy between the cursors, also while one is being moved.
+- **What is missing is said:** a gap in the trace between the cursors; time that was settling or lost in the current; and how far a moment of the trace may be off on the computer's clock when that is more than 1 ms.
+- **Copy** puts the measurement with its session into the clipboard as one line of text.
+
+### Resting
+
+A graph that shows all there is asks for nothing and draws nothing. A finished recording opens whole, without **Live**, and linked to its trace. New data starts the graph again.
 
 ### Units for charge and energy
 

@@ -1,4 +1,5 @@
 // Details, search, statistics. See docs/trace-viewer.md.
+import { timelineMarkName } from './timeline.js';
 
 function tracePanelFixedSignificant(value, digits = 3) {
     const abs = Math.abs(Number(value) || 0);
@@ -292,12 +293,34 @@ export class TraceLanesTrack {
         return hits[0];
     }
 
+    /** The closest edge of a mark in the lane at `y`. Merged marks have no exact edges. */
+    snapAt(x, y, near) {
+        const frame = this.frame;
+        if (!frame) return null;
+        let best = null;
+        for (const mark of this.marks) {
+            if (mark.count > 1 || mark.kind === 'marker' || mark.kind === 'value') continue;
+            if (mark.kind !== 'gap' && (y < mark.y - 1 || y > mark.y + mark.h + 1)) continue;
+            for (const [time, side] of [[mark.start, 'start'], [mark.end, 'end']]) {
+                if (side === 'end' && mark.end === mark.start) continue;
+                const far = Math.abs(frame.xOf(time) - x);
+                // Where one block ends the next one starts: that start is the better name. A span says more than its thread.
+                const rank = far + (side === 'end' ? 1.5 : 0) + (mark.kind === 'span' ? 0 : 0.5);
+                if (far > near || (best && rank >= best.rank)) continue;
+                const name = mark.kind === 'gap' ? 'trace gap' : timelineMarkName(mark);
+                best = { rank, time, name: mark.end > mark.start ? `${name} ${side}` : name };
+            }
+        }
+        return best && { time: best.time, name: best.name };
+    }
+
     async stats(range) {
         if (!this.handle) return null;
         return this.handle.query({ get: 'stats', from: range.from, to: range.to });
     }
 
     draw(ctx, frame) {
+        this.frame = frame;
         const view = frame.view;
         const { width, height, padLeft, padRight, axisWidth, axisHeight } = frame;
         const xOf = frame.xOf;

@@ -5,7 +5,11 @@
 //   draw(ctx, frame)  what to draw for the range [frame.from, frame.to] at frame.width
 //   hitAt(x, y)       what is at a point (a mark with x, y, w, h)
 //   stats(range)      the statistics for a range
+//   snapAt(x, y, near) optional: the closest edge to put a cursor on, as {time, name}
 // The timeline never asks what kind of track it draws.
+
+const TIMELINE_SNAP = 8;    // pixels
+const TIMELINE_GRAB = 5;
 
 function timelinePadLeft() { return 70; }
 function timelinePadRight() { return 8; }
@@ -32,6 +36,13 @@ function timelineSizeCanvas(canvas, width, height) {
     if (canvas.height !== high) canvas.height = high;
 }
 
+/** What a cursor on this mark is called. */
+export function timelineMarkName(mark) {
+    if (mark.kind === 'span') return String(mark.label);
+    if (mark.kind === 'isr') return 'interrupt';
+    return `${mark.lane || mark.label || mark.kind}${mark.state && mark.lane !== 'idle' ? ` ${mark.state}` : ''}`;
+}
+
 export class Timeline {
     constructor(options = {}) {
         this.canvas = options.canvas;
@@ -51,10 +62,19 @@ export class Timeline {
         this.minSpan = options.minSpan === undefined ? 16 : options.minSpan;
         this.geometry = null;
         this.drag = null;
-        this.measurement = null;
+        this.onCursors = options.onCursors || null;
+        this.cursors = [null, null];    // the measuring cursors A and B
+        this.cursorNames = [null, null];
+        this.pointer = null;
+        this.picture = null;            // the picture without cursors, while one is being moved
         this.padLeft = options.padLeft === undefined ? timelinePadLeft() : options.padLeft;
         this.padRight = options.padRight === undefined ? timelinePadRight() : options.padRight;
         this.attachEvents();
+    }
+
+    /** The range between the cursors, or null while one of them is missing. */
+    get measurement() {
+        return this.cursors[0] === null || this.cursors[1] === null ? null : this.cursors.slice();
     }
 
     addTrack(track) {
@@ -84,7 +104,9 @@ export class Timeline {
             }
             const view = this.view;
             if (!view) return;
+            const grabbed = this.cursorAtPixel(xy.x);
             this.drag = {
+                cursor: event.shiftKey ? 1 : grabbed,
                 x: xy.x,
                 y: xy.y,
                 v0: view.from,
@@ -93,8 +115,9 @@ export class Timeline {
                 moved: false,
             };
             if (this.drag.measure) {
-                const time = this.timeAtPixel(xy.x);
-                this.setSelection(time, time);
+                const at = this.snap(xy.x, xy.y, event);
+                this.cursors = [at.time, null];
+                this.cursorNames = [at.name, null];
             }
         });
         canvas.addEventListener('pointermove', event => {
@@ -102,30 +125,36 @@ export class Timeline {
             if (this.drag) {
                 const dx = xy.x - this.drag.x;
                 if (Math.abs(dx) > 3) this.drag.moved = true;
-                if (this.drag.measure) {
-                    const time = this.timeAtPixel(xy.x);
-                    if (!this.measurement) this.setSelection(time, time);
-                    else this.setSelection(this.measurement[0], time);
+                if (this.drag.cursor !== null) {
+                    const at = this.snap(xy.x, xy.y, event);
+                    this.placeCursor(this.drag.cursor, at.time, at.name);
                 } else if (this.drag.moved && this.geometry) {
                     const span = this.drag.v1 - this.drag.v0;
                     const axisWidth = Math.max(1, this.geometry.width - this.padLeft - this.padRight);
                     const perPixel = span / axisWidth;
                     this.emitView(this.drag.v0 - dx * perPixel, this.drag.v1 - dx * perPixel, false);
                 }
-            } else if (this.onHover) {
+                return;
+            }
+            this.pointer = { x: xy.x, y: xy.y, alt: event.altKey };
+            canvas.style.cursor = this.cursorAtPixel(xy.x) === null ? '' : 'ew-resize';
+            if (this.onHover) {
                 const mark = this.markAtPoint(xy.x, xy.y);
                 this.onHover(mark, this.timeAtPixel(xy.x), event.clientX, event.clientY);
             }
         });
         canvas.addEventListener('pointerleave', () => {
+            this.pointer = null;
             if (this.onHover) this.onHover(null, null, null, null);
         });
         canvas.addEventListener('pointerup', event => {
             const drag = this.drag;
             this.drag = null;
+            this.picture = null;
             if (!drag) return;
-            if (drag.measure) {
-                this.notifyMeasure();
+            if (drag.cursor !== null) {
+                if (this.cursors[1] === null && drag.measure) this.clearSelection();    // Shift-click without a drag
+                else this.changedCursors();
                 return;
             }
             if (drag.moved) return;
@@ -135,6 +164,15 @@ export class Timeline {
             const time = this.timeAtPixel(xy.x);
             this.setCursor(time);
             if (this.onSelect) this.onSelect(time, mark);
+        });
+        canvas.addEventListener('pointercancel', () => { this.drag = null; this.picture = null; });
+        canvas.addEventListener('dblclick', event => {
+            const xy = timelineLocalXY(canvas, event);
+            const mark = xy.x < this.padLeft ? null : this.markAtPoint(xy.x, xy.y);
+            // A block of several merged ones has no edges of its own.
+            if (!mark || mark.count > 1 || !(mark.end > mark.start)) return;
+            const name = timelineMarkName(mark);
+            this.setSelection(mark.start, mark.end, [`${name} start`, `${name} end`]);
         });
         canvas.addEventListener('wheel', event => {
             event.preventDefault();
@@ -155,7 +193,6 @@ export class Timeline {
         canvas.addEventListener('keydown', event => {
             const view = this.view;
             if (!view) {
-                if (event.key === 'Escape' && this.measurement) this.clearSelection();
                 return;
             }
             const span = view.to - view.from;
@@ -175,14 +212,21 @@ export class Timeline {
             } else if (event.key === '0') {
                 event.preventDefault();
                 this.fitAll();
-            } else if (event.key === 'Escape' && this.measurement) {
-                event.preventDefault();
-                this.clearSelection();
             }
         });
         if (typeof document !== 'undefined') {
             document.addEventListener('keydown', event => {
-                if (event.key === 'Escape' && this.measurement) this.clearSelection();
+                if (event.key === 'Escape') {
+                    if (this.cursors.some(time => time !== null)) this.clearSelection();
+                    return;
+                }
+                const n = ['a', 'b'].indexOf(event.key.toLowerCase());
+                const typing = event.target?.closest?.('input, textarea, select, [contenteditable]');
+                if (n < 0 || typing || !this.pointer || this.pointer.x < this.padLeft || !this.view
+                    || event.ctrlKey || event.metaKey || event.altKey) return;
+                event.preventDefault();
+                const at = this.snap(this.pointer.x, this.pointer.y, event);
+                this.placeCursor(n, at.time, at.name);
             });
         }
         if (this.overviewCanvas) {
@@ -285,23 +329,48 @@ export class Timeline {
         if (this.view) this.view.cursor = null;
     }
 
-    setSelection(from, to) {
-        this.measurement = [Number(from), Number(to)];
-        this.notifyMeasure();
+    /** Puts both cursors. `quiet`: the change came from another graph and is not reported back. */
+    setSelection(from, to, names = [null, null], quiet = false) {
+        const time = value => (value === null || !Number.isFinite(Number(value)) ? null : Math.round(Number(value)));
+        this.cursors = [time(from), time(to)];
+        this.cursorNames = names.slice();
+        this.changedCursors(quiet);
     }
 
-    clearSelection() {
-        this.clearMeasurement();
+    placeCursor(n, time, name = null) {
+        this.cursors[n] = Math.round(time);
+        this.cursorNames[n] = name;
+        this.changedCursors();
     }
 
-    clearMeasurement() {
-        this.measurement = null;
-        if (this.onMeasure) this.onMeasure(null);
+    clearSelection(quiet = false) {
+        this.setSelection(null, null, undefined, quiet);
     }
 
-    notifyMeasure() {
-        if (!this.onMeasure || !this.measurement) return;
-        this.onMeasure(Math.abs(this.measurement[1] - this.measurement[0]));
+    changedCursors(quiet = false) {
+        this.drawCursorsOnly();
+        const range = this.measurement;
+        if (this.onMeasure) this.onMeasure(range ? Math.abs(range[1] - range[0]) : null);
+        if (this.onCursors) this.onCursors(quiet);
+    }
+
+    /** The cursor whose line is under the pointer: 0, 1 or null. */
+    cursorAtPixel(x) {
+        const far = this.cursors.map(time => (time === null ? Infinity : Math.abs(this.pixelAtTime(time) - x)));
+        const n = far[1] <= far[0] ? 1 : 0;
+        return far[n] <= TIMELINE_GRAB ? n : null;
+    }
+
+    /** The time to put a cursor on: the closest edge under the pointer, unless Alt is held. */
+    snap(x, y, event) {
+        if (!event.altKey) {
+            for (const track of this.tracks) {
+                const edge = track && typeof track.snapAt === 'function' ? track.snapAt(x, y, TIMELINE_SNAP) : null;
+                if (edge) return edge;
+            }
+        }
+        const { start, end } = this.boundsValues();
+        return { time: Math.round(Math.max(start, Math.min(end, this.timeAtPixel(x)))), name: null };
     }
 
     zoomFromCenter(factor) {
@@ -421,17 +490,73 @@ export class Timeline {
             ctx.stroke();
             ctx.restore();
         }
-        if (this.measurement) {
-            const a = this.pixelAtTime(Math.min(...this.measurement));
-            const b = this.pixelAtTime(Math.max(...this.measurement));
-            ctx.save();
-            ctx.fillStyle = accent;
-            ctx.globalAlpha = 0.18;
-            ctx.fillRect(Math.min(a, b), 0, Math.abs(b - a), height);
-            ctx.restore();
-        }
+        if (this.drag && this.drag.cursor !== null) this.keepPicture();
+        else this.picture = null;
+        this.drawCursors(ctx);
         this.drawOverview();
         return marks;
+    }
+
+    /** While a cursor moves, everything else stays: painting a long trace again for every step would lag behind the hand. */
+    keepPicture() {
+        const { width, height } = this.canvas;
+        const copy = this.picture || document.createElement('canvas');
+        timelineSizeCanvas(copy, width, height);
+        const ctx = copy.getContext('2d');
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(this.canvas, 0, 0);
+        this.picture = copy;
+    }
+
+    drawCursorsOnly() {
+        if (!this.canvas || !this.geometry || (typeof this.ready === 'function' && !this.ready())) return;
+        if (!this.picture || this.picture.width !== this.canvas.width || this.picture.height !== this.canvas.height) {
+            this.render();
+            return;
+        }
+        const ctx = this.canvas.getContext('2d');
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+        ctx.drawImage(this.picture, 0, 0);
+        ctx.restore();
+        this.drawCursors(ctx);
+    }
+
+    drawCursors(ctx) {
+        if (this.cursors.every(time => time === null)) return;
+        const { width, height, padLeft, padRight } = this.geometry;
+        const right = width - padRight;
+        const colour = timelineCssVariable('--ansi-3');
+        const x = this.cursors.map(time => (time === null ? null : this.pixelAtTime(time)));
+        const inside = value => Math.max(padLeft, Math.min(right, value));
+        ctx.save();
+        ctx.fillStyle = colour;
+        if (this.measurement) {
+            const [a, b] = x.map(inside).sort((p, q) => p - q);
+            ctx.globalAlpha = 0.14;
+            ctx.fillRect(a, 0, b - a, height);
+            ctx.globalAlpha = 1;
+        }
+        ctx.font = "bold 11px 'JetBrains Mono', ui-monospace, Menlo, monospace";
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'center';
+        x.forEach((at, n) => {
+            if (at === null) return;
+            const seen = at >= padLeft - 0.5 && at <= right + 0.5;
+            const label = seen ? 'AB'[n] : at < padLeft ? `◂${'AB'[n]}` : `${'AB'[n]}▸`;
+            const w = seen ? 13 : 22;
+            // The earlier cursor has its flag on the left, the later one on the right, so that a short range stays readable.
+            const other = x[1 - n];
+            const left = other !== null && (at < other || (at === other && n === 0));
+            const flag = Math.max(padLeft, Math.min(right - w, left ? inside(at) - w : inside(at)));
+            ctx.fillStyle = colour;
+            if (seen) ctx.fillRect(Math.round(at) - 0.75, 0, 1.5, height);
+            ctx.fillRect(flag, height - 14, w, 14);
+            ctx.fillStyle = timelineCssVariable('--bg');
+            ctx.fillText(label, flag + w / 2, height - 7);
+        });
+        ctx.restore();
     }
 
     drawAxis(ctx, box) {

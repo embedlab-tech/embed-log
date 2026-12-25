@@ -175,7 +175,7 @@ Ids and behaviour that the tests use; the look follows `docs/mockups/trace-dock.
 |---|---|
 | `#trace-dock` | inside a view of the [window space](window-space-spec.md): `trace` by default, or a timeline from YAML ([timeline-ui-spec.md](timeline-ui-spec.md)). The default view exists only when the session has a trace. `data-state`: `loading`, `ready` or `error` (`#trace-note` says why) |
 | `#trace-source` | a `<select>`; hidden with a single trace |
-| `#trace-canvas` | the timeline; focusable, with an `aria-label`. Wheel: zoom at the pointer. Drag: pan. Shift-drag: measure. Keys: `+` `-` zoom, arrows pan, `0` fits all. Click: select |
+| `#trace-canvas` | the timeline; focusable, with an `aria-label`. Wheel: zoom at the pointer. Drag: pan. Shift-drag: measure. Double-click: measure this block. Keys: `A` `B` put a cursor at the pointer, Esc removes both, `+` `-` zoom, arrows pan, `0` fits all. Click: select |
 | `#trace-overview` | a canvas with the whole trace; a click moves the view there |
 | `#trace-fit` `#trace-zoom-in` `#trace-zoom-out` | the same as buttons |
 | `#trace-unit` | seconds or kernel ticks; disabled with a `title` that says why when the rate is unknown |
@@ -184,7 +184,7 @@ Ids and behaviour that the tests use; the look follows `docs/mockups/trace-dock.
 | `#trace-tip` | hover text; `hidden` when there is nothing |
 | `#trace-find`, `#trace-find-next` | search field; Enter or the button moves to the next hit and starts again after the last |
 | `#trace-details` | the selected interval: thread, plain words for the state, duration, reason, object, event number, who ran meanwhile, who held the lock |
-| `#trace-measure` | the measured time, `hidden` without a measurement |
+| `#trace-measure` | the time between the cursors, `hidden` without both. Beside it `.trace-cursor-a`, `.trace-cursor-b` and `.trace-cursor-warning` ([timeline-ui-spec.md](timeline-ui-spec.md#measuring)) |
 | `#trace-stats-toggle`, `#trace-stats` | the panel, for the visible range; rows are `[data-cpu=THREAD]`, `[data-span=LABEL]`, `[data-wait=THREAD]`, `tabindex=0`; a click or Enter on a span or wait shows its worst case. `data-complete="false"` when a gap lies in view, and a sentence that says so |
 | `#trace-follow` | live only; `aria-pressed`. On at first; panning or zooming turns it off |
 | `#trace-note` | anything the reader must know, for example that the report holds only a part |

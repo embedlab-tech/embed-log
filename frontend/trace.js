@@ -3,6 +3,7 @@ import { traceDataProviderKind, createTraceProvider } from './traceData.js';
 import { Timeline } from './timeline.js';
 import { TraceLanesTrack, tracePanelBusyShare, tracePanelFormatDuration, tracePanelFormatRange, tracePanelStateWords, tracePanelKeyEntries, tracePanelRenderDetails, tracePanelRenderStats } from './tracePanels.js';
 import { state, PANES, TABS } from './state.js';
+import { measureCopy, measureParts } from './measure.js';
 import { windowSpaceRegisterView, windowSpaceRegisteredElement, windowSpaceInsertViewRow, windowSpaceInsertViewInRow, windowSpaceGetLayout, windowSpaceFindView, windowSpaceApplySaved, windowSpaceViewIds } from './windowSpace.js';
 import { rebuildLayout } from './tabcreate.js';
 import { getLine, markerRawIndex, scrollPaneToTraceNs, scrollPaneToTs, syncPanes } from './lines.js';
@@ -80,8 +81,16 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             `        <div id="${id('trace-stats')}" class="trace-stats" hidden></div>`,
             '    </div>',
             `    <canvas id="${id('trace-overview')}" class="trace-overview" tabindex="0" aria-label="Overview of the whole trace"></canvas>`,
-            `    <div id="${id('trace-details')}" class="trace-details"></div>`,
-            `    <div id="${id('trace-measure')}" class="trace-measure" hidden></div>`,
+            '    <div class="trace-foot">',
+            `        <div id="${id('trace-details')}" class="trace-details"></div>`,
+            '        <div class="trace-cursors" hidden>',
+            '            <span class="trace-cursor-a"></span><span class="trace-cursor-b"></span>',
+            `            <span id="${id('trace-measure')}" class="trace-measure" title="Time between the cursors" hidden></span>`,
+            '            <span class="trace-cursor-warning" role="status"></span>',
+            '            <button class="trace-cursors-copy" type="button" title="Copy this measurement as one line of text">Copy</button>',
+            '            <button class="trace-cursors-clear" type="button" title="Remove the cursors (Esc)" aria-label="Remove the cursors">×</button>',
+            '        </div>',
+            '    </div>',
             `    <div id="${id('trace-tip')}" class="trace-tip" hidden></div>`,
             '</div>',
         ].join('\n');
@@ -247,6 +256,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
         const tip = el('.trace-tip');
         const details = el('.trace-details');
         const measure = el('.trace-measure');
+        const cursorsLine = el('.trace-cursors');
         const statsToggle = el('.trace-stats-toggle');
         const stats = el('.trace-stats');
         const findInput = el('.trace-find');
@@ -382,7 +392,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             onViewChange: (from, to, following) => traceApplyInteractiveView(from, to, following),
             onSelect: (time, mark) => traceSelectAt(time, mark),
             onHover: (mark, time, clientX, clientY) => traceShowTip(mark, clientX, clientY),
-            onMeasure: ns => traceShowMeasure(ns),
+            onCursors: quiet => traceShowCursors(quiet),
         });
 
         function traceFreeViewId() {
@@ -766,6 +776,59 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             await traceIdlePromise;
         }
 
+        let traceCursorsAsked = 0;
+
+        /** The line with A, B and the time between them. */
+        function traceShowCursors(quiet) {
+            if (!quiet) traceMarkUsed();
+            const times = timelineController.cursors;
+            const names = timelineController.cursorNames;
+            const parts = measureParts(times, names, traceLanes ? Number(traceLanes.start) || 0 : 0);
+            const textOf = key => parts.find(part => part.key === key)?.text || '';
+            cursorsLine.hidden = !parts.length;
+            cursorsLine.querySelector('.trace-cursor-a').textContent = textOf('a');
+            cursorsLine.querySelector('.trace-cursor-b').textContent = textOf('b');
+            const delta = textOf('delta');
+            const rate = traceLanes && traceLanes.ticks_per_sec;
+            const ticks = delta && traceView.unit === 'ticks' && rate > 0
+                ? `Δ ${Math.round(Math.abs(times[1] - times[0]) * rate / 1e9)} ticks` : delta;
+            measure.textContent = ticks;
+            measure.hidden = !ticks;
+            traceWarnOfGaps();
+            if (traceProviderKind === 'http') {
+                window.dispatchEvent(new CustomEvent('embed-log:trace-cursors', {
+                    detail: { trace: controller.api, times: times.slice(), names: names.slice(), quiet },
+                }));
+            }
+        }
+
+        /** Events that were lost between the cursors may hide what is measured there. */
+        async function traceWarnOfGaps() {
+            const mine = ++traceCursorsAsked;
+            const warning = cursorsLine.querySelector('.trace-cursor-warning');
+            const range = timelineController.measurement;
+            if (!range || !traceHandle || timelineController.drag) {
+                if (!range) warning.textContent = '';
+                return;
+            }
+            const [from, to] = range.sort((a, b) => a - b);
+            let gaps = [];
+            try {
+                if (to > from) gaps = (await traceHandle.query({ get: 'window', from, to, px: 16 })).gaps || [];
+            } catch (_) {}
+            if (mine !== traceCursorsAsked) return;
+            const events = gaps.reduce((sum, gap) => sum + (Number(gap.events) || 0), 0);
+            warning.textContent = gaps.length ? `trace gap between A and B${events ? `, ${events} events missing` : ''}` : '';
+        }
+
+        function traceCopyCursors() {
+            const parts = [traceView.source, cursorsLine.querySelector('.trace-cursor-a').textContent,
+                cursorsLine.querySelector('.trace-cursor-b').textContent, measure.textContent,
+                cursorsLine.querySelector('.trace-cursor-warning').textContent];
+            const session = traceSessionId || (window.__embedLogSession && window.__embedLogSession.id);
+            return measureCopy([session, ...parts].filter(Boolean).join(' | '));
+        }
+
         function traceShow(from, to) {
             if (!traceHandle || !traceView || !traceLanes) return Promise.resolve();
             traceMarkUsed();
@@ -778,17 +841,6 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             traceUpdateFollowButton();
             traceUpdateAddress();
             return traceScheduleRender();
-        }
-
-        function traceShowMeasure(ns) {
-            if (!measure) return;
-            if (ns === null || ns === undefined) {
-                measure.hidden = true;
-                measure.textContent = '';
-                return;
-            }
-            measure.textContent = tracePanelFormatDuration(ns, traceLanes && traceLanes.ticks_per_sec, traceView.unit);
-            measure.hidden = false;
         }
 
         function traceShowTip(mark, clientX, clientY) {
@@ -1047,6 +1099,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             traceHandle = null;
             traceTrack.setHandle(null);
             traceLanes = null;
+            if (timelineController.cursors.some(time => time !== null)) timelineController.clearSelection();
             traceDock.dataset.state = 'loading';
             note.textContent = 'Loading trace… 0%';
             const descriptor = traces.find(item => item.source === source);
@@ -1474,6 +1527,12 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             }
         });
         findNext.addEventListener('click', () => traceSearchStep());
+        cursorsLine.querySelector('.trace-cursors-clear').addEventListener('click', () => timelineController.clearSelection());
+        cursorsLine.querySelector('.trace-cursors-copy').addEventListener('click', async event => {
+            const button = event.currentTarget;
+            button.textContent = await traceCopyCursors() ? 'Copied' : 'Not copied';
+            setTimeout(() => { button.textContent = 'Copy'; }, 1200);
+        });
 
         controller.api = {
             view: () => ({
@@ -1499,6 +1558,13 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
                 return answers.some(answer => !answer || answer.error) ? null : answers;
             },
             idle: () => traceIdle(),
+            cursors: () => ({ times: timelineController.cursors.slice(), names: timelineController.cursorNames.slice() }),
+            setCursors: (times, names) => timelineController.setSelection(times[0], times[1], names, true),
+            /** How exactly this moment is known on the clock of the computer. */
+            uncertainty: async time => {
+                const reply = traceHandle && await traceHandle.query({ get: 'link', time: Math.round(time) });
+                return reply && Number.isFinite(reply.uncertainty_ns) ? reply.uncertainty_ns : null;
+            },
             marks: () => timelineController.marksList(),
         };
         if (traceShown || !window.__embedLogTrace) window.__embedLogTrace = controller.api;
