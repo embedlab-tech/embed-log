@@ -98,11 +98,36 @@ export function _lineClass(line, idx, paneId) {
         ? " " + line.pluginClassNames.join(" ")
         : "";
     return "log-line"
+        + (_isMeasured(line) ? " measured" : "")
         + (line.isTx ? " tx-line" : "")
         + _lineLevelClass(line, paneId)
         + pluginClasses
         + (state.selected[paneId].has(idx) ? " selected" : "");
 }
+
+// What lies between the measuring cursors of a graph, or null.
+let _measured = null;
+
+function _isMeasured(line) {
+    if (!_measured) return false;
+    // A line that came with the trace has its exact moment there; others have the time they were received.
+    if (_measured.source && line.traceSource === _measured.source && Number.isFinite(line.traceNs)) {
+        return line.traceNs >= _measured.from && line.traceNs <= _measured.to;
+    }
+    const host = Number.isFinite(line.absNum) ? line.absNum : line.numTs;
+    return Number.isFinite(_measured.hostFrom) && host >= _measured.hostFrom && host <= _measured.hostTo;
+}
+
+window.addEventListener("embed-log:measured-range", event => {
+    if (!_measured && !event.detail) return;
+    _measured = event.detail;
+    for (const [paneId, vp] of _virtualPanes) {
+        for (const [rawIndex, div] of vp.rendered) {
+            const line = getLine(paneId, rawIndex);
+            if (line) div.classList.toggle("measured", _isMeasured(line));
+        }
+    }
+});
 
 // Lines with a detected level use its class; sources without a level profile
 // (`levels: off`) keep the legacy tag-based coloring.
@@ -920,9 +945,10 @@ function _updatePaneStats(paneId) {
     const el = document.querySelector(`.pane-stats[data-pane-stats="${paneId}"]`);
     if (!el) return;
     const lines = state.rawLines[paneId] || [];
-    el.textContent = lines.length
-        ? _formatStatsText(lines.length, _paneBytes.get(paneId) || 0)
-        : "";
+    const vp = _virtualPanes.get(paneId);
+    const shown = vp ? _visibleCount(paneId, vp) : lines.length;
+    const all = _formatStatsText(lines.length, _paneBytes.get(paneId) || 0);
+    el.textContent = !lines.length ? "" : shown < lines.length ? `${_formatInt(shown)} of ${all}` : all;
 }
 
 // Per scope, map each numeric record identity to its loaded-copy count.
@@ -1150,6 +1176,7 @@ export function rerenderPane(paneId) {
 
     const vp = _getVirtual(paneId);
     if (!vp) return;
+    _updatePaneStats(paneId);   // a filter may have changed how many are shown
 
     const lines = state.rawLines[paneId] || [];
     if (!lines.length) {

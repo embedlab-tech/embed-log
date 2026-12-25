@@ -25,6 +25,20 @@ test('toolbar total counts each line once when a merged pane repeats its sources
   await expect(page.locator('#toolbar-stats')).toHaveText('· 3 lines · 22 B');
 });
 
+test('a filtered pane says how many of its lines it shows', async ({ page }) => {
+  await serve(page, [{ label: 'Sources', panes: ['A', 'B'] }]);
+  const stats = page.locator('.pane-stats[data-pane-stats="A"]'), input = page.locator('.filter-input[data-pane="A"]');
+  await expect(stats).toHaveText('2 lines · 18 B');
+  await input.fill('two');
+  await expect(stats).toHaveText('1 of 2 lines · 18 B');
+  await input.fill('two[');
+  await expect(input).toHaveAttribute('title', /last valid filter/);
+  await expect(stats).toHaveText('1 of 2 lines · 18 B');
+  await input.fill('');
+  await expect(stats).toHaveText('2 lines · 18 B');
+  await expect(input).toHaveAttribute('title', '');
+});
+
 test('toolbar total counts merged lines whose sources have no pane of their own', async ({ page }) => {
   await serve(page, [{ label: 'Merged', panes: ['ALL'] }]);
   await expect(page.locator('#toolbar-stats')).toHaveText('· 3 lines · 22 B');
@@ -82,6 +96,24 @@ test('overlapping merges count loaded copies and keep original bytes in a snapsh
   await expect(total).toHaveText('· 4 lines · 21 B');
   send({ type: 'clear_logs', pane: 'BC' });
   await expect(total).toHaveText('· 1 lines · 5 B');
+});
+
+test('lines between the measuring cursors are marked, also after scrolling or a new line', async ({ page }) => {
+  await serve(page, [{ label: 'Sources', panes: ['A', 'B'] }]);
+  await expect(page.locator('#log-A .log-line')).toHaveCount(2);
+  const marked = page.locator('#log-A .log-line.measured');
+  const tell = range => page.evaluate(detail => window.dispatchEvent(new CustomEvent('embed-log:measured-range', { detail })), range);
+  await page.evaluate(async () => {
+    const { appendLineBatch } = await import('/lines.js');
+    window.__add = (n, at) => appendLineBatch([{ paneId: 'A', ts: '12:00:00', rawText: `at ${at}`, isTx: false, meta: { sequence: n, absNum: at, numTs: at } }]);
+    window.__add(10, 1000); window.__add(11, 2000);
+  });
+  await tell({ source: null, hostFrom: 1500, hostTo: 3000 });
+  await expect(marked).toHaveText([/at 2000/]);
+  await page.evaluate(() => { window.__add(12, 2500); window.__add(13, 3500); });
+  await expect(marked).toHaveText([/at 2000/, /at 2500/]);
+  await tell(null);
+  await expect(marked).toHaveCount(0);
 });
 
 test('split-tabs and per-pane wrap buttons show their state', async ({ page }) => {

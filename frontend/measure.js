@@ -3,6 +3,9 @@
 
 const MEASURE_UNITS = [[1e9, 's', 6], [1e6, 'ms', 6], [1e3, 'µs', 3], [1, 'ns', 0]];
 
+/** Shown while measuring until there is a cursor. */
+export const MEASURE_HINT = 'Drag over the graph, double-click a block, or point and press A and B. Esc ends.';
+
 /** A time in full: 1872361700 → '1.872362 s', 57342194 → '57.342194 ms'. A cursor is as exact as the trace, not as the pixel. */
 export function measureTime(ns, unitOf = ns) {
     const value = Number(ns) || 0;
@@ -35,6 +38,11 @@ export function measureMissing(s, rangeNs) {
 function measureShort(ns) {
     const [factor, unit] = MEASURE_UNITS.find(([f]) => Math.abs(ns) >= f) || MEASURE_UNITS[MEASURE_UNITS.length - 1];
     return `${Number((ns / factor).toPrecision(3))} ${unit}`;
+}
+
+/** Tells the log panes which lines lie between the cursors, or with null that nothing is measured. */
+export function measureTellLogs(range) {
+    window.dispatchEvent(new CustomEvent('embed-log:measured-range', { detail: range }));
 }
 
 /** Copies without the clipboard interface too, which a page has only over https or on localhost. */

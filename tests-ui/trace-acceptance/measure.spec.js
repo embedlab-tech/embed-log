@@ -78,6 +78,48 @@ test('double-click measures a block exactly, and A and B snap to edges', async (
   expect((await cursors(page)).times).toEqual(moved);
 });
 
+test('Measure makes a plain drag measure', async ({ page, open }) => {
+  const dock = await open([trace('busy')]), box = await dock.canvas.boundingBox();
+  const hint = page.locator('.trace-measure-hint'), toggle = page.locator('.trace-measure-toggle');
+  const drag = async () => {
+    await page.mouse.move(box.x + 300, box.y + 60);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 700, box.y + 60, { steps: 6 });
+    await page.mouse.up();
+  };
+  await expect(hint).toBeHidden();
+  await toggle.click();
+  await expect(hint).toBeVisible();
+  const before = await dock.view();
+  await drag();
+  const [a, b] = (await cursors(page)).times;
+  expect(b).toBeGreaterThan(a);
+  expect(await dock.view(), 'the view stays').toMatchObject({ from: before.from, to: before.to });
+  await expect(hint).toBeHidden();
+  await page.mouse.click(box.x + 400, box.y + 60);
+  expect((await cursors(page)).times, 'a click still selects').toEqual([a, b]);
+  await page.keyboard.press('Escape');
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Escape');
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await drag();
+  expect((await cursors(page)).times).toEqual([null, null]);
+});
+
+test('a search for a thread goes to the next time it runs', async ({ page, open }) => {
+  const dock = await open([trace('capture')]);
+  const seen = [];
+  await page.locator('#trace-find').fill('storage');
+  for (let n = 0; n < 3; n++) {
+    await page.keyboard.press('Enter');
+    await expect.poll(async () => (await dock.view()).cursor).toBeGreaterThan(seen.at(-1) ?? -1);
+    await dock.idle();
+    seen.push((await dock.view()).cursor);
+    expect((await dock.marks('state')).some(m => m.lane === 'storage' && m.state === 'running' && m.start === seen.at(-1)), `run ${n}`).toBe(true);
+    await expect(page.locator('#trace-note')).toHaveText('Thread storage');
+  }
+});
+
 test('letters typed into a field place no cursor', async ({ page, open }) => {
   const dock = await open([trace('busy')]), box = await dock.canvas.boundingBox();
   await page.locator('#trace-find').focus();

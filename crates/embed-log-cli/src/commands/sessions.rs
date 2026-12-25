@@ -19,21 +19,50 @@ use crate::commands::daemon::{http_post_json, resolve_mutating_endpoint};
 use crate::util::open_url_in_default_browser;
 
 /// Shared `--dir`/`--config` args for resolving which logs directory a
-/// `sessions` command operates on. Flattened into every subcommand so the
-/// flags and resolution order are identical everywhere — see
+/// `sessions` or `trace` command operates on. They belong to the group and are
+/// global, so they work before and after the subcommand — see
 /// [`resolve_sessions_dir`].
-#[derive(Clone, Debug, clap::Args)]
+#[derive(Clone, Debug, Default, clap::Args)]
 pub(crate) struct LogDirArgs {
     /// Logs directory to inspect. Wins over --config/any resolved config. If
     /// omitted, resolved from --config (or the same env-var/default lookup
     /// `run` uses), reading that config's `logs.dir`; falls back to ./logs
     /// if no config file is found.
-    #[arg(long, alias = "log-dir")]
+    #[arg(long, alias = "log-dir", global = true)]
     dir: Option<PathBuf>,
     /// Config file to read the logs directory from when --dir is not given.
     /// Defaults to EMBED_LOG_CONFIG_YML_PATH, then embed-log.yml (same as `run`).
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     config: Option<PathBuf>,
+}
+
+/// The session a command works on: `sessions read ID` or `sessions read --session ID`.
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct SessionArg {
+    /// Session id, unique prefix, or `latest`.
+    #[arg(
+        id = "session_id",
+        value_name = "SESSION",
+        required_unless_present = "session"
+    )]
+    positional: Option<String>,
+    /// The same as the positional session.
+    #[arg(
+        id = "session",
+        long = "session",
+        value_name = "SESSION",
+        conflicts_with = "session_id"
+    )]
+    flag: Option<String>,
+}
+
+impl SessionArg {
+    pub(crate) fn get(&self) -> &str {
+        self.positional
+            .as_deref()
+            .or(self.flag.as_deref())
+            .unwrap_or_default()
+    }
 }
 
 /// Resolve which logs directory a `sessions` command should use. Precedence:
@@ -89,7 +118,8 @@ pub(crate) enum SessionsCommand {
     },
     /// Import an offline, absolutely timestamped log file into a saved session.
     Import {
-        session_id: String,
+        #[command(flatten)]
+        session_id: SessionArg,
         /// External log file to copy into the session.
         #[arg(long)]
         file: PathBuf,
@@ -102,16 +132,12 @@ pub(crate) enum SessionsCommand {
         /// Display label for the imported pane. Defaults to --source.
         #[arg(long)]
         label: Option<String>,
-        #[command(flatten)]
-        log_dir: LogDirArgs,
         /// Machine-readable JSON output.
         #[arg(long)]
         json: bool,
     },
     /// List sessions under a log directory.
     List {
-        #[command(flatten)]
-        log_dir: LogDirArgs,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -121,23 +147,20 @@ pub(crate) enum SessionsCommand {
     },
     /// Show one session manifest.
     Info {
-        session_id: String,
         #[command(flatten)]
-        log_dir: LogDirArgs,
+        session_id: SessionArg,
         #[arg(long)]
         json: bool,
     },
     /// Open a session's self-contained HTML report in the default browser.
     Open {
-        session_id: String,
         #[command(flatten)]
-        log_dir: LogDirArgs,
+        session_id: SessionArg,
     },
     /// Export a session as HTML or raw merged text.
     Export {
-        session_id: String,
         #[command(flatten)]
-        log_dir: LogDirArgs,
+        session_id: SessionArg,
         #[arg(long)]
         output: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = ExportFormat::Html)]
@@ -149,9 +172,8 @@ pub(crate) enum SessionsCommand {
     /// Print or follow the session-wide combined JSONL stream.
     #[command(visible_alias = "tail-combined")]
     Combined {
-        session_id: String,
         #[command(flatten)]
-        log_dir: LogDirArgs,
+        session_id: SessionArg,
         #[arg(long)]
         follow: bool,
         #[arg(long, alias = "last")]
@@ -165,9 +187,8 @@ pub(crate) enum SessionsCommand {
     },
     /// Read a bounded page from the session-global combined sequence.
     Read {
-        session_id: String,
         #[command(flatten)]
-        log_dir: LogDirArgs,
+        session_id: SessionArg,
         /// Return only records from this source while keeping a global cursor.
         #[arg(long)]
         source: Option<String>,
@@ -198,9 +219,8 @@ pub(crate) enum SessionsCommand {
     },
     /// Read bounded cross-source context around a sequence.
     Around {
-        session_id: String,
         #[command(flatten)]
-        log_dir: LogDirArgs,
+        session_id: SessionArg,
         /// Target session-global sequence.
         #[arg(long)]
         sequence: u64,
@@ -228,9 +248,8 @@ pub(crate) enum SessionsCommand {
     },
     /// Show a token-efficient overview of one session (recommended first call for agents).
     Summary {
-        session_id: String,
         #[command(flatten)]
-        log_dir: LogDirArgs,
+        session_id: SessionArg,
         #[arg(long)]
         json: bool,
         /// Include redundant materialized merge records from legacy sessions.
@@ -242,8 +261,6 @@ pub(crate) enum SessionsCommand {
         long_about = "Search all session combined.jsonl files under a log directory.\n\nExamples:\n  embed-log sessions search --dir logs --source DUT\n  embed-log sessions search --dir logs --source DUT --from 2026-07-03T09:00:00 --to 2026-07-03T15:00:00\n  embed-log sessions search --dir logs --job nightly-42 --kind udp --contains timeout\n  embed-log sessions search --dir logs --contains panic --regex 'ERROR|WARN'\n\nTime filters accept RFC3339 (with timezone) or local wall-clock forms like 2026-07-03T09:00:00 or 2026-07-03 09:00:00."
     )]
     Search {
-        #[command(flatten)]
-        log_dir: Box<LogDirArgs>,
         /// Restrict to session ids or unique prefixes. Repeatable.
         #[arg(long = "session")]
         sessions: Vec<String>,
@@ -352,24 +369,28 @@ pub(crate) struct SessionRecord {
 }
 
 /// Dispatch `embed-log sessions`.
-pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
+pub(crate) fn cmd_sessions(log_dir: LogDirArgs, command: SessionsCommand) -> Result<()> {
     match command {
         SessionsCommand::New {
             title,
             instance,
             url,
             json,
-        } => create_titled_session(instance.as_deref(), url.as_deref(), &title, json),
+        } => {
+            if log_dir.dir.is_some() || log_dir.config.is_some() {
+                anyhow::bail!("sessions new works on a running server; use --instance or --url");
+            }
+            create_titled_session(instance.as_deref(), url.as_deref(), &title, json)
+        }
         SessionsCommand::Import {
             session_id,
             file,
             source,
             tab,
             label,
-            log_dir,
             json,
         } => crate::commands::session_import::import_session(
-            &session_id,
+            session_id.get(),
             &log_dir,
             &file,
             source.as_deref(),
@@ -378,7 +399,6 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             json,
         ),
         SessionsCommand::List {
-            log_dir,
             json,
             limit,
             with_markers,
@@ -386,17 +406,12 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             let dir = resolve_sessions_dir(&log_dir)?;
             list_sessions(&dir, json, limit, with_markers)
         }
-        SessionsCommand::Info {
-            session_id,
-            log_dir,
-            json,
-        } => {
+        SessionsCommand::Info { session_id, json } => {
             let dir = resolve_sessions_dir(&log_dir)?;
-            show_session_info(&dir, &session_id, json)
+            show_session_info(&dir, session_id.get(), json)
         }
         SessionsCommand::Combined {
             session_id,
-            log_dir,
             follow,
             lines,
             format,
@@ -405,7 +420,7 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             let dir = resolve_sessions_dir(&log_dir)?;
             show_session_combined(
                 &dir,
-                &session_id,
+                session_id.get(),
                 follow,
                 lines,
                 format,
@@ -414,7 +429,6 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
         }
         SessionsCommand::Read {
             session_id,
-            log_dir,
             source,
             after,
             last,
@@ -428,7 +442,7 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             let dir = resolve_sessions_dir(&log_dir)?;
             read_session(
                 &dir,
-                &session_id,
+                session_id.get(),
                 ReadOptions {
                     source,
                     after,
@@ -444,7 +458,6 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
         }
         SessionsCommand::Around {
             session_id,
-            log_dir,
             sequence,
             before,
             after,
@@ -457,7 +470,7 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
             let dir = resolve_sessions_dir(&log_dir)?;
             around_session(
                 &dir,
-                &session_id,
+                session_id.get(),
                 AroundOptions {
                     sequence,
                     before,
@@ -472,15 +485,13 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
         }
         SessionsCommand::Summary {
             session_id,
-            log_dir,
             json,
             include_materialized_merges,
         } => {
             let dir = resolve_sessions_dir(&log_dir)?;
-            show_session_summary(&dir, &session_id, json, include_materialized_merges)
+            show_session_summary(&dir, session_id.get(), json, include_materialized_merges)
         }
         SessionsCommand::Search {
-            log_dir,
             sessions,
             job,
             sources,
@@ -552,12 +563,9 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
                 search_sessions(&dir, filters, json)
             }
         }
-        SessionsCommand::Open {
-            session_id,
-            log_dir,
-        } => {
+        SessionsCommand::Open { session_id } => {
             let dir = resolve_sessions_dir(&log_dir)?;
-            let session = resolve_session(&dir, &session_id)?;
+            let session = resolve_session(&dir, session_id.get())?;
             let html = session.dir.join("session.html");
             // Explicit open always refreshes through the canonical exporter so
             // stale or pre-atomic reports are repaired before the browser opens.
@@ -570,13 +578,12 @@ pub(crate) fn cmd_sessions(command: SessionsCommand) -> Result<()> {
         }
         SessionsCommand::Export {
             session_id,
-            log_dir,
             output,
             format,
             max_trace_mb,
         } => {
             let dir = resolve_sessions_dir(&log_dir)?;
-            let session = resolve_session(&dir, &session_id)?;
+            let session = resolve_session(&dir, session_id.get())?;
             match format {
                 ExportFormat::Html => {
                     let output = output.unwrap_or_else(|| session.dir.join("session.html"));
@@ -658,12 +665,16 @@ fn validate_session_title(title: &str) -> Result<()> {
 
 fn list_sessions(dir: &Path, json: bool, limit: Option<usize>, with_markers: bool) -> Result<()> {
     let mut sessions = load_sessions(dir)?;
+    // Filter first, so that --limit counts the sessions that are printed.
+    if with_markers {
+        sessions.retain(|s| count_markers_in_session(&s.dir) > 0);
+    }
     if let Some(limit) = limit {
         sessions.truncate(limit);
     }
-    // Apply --with-markers filter before any output (JSON or human).
-    if with_markers {
-        sessions.retain(|s| count_markers_in_session(&s.dir) > 0);
+    if sessions.is_empty() && !json {
+        let what = if with_markers { "with markers " } else { "" };
+        eprintln!("sessions: no sessions {what}found under {}", dir.display());
     }
 
     if json {
@@ -757,11 +768,12 @@ pub(crate) fn load_sessions(log_dir: &Path) -> Result<Vec<SessionRecord>> {
         if !manifest_path.exists() {
             continue;
         }
-        let manifest: serde_json::Value = serde_json::from_str(
+        let mut manifest: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(&manifest_path)
                 .with_context(|| format!("read {}", manifest_path.display()))?,
         )
         .with_context(|| format!("parse {}", manifest_path.display()))?;
+        relocate_manifest(&mut manifest, &dir);
         let id = manifest
             .get("session_id")
             .and_then(|v| v.as_str())
@@ -776,6 +788,33 @@ pub(crate) fn load_sessions(log_dir: &Path) -> Result<Vec<SessionRecord>> {
 
     sessions.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(sessions)
+}
+
+/// A manifest names its files with the path they were recorded at. In a session folder that was moved or copied, the
+/// files beside the manifest are the ones meant.
+pub(crate) fn relocate_manifest(manifest: &mut serde_json::Value, dir: &Path) {
+    let relocate = |value: &mut serde_json::Value| {
+        let Some(stored) = value.as_str().map(PathBuf::from) else {
+            return;
+        };
+        let Some(name) = stored.file_name() else {
+            return;
+        };
+        let here = dir.join(name);
+        let same = matches!((stored.canonicalize(), here.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        if !same && here.is_file() {
+            *value = serde_json::json!(here);
+        }
+    };
+    if let Some(file) = manifest.get_mut("combined_file") {
+        relocate(file);
+    }
+    if let Some(files) = manifest
+        .get_mut("source_files")
+        .and_then(|files| files.as_object_mut())
+    {
+        files.values_mut().for_each(relocate);
+    }
 }
 
 /// Resolve a session by exact id, unique id prefix, or the literal `latest`
@@ -1331,6 +1370,8 @@ fn compact_message(record: &serde_json::Value) -> String {
             .unwrap_or(""),
         &clock,
     )
+    // The end of a line sent with CR LF, not part of what it says.
+    .trim_end_matches('\r')
     .replace('\r', "\\r")
     .replace('\n', "\\n")
 }
@@ -1725,21 +1766,19 @@ fn search_sessions(dir: &Path, mut filters: SearchFilters, json: bool) -> Result
 
     let sessions = load_sessions(dir)?;
     resolve_latest_session_filter(&mut filters, &sessions);
+    let only = only_session(&sessions, &filters);
     let mut matches = 0usize;
     let mut json_records = Vec::new();
+    let mut truncated = false;
 
-    for session in sessions
+    'sessions: for session in sessions
         .iter()
         .filter(|session| filters.matches_session(session))
     {
-        let path = match manifest_combined_file(session) {
-            Ok(path) => path,
-            Err(_) => continue,
+        let Some(file) = open_to_search(session) else {
+            continue;
         };
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(_) => continue,
-        };
+        let mut named = only.is_some();
         let reader = BufReader::new(file);
         for line_result in reader.lines() {
             let line = match line_result {
@@ -1756,16 +1795,19 @@ fn search_sessions(dir: &Path, mut filters: SearchFilters, json: bool) -> Result
             matches += 1;
             if !filters.count {
                 if json {
-                    json_records.push(compact_tuple(&entry, TimeDisplay::Relative));
+                    let session = only.is_none().then_some(session.id.as_str());
+                    json_records.push(search_tuple(&entry, session));
                 } else {
+                    if !named {
+                        println!("@session={}", session.id);
+                        named = true;
+                    }
                     println!("{}", compact_text(&entry, TimeDisplay::Relative));
                 }
             }
             if filters.limit.is_some_and(|limit| matches >= limit) {
-                if filters.count {
-                    println!("{matches}");
-                }
-                return Ok(());
+                truncated = true;
+                break 'sessions;
             }
         }
     }
@@ -1773,19 +1815,57 @@ fn search_sessions(dir: &Path, mut filters: SearchFilters, json: bool) -> Result
     if filters.count {
         println!("{matches}");
     } else if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "session_id": serde_json::Value::Null,
-                "fields": ["time", "sequence", "source", "index", "message"],
-                "records": json_records,
-                "next_cursor": 0,
-                "truncated": false,
-                "invalid_records": 0,
-            })
-        );
+        println!("{}", search_answer(only, json_records, truncated));
     }
     Ok(())
+}
+
+/// The session that all hits of a search are from, or `None` when they can be from several.
+fn only_session<'a>(sessions: &'a [SessionRecord], filters: &SearchFilters) -> Option<&'a str> {
+    let mut searched = sessions.iter().filter(|s| filters.matches_session(s));
+    let first = searched.next()?;
+    searched.next().is_none().then_some(first.id.as_str())
+}
+
+/// JSON answer of a search. Hits from several sessions carry their session as a last field.
+fn search_answer(
+    session: Option<&str>,
+    records: Vec<serde_json::Value>,
+    truncated: bool,
+) -> serde_json::Value {
+    let mut fields = vec!["time", "sequence", "source", "index", "message"];
+    if session.is_none() {
+        fields.push("session");
+    }
+    serde_json::json!({
+        "session_id": session,
+        "fields": fields,
+        "records": records,
+        "next_cursor": 0,
+        "truncated": truncated,
+        "invalid_records": 0,
+    })
+}
+
+fn search_tuple(entry: &serde_json::Value, session: Option<&str>) -> serde_json::Value {
+    let mut tuple = compact_tuple(entry, TimeDisplay::Relative);
+    if let (Some(session), Some(fields)) = (session, tuple.as_array_mut()) {
+        fields.push(serde_json::json!(session));
+    }
+    tuple
+}
+
+/// Opens the log of a session to search it. One that cannot be read is said, not taken for one without hits.
+fn open_to_search(session: &SessionRecord) -> Option<std::fs::File> {
+    let opened = manifest_combined_file(session)
+        .and_then(|path| std::fs::File::open(&path).with_context(|| path.display().to_string()));
+    match opened {
+        Ok(file) => Some(file),
+        Err(error) => {
+            eprintln!("sessions: {} not searched: {error:#}", session.id);
+            None
+        }
+    }
 }
 
 /// `sessions search -C/-B/-A`: like `search_sessions`, but prints `before`/`after`
@@ -1883,20 +1963,18 @@ fn search_sessions_last_n(
 
     let sessions = load_sessions(dir)?;
     resolve_latest_session_filter(&mut filters, &sessions);
+    let only = only_session(&sessions, &filters);
     let mut buffer: VecDeque<String> = VecDeque::with_capacity(last.min(4096));
+    // Which session each hit in the buffer is from.
+    let mut origins: VecDeque<String> = VecDeque::new();
 
     for session in sessions
         .iter()
         .rev() // oldest-first, so the ring buffer ends up holding the newest matches
         .filter(|session| filters.matches_session(session))
     {
-        let path = match manifest_combined_file(session) {
-            Ok(path) => path,
-            Err(_) => continue,
-        };
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(_) => continue,
+        let Some(file) = open_to_search(session) else {
+            continue;
         };
         let reader = BufReader::new(file);
         for line_result in reader.lines() {
@@ -1912,11 +1990,13 @@ fn search_sessions_last_n(
                 continue;
             }
             let rendered = if json {
-                serde_json::to_string(&compact_tuple(&entry, TimeDisplay::Relative))?
+                let session = only.is_none().then_some(session.id.as_str());
+                serde_json::to_string(&search_tuple(&entry, session))?
             } else {
                 compact_text(&entry, TimeDisplay::Relative)
             };
             push_bounded(&mut buffer, rendered, last);
+            push_bounded(&mut origins, session.id.clone(), last);
         }
     }
 
@@ -1927,12 +2007,14 @@ fn search_sessions_last_n(
             .iter()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .collect::<Vec<_>>();
-        println!(
-            "{}",
-            serde_json::json!({"session_id": serde_json::Value::Null, "fields": ["time", "sequence", "source", "index", "message"], "records": records, "next_cursor": 0, "truncated": false, "invalid_records": 0})
-        );
+        println!("{}", search_answer(only, records, false));
     } else {
-        for line in &buffer {
+        let mut named = only;
+        for (line, session) in buffer.iter().zip(&origins) {
+            if only.is_none() && named != Some(session.as_str()) {
+                println!("@session={session}");
+                named = Some(session.as_str());
+            }
             println!("{line}");
         }
     }

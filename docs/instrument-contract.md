@@ -73,7 +73,7 @@ All commands need `--instance`, `EMBED_LOG_INSTANCE` or `--url`, like `tx`; `sta
 | `instrument set SOURCE output on` or `off` | the same |
 | `instrument capture SOURCE 5s` | returns when it is saved: `{"ok", "source", "file", "from", "to", "samples", "lost"}` |
 | `instrument save SOURCE --last 10s` | the same |
-| `instrument stats SESSION --source S` with `--from-seq --to-seq` or `--from --to` | section 6 |
+| `instrument stats SESSION [--source S]`, of a range with `--from-seq --to-seq` or `--from --to`, else of the whole recording; `--source` is needed where there are several | section 6 |
 
 - `state`: `{"connected", "output", "voltage_mv", "settling", "requested_by", "confirmed", "current"}`. `current` is the average in amperes of the last second, but never of samples from before the last settling; `null` while settling or without data.
 - `applied` is `confirmed` when the device reported the value back, otherwise `sent`.

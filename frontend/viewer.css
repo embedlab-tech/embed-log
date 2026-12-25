@@ -1332,6 +1332,8 @@ mark.hl {
 /* On one line with the details, so that the graph does not jump when a cursor appears. */
 .trace-foot { display: flex; flex-shrink: 0; align-items: center; gap: 12px; height: 20px; }
 .trace-foot .trace-details { flex: 1; min-width: 0; text-overflow: ellipsis; }
+.trace-measure-hint, .measure-hint { flex: none; font-size: 11px; color: var(--ansi-3); }
+.log-line.measured { box-shadow: inset 3px 0 0 var(--ansi-3); }
 .trace-cursors { display: flex; align-items: center; gap: 10px; font-size: 11px; white-space: nowrap; color: var(--text); }
 .trace-cursors button,
 .power-stats button { padding: 0 6px; font-size: 11px; }
@@ -1339,8 +1341,12 @@ mark.hl {
 .trace-cursor-warning { color: var(--ansi-1); }
 .trace-stats {
     flex: none;
-    width: 330px;
-    max-height: 180px;
+    display: grid;
+    grid-template-columns: auto auto;
+    align-content: start;
+    gap: 0 14px;
+    max-width: 60%;
+    max-height: 100%;
     overflow: auto;
     background: var(--bg);
     border: 1px solid var(--border);
@@ -1349,6 +1355,9 @@ mark.hl {
     font-size: 11px;
     color: var(--text);
 }
+.trace-stats > p { grid-column: 1 / -1; margin: 2px 0; }
+.trace-stats th { font-weight: 400; opacity: .7; }
+.trace-stats td { white-space: nowrap; }
 .trace-stats table { width: 100%; border-collapse: collapse; }
 .trace-stats td, .trace-stats th { padding: 1px 5px; text-align: left; }
 .trace-stats h3 { margin: 2px 0; font-size: 11px; color: var(--accent); }
@@ -1357,6 +1366,8 @@ mark.hl {
 .trace-tip[hidden],
 .trace-measure[hidden],
 .trace-cursors[hidden],
+.trace-measure-hint[hidden],
+.measure-hint[hidden],
 .trace-stats[hidden],
 .trace-source[hidden],
 .trace-follow[hidden],

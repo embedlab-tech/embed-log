@@ -124,9 +124,17 @@ export function tracePanelRenderStats(element, stats, ticksPerSec, unit) {
         element.appendChild(warning);
     }
 
+    const head = (...names) => {
+        const row = document.createElement('tr');
+        for (const name of names) row.appendChild(document.createElement('th')).textContent = name;
+        return row;
+    };
+    // Two columns: threads and waits beside the spans.
+    const left = element.appendChild(document.createElement('div'));
+    const right = element.appendChild(document.createElement('div'));
     const cpuHeading = document.createElement('h3');
     cpuHeading.textContent = 'CPU in view';
-    element.appendChild(cpuHeading);
+    left.appendChild(cpuHeading);
     const cpuTable = document.createElement('table');
     const cpuEntries = Object.entries(stats.threads || {}).sort((a, b) => {
         const diff = Number(b[1] && b[1].cpu_percent || 0) - Number(a[1] && a[1].cpu_percent || 0);
@@ -146,13 +154,16 @@ export function tracePanelRenderStats(element, stats, ticksPerSec, unit) {
         row.appendChild(percentCell);
         cpuTable.appendChild(row);
     }
-    element.appendChild(cpuTable);
+    left.appendChild(cpuTable);
 
     const spansHeading = document.createElement('h3');
     spansHeading.textContent = 'Spans in view';
-    element.appendChild(spansHeading);
+    right.appendChild(spansHeading);
     const spansTable = document.createElement('table');
     const spanEntries = Object.entries(stats.spans || {});
+    if (spanEntries.length) {
+        spansTable.appendChild(head('', 'runs', 'median', 'p99', 'longest')).title = 'Median, 99th percentile and longest run. A click shows the longest.';
+    }
     for (const [label, data] of spanEntries) {
         const row = document.createElement('tr');
         row.dataset.span = label;
@@ -178,11 +189,11 @@ export function tracePanelRenderStats(element, stats, ticksPerSec, unit) {
         }
         spansTable.appendChild(row);
     }
-    element.appendChild(spansTable);
+    right.appendChild(spansTable);
 
     const waitsHeading = document.createElement('h3');
     waitsHeading.textContent = 'Longest mutex waits in view';
-    element.appendChild(waitsHeading);
+    left.appendChild(waitsHeading);
     const waitsTable = document.createElement('table');
     const waits = Array.isArray(stats.waits) ? stats.waits : [];
     for (const wait of waits) {
@@ -201,7 +212,7 @@ export function tracePanelRenderStats(element, stats, ticksPerSec, unit) {
         row.appendChild(durationCell);
         waitsTable.appendChild(row);
     }
-    element.appendChild(waitsTable);
+    left.appendChild(waitsTable);
 }
 
 // The trace lanes are the first timeline track. It draws the thread lanes, interrupts, spans,

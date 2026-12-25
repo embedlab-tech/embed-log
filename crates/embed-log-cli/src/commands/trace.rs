@@ -7,11 +7,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use clap::Subcommand;
+use embed_log_core::instrument::{host_to_recording_t, recording_clock, Range};
 use embed_log_core::trace_lib::{Gap, GapReason, Metadata, Trace, Viewer};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::sessions::{resolve_session, resolve_sessions_dir, LogDirArgs, SessionRecord};
+use super::instrument::{
+    fitting_prefix, format_amps_opt, format_charge, format_energy, pick_recording,
+};
+use super::sessions::{
+    relocate_manifest, resolve_session, resolve_sessions_dir, LogDirArgs, SessionRecord,
+};
 
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct TraceReadArgs {
@@ -21,8 +27,38 @@ pub(crate) struct TraceReadArgs {
     /// Metadata file for a bare .ctf trace (or beside it as <name>.metadata).
     #[arg(long)]
     metadata: Option<PathBuf>,
-    #[command(flatten)]
+    /// Set from the group's --dir and --config.
+    #[arg(skip)]
     log_dir: LogDirArgs,
+}
+
+/// The trace a command works on: `trace summary ID` or `trace summary --session ID`.
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct TraceArg {
+    /// Session id, session directory, or .ctf file.
+    #[arg(
+        id = "trace",
+        value_name = "TRACE",
+        required_unless_present = "session"
+    )]
+    positional: Option<String>,
+    /// The same as the positional trace.
+    #[arg(
+        id = "session",
+        long = "session",
+        value_name = "SESSION",
+        conflicts_with = "trace"
+    )]
+    flag: Option<String>,
+}
+
+impl TraceArg {
+    fn get(&self) -> &str {
+        self.positional
+            .as_deref()
+            .or(self.flag.as_deref())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Subcommand)]
@@ -37,16 +73,14 @@ pub(crate) enum TraceCommand {
         /// Source name. Defaults to the trace file name without its extension.
         #[arg(long)]
         source: Option<String>,
-        #[command(flatten)]
-        log_dir: LogDirArgs,
         /// Machine-readable JSON output.
         #[arg(long)]
         json: bool,
     },
     /// Print the summary of a session trace or bare .ctf file.
     Summary {
-        /// Session id, session directory, or .ctf file.
-        trace: String,
+        #[command(flatten)]
+        trace: TraceArg,
         #[command(flatten)]
         read: TraceReadArgs,
         /// Machine-readable JSON output.
@@ -55,8 +89,8 @@ pub(crate) enum TraceCommand {
     },
     /// Print span statistics, optionally for one label.
     Spans {
-        /// Session id, session directory, or .ctf file.
-        trace: String,
+        #[command(flatten)]
+        trace: TraceArg,
         /// Only this span label.
         #[arg(long)]
         name: Option<String>,
@@ -66,10 +100,32 @@ pub(crate) enum TraceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Charge and energy of each span, or between two times, from the current recorded beside the trace.
+    Energy {
+        #[command(flatten)]
+        trace: TraceArg,
+        /// Print every run of this span label.
+        #[arg(long, conflicts_with_all = ["from", "to"])]
+        name: Option<String>,
+        /// Start of a range, relative to the first event, with a unit (for example 1.2s).
+        #[arg(long, requires = "to")]
+        from: Option<String>,
+        /// End of the range.
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        /// Current recording, where the session has several.
+        #[arg(long)]
+        power: Option<String>,
+        #[command(flatten)]
+        read: TraceReadArgs,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Explain why a thread was blocked, and who ran meanwhile.
     Blocked {
-        /// Session id, session directory, or .ctf file.
-        trace: String,
+        #[command(flatten)]
+        trace: TraceArg,
         /// Thread name.
         #[arg(long)]
         thread: String,
@@ -81,8 +137,8 @@ pub(crate) enum TraceCommand {
     },
     /// Print raw trace events as evidence.
     Events {
-        /// Session id, session directory, or .ctf file.
-        trace: String,
+        #[command(flatten)]
+        trace: TraceArg,
         /// First matching event index.
         #[arg(long, default_value_t = 0)]
         from: u64,
@@ -100,8 +156,8 @@ pub(crate) enum TraceCommand {
     },
     /// Show events around one event index, relative time, or log sequence.
     Around {
-        /// Session id, session directory, or .ctf file.
-        trace: String,
+        #[command(flatten)]
+        trace: TraceArg,
         /// Event index to centre on.
         #[arg(long, required_unless_present_any = ["time", "log_seq"], conflicts_with_all = ["time", "log_seq"])]
         event: Option<u64>,
@@ -125,8 +181,8 @@ pub(crate) enum TraceCommand {
     },
     /// Map a trace moment and a log line to each other.
     Link {
-        /// Session id, session directory, or .ctf file.
-        trace: String,
+        #[command(flatten)]
+        trace: TraceArg,
         /// Session-global sequence of the log line.
         #[arg(long, required_unless_present_any = ["event", "time"], conflicts_with_all = ["event", "time"])]
         log_seq: Option<u64>,
@@ -156,8 +212,8 @@ pub(crate) enum TraceCommand {
     },
     /// Check rules against a trace.
     Check {
-        /// Session id, session directory, or .ctf file.
-        trace: String,
+        #[command(flatten)]
+        trace: TraceArg,
         /// Rule such as `span.frame.max < 1ms` (repeatable).
         #[arg(long = "rule", required = true)]
         rules: Vec<String>,
@@ -169,8 +225,8 @@ pub(crate) enum TraceCommand {
     },
     /// Export a trace as Perfetto/Chrome trace JSON.
     Export {
-        /// Session id, session directory, or .ctf file.
-        trace: String,
+        #[command(flatten)]
+        trace: TraceArg,
         /// Output path for the Chrome trace JSON.
         #[arg(long)]
         perfetto: PathBuf,
@@ -182,28 +238,49 @@ pub(crate) enum TraceCommand {
     },
 }
 
-pub(crate) fn cmd_trace(command: TraceCommand) -> Result<()> {
+pub(crate) fn cmd_trace(log_dir: LogDirArgs, command: TraceCommand) -> Result<()> {
+    let located = |mut read: TraceReadArgs| {
+        read.log_dir = log_dir.clone();
+        read
+    };
     match command {
         TraceCommand::Import {
             file,
             metadata,
             source,
-            log_dir,
             json,
         } => import_trace(&file, &metadata, source.as_deref(), &log_dir, json),
-        TraceCommand::Summary { trace, read, json } => summary_trace(&trace, &read, json),
+        TraceCommand::Summary { trace, read, json } => {
+            summary_trace(trace.get(), &located(read), json)
+        }
         TraceCommand::Spans {
             trace,
             name,
             read,
             json,
-        } => spans_trace(&trace, name.as_deref(), &read, json),
+        } => spans_trace(trace.get(), name.as_deref(), &located(read), json),
+        TraceCommand::Energy {
+            trace,
+            name,
+            from,
+            to,
+            power,
+            read,
+            json,
+        } => energy_trace(
+            trace.get(),
+            name.as_deref(),
+            from.as_deref().zip(to.as_deref()),
+            power.as_deref(),
+            &located(read),
+            json,
+        ),
         TraceCommand::Blocked {
             trace,
             thread,
             read,
             json,
-        } => blocked_trace(&trace, &thread, &read, json),
+        } => blocked_trace(trace.get(), &thread, &located(read), json),
         TraceCommand::Events {
             trace,
             from,
@@ -211,7 +288,14 @@ pub(crate) fn cmd_trace(command: TraceCommand) -> Result<()> {
             name,
             read,
             json,
-        } => events_trace(&trace, from, limit, name.as_deref(), &read, json),
+        } => events_trace(
+            trace.get(),
+            from,
+            limit,
+            name.as_deref(),
+            &located(read),
+            json,
+        ),
         TraceCommand::Around {
             trace,
             event,
@@ -222,13 +306,13 @@ pub(crate) fn cmd_trace(command: TraceCommand) -> Result<()> {
             read,
             json,
         } => around_trace(
-            &trace,
+            trace.get(),
             event,
             time.as_deref(),
             log_seq,
             before,
             after,
-            &read,
+            &located(read),
             json,
         ),
         TraceCommand::Link {
@@ -238,20 +322,27 @@ pub(crate) fn cmd_trace(command: TraceCommand) -> Result<()> {
             time,
             read,
             json,
-        } => link_trace(&trace, log_seq, event, time.as_deref(), &read, json),
-        TraceCommand::Diff { a, b, read, json } => diff_trace(&a, &b, &read, json),
+        } => link_trace(
+            trace.get(),
+            log_seq,
+            event,
+            time.as_deref(),
+            &located(read),
+            json,
+        ),
+        TraceCommand::Diff { a, b, read, json } => diff_trace(&a, &b, &located(read), json),
         TraceCommand::Check {
             trace,
             rules,
             read,
             json,
-        } => check_trace(&trace, &rules, &read, json),
+        } => check_trace(trace.get(), &rules, &located(read), json),
         TraceCommand::Export {
             trace,
             perfetto,
             read,
             json,
-        } => export_trace(&trace, &perfetto, &read, json),
+        } => export_trace(trace.get(), &perfetto, &located(read), json),
     }
 }
 
@@ -261,6 +352,7 @@ impl TraceCommand {
             TraceCommand::Import { json, .. }
             | TraceCommand::Summary { json, .. }
             | TraceCommand::Spans { json, .. }
+            | TraceCommand::Energy { json, .. }
             | TraceCommand::Blocked { json, .. }
             | TraceCommand::Events { json, .. }
             | TraceCommand::Around { json, .. }
@@ -324,6 +416,9 @@ impl InfoGap {
         }
     }
 }
+
+/// Events in a text answer, which has at most 100 lines.
+const EVENT_LINES: usize = 99;
 
 struct LoadedTrace {
     metadata: Metadata,
@@ -824,6 +919,228 @@ fn spans_trace(
     Ok(())
 }
 
+/// What a stretch of a trace cost, from the current recorded at the same time.
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    duration_ns: u64,
+    measured_ns: u64,
+    charge_c: Option<f64>,
+    energy_j: Option<f64>,
+}
+
+impl Cost {
+    fn average(&self) -> Option<f64> {
+        (self.measured_ns > 0)
+            .then(|| {
+                self.charge_c
+                    .map(|c| c / (self.measured_ns as f64 / 1_000_000_000.0))
+            })
+            .flatten()
+    }
+
+    /// Part of it lies outside the recording, or its samples were lost or still settling.
+    fn partial(&self) -> bool {
+        self.duration_ns.saturating_sub(self.measured_ns) > (self.duration_ns / 100).max(2_000_000)
+    }
+
+    fn add(&mut self, other: &Cost) {
+        let sum = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (None, value) | (value, None) => value,
+            (Some(a), Some(b)) => Some(a + b),
+        };
+        self.duration_ns += other.duration_ns;
+        self.measured_ns += other.measured_ns;
+        self.charge_c = sum(self.charge_c, other.charge_c);
+        self.energy_j = sum(self.energy_j, other.energy_j);
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "duration_ns": self.duration_ns,
+            "measured_ns": self.measured_ns,
+            "avg": self.average(),
+            "charge_c": self.charge_c,
+            "energy_j": self.energy_j,
+            "partial": self.partial(),
+        })
+    }
+
+    fn text(&self) -> String {
+        let mut text = format!(
+            "time={} avg={} charge={} energy={}",
+            format_time(self.duration_ns),
+            format_amps_opt(self.average()),
+            format_charge(self.charge_c, None),
+            energy_text(self.energy_j),
+        );
+        if self.partial() {
+            text.push_str(&format!(
+                " (only {} of it measured)",
+                format_time(self.measured_ns)
+            ));
+        }
+        text
+    }
+}
+
+/// Joules first, as on the page.
+fn energy_text(energy_j: Option<f64>) -> String {
+    match energy_j {
+        Some(energy) => format!(
+            "{} ({})",
+            fitting_prefix(energy, "J"),
+            format_energy(energy_j)
+        ),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn energy_trace(
+    trace_arg: &str,
+    name: Option<&str>,
+    range: Option<(&str, &str)>,
+    power: Option<&str>,
+    read: &TraceReadArgs,
+    json_output: bool,
+) -> Result<()> {
+    let loaded = load_trace(trace_arg, read)?;
+    let Some(session) = &loaded.session else {
+        bail!("a bare .ctf file has no current recording; give a session");
+    };
+    let (power, recording) = pick_recording(session, power)?;
+    let clock = recording_clock(recording.metadata());
+    let viewer = loaded.viewer()?;
+    let first_ns = loaded
+        .metadata
+        .events(&loaded.bytes)
+        .next()
+        .and_then(|event| event.ok())
+        .map_or(0, |event| event.timestamp_ns);
+    // The clock of a trace is a straight line, so two moments give all the others.
+    let last_ns = first_ns + loaded.trace.summary().duration_ns.max(1);
+    let (mut hosts, mut uncertainty) = ([0.0; 2], 0);
+    for (host, time_ns) in hosts.iter_mut().zip([first_ns, last_ns]) {
+        let answer = parse_viewer_answer(&viewer, json!({"get": "link", "time": time_ns}))
+            .map_err(|error| anyhow::anyhow!("trace and current cannot be aligned: {error}"))?;
+        *host = answer["host_ms"]
+            .as_f64()
+            .filter(|_| !clock.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("trace and current cannot be aligned: no clock"))?;
+        uncertainty = uncertainty.max(answer["uncertainty_ns"].as_u64().unwrap_or(0));
+    }
+    let slope = (hosts[1] - hosts[0]) / (last_ns - first_ns) as f64;
+    let recorded_at = |time_ns: u64| {
+        let host_ms = hosts[0] + (time_ns as f64 - first_ns as f64) * slope;
+        host_to_recording_t(&clock, host_ms).min(recording.end())
+    };
+    let cost = |start: u64, end: u64| {
+        let mut cost = Cost {
+            duration_ns: end.saturating_sub(start),
+            ..Cost::default()
+        };
+        let (from, to) = (recorded_at(start), recorded_at(end));
+        if to > from {
+            if let Some(stats) = recording.stats("current", Range { from, to }) {
+                cost.measured_ns = stats.measured_ns;
+                cost.charge_c = stats.charge_c;
+                cost.energy_j = stats.energy_j;
+            }
+        }
+        cost
+    };
+
+    let gaps = loaded.trace.summary().gaps;
+    let mut lines = Vec::new();
+    let mut answer = json!({"trace": loaded.source, "power": power, "gaps": gaps});
+    if let Some((from, to)) = range {
+        let start = first_ns + parse_relative_ns(from)?;
+        let end = first_ns + parse_relative_ns(to)?;
+        if end <= start {
+            bail!("--to must be after --from");
+        }
+        let cost = cost(start, end);
+        lines.push(format!("{from} to {to}: {}", cost.text()));
+        answer["range"] = cost.json();
+        answer["range"]["start_ns"] = json!(start);
+    } else {
+        let states = loaded.trace.states();
+        let known: std::collections::BTreeSet<&str> = states
+            .spans
+            .iter()
+            .map(|span| span.label.as_str())
+            .collect();
+        if let Some(name) = name.filter(|name| !known.contains(name)) {
+            let known = known.into_iter().collect::<Vec<_>>().join(", ");
+            bail!("no span {name:?} in this trace; spans: {known}");
+        }
+        let mut runs = Vec::new();
+        let mut totals: BTreeMap<&str, (u64, Cost)> = BTreeMap::new();
+        for span in &states.spans {
+            if name.is_some_and(|name| name != span.label) {
+                continue;
+            }
+            let cost = cost(span.start, span.end);
+            let total = totals.entry(&span.label).or_default();
+            total.0 += 1;
+            total.1.add(&cost);
+            if name.is_some() {
+                let at = format_relative_time(span.start.saturating_sub(first_ns));
+                lines.push(format!("{at} event={}: {}", span.event, cost.text()));
+                let mut run = cost.json();
+                run["start_ns"] = json!(span.start);
+                run["event"] = json!(span.event);
+                runs.push(run);
+            }
+        }
+        let mut spans = Map::new();
+        for (at, (label, (count, total))) in totals.iter().enumerate() {
+            let mean = total.energy_j.map(|energy| energy / *count as f64);
+            lines.insert(
+                at,
+                format!(
+                    "{label}: count={count} {} per_run={}",
+                    total.text(),
+                    energy_text(mean)
+                ),
+            );
+            let mut span = total.json();
+            span["count"] = json!(count);
+            span["energy_per_run_j"] = json!(mean);
+            spans.insert(label.to_string(), span);
+        }
+        if lines.is_empty() {
+            lines.push("no spans".to_string());
+        }
+        answer["spans"] = Value::Object(spans);
+        if name.is_some() {
+            answer["runs"] = json!(runs);
+        }
+    }
+    answer["uncertainty_ns"] = json!(uncertainty);
+    answer["clock_pairs"] = json!(loaded.info.host.len());
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&answer)?);
+        return Ok(());
+    }
+    // A few clock pairs fit a line well by chance, which says little about how good it is.
+    let pairs = loaded.info.host.len();
+    let few = if pairs < 8 {
+        format!(" at best, from only {pairs} clock pairs")
+    } else {
+        String::new()
+    };
+    let mut head = vec![format!(
+        "current of {power}, aligned with the trace to ±{}{few}; values of spans of a few ms are rough",
+        format_time(uncertainty)
+    )];
+    if gaps > 0 {
+        head.push("warning: trace has a gap; spans may be missing".to_string());
+    }
+    head.extend(lines);
+    print_bounded(head, "lines");
+    Ok(())
+}
+
 fn blocked_trace(
     trace_arg: &str,
     thread: &str,
@@ -890,6 +1207,18 @@ fn blocked_trace(
             }
         }
     }
+    let ready_ns = loaded
+        .trace
+        .summary()
+        .threads
+        .get(thread)
+        .map_or(0, |times| times.ready_ns);
+    if ready_ns > 0 {
+        lines.push(format!(
+            "not blocked, but waiting for the CPU while another thread had it: total={}",
+            format_time(ready_ns)
+        ));
+    }
     print_bounded(lines, "lines");
     Ok(())
 }
@@ -929,7 +1258,16 @@ fn events_trace(
         );
         return Ok(());
     }
-    print_events_text(&selected, first_ns, remaining);
+    let shown = selected.len().min(EVENT_LINES);
+    for line in render_events_text(&selected, first_ns, remaining, None) {
+        println!("{line}");
+    }
+    if shown < selected.len() {
+        eprintln!(
+            "trace: text shows {shown} events at most; --json obeys --limit {limit}, --from {} goes on",
+            selected[shown]["event"]
+        );
+    }
     Ok(())
 }
 
@@ -1441,12 +1779,6 @@ fn complete_event(
     })
 }
 
-fn print_events_text(events: &[&Value], first_ns: u64, omitted_after: u64) {
-    for line in render_events_text(events, first_ns, omitted_after, None) {
-        println!("{line}");
-    }
-}
-
 fn print_events_text_around(events: &[&Value], first_ns: u64, omitted_after: u64, center: usize) {
     for line in render_events_text(events, first_ns, omitted_after, Some(center)) {
         println!("{line}");
@@ -1472,7 +1804,7 @@ fn render_events_text(
     omitted_after: u64,
     center: Option<usize>,
 ) -> Vec<String> {
-    render_events_text_limited(events, first_ns, omitted_after, center, 99)
+    render_events_text_limited(events, first_ns, omitted_after, center, EVENT_LINES)
 }
 
 fn render_events_text_limited(
@@ -1610,11 +1942,12 @@ fn load_trace(trace_arg: &str, read: &TraceReadArgs) -> Result<LoadedTrace> {
                 path.display()
             );
         }
-        let manifest: Value = serde_json::from_str(
+        let mut manifest: Value = serde_json::from_str(
             &fs::read_to_string(&manifest_path)
                 .with_context(|| format!("read {}", manifest_path.display()))?,
         )
         .with_context(|| format!("parse {}", manifest_path.display()))?;
+        relocate_manifest(&mut manifest, path);
         let id = manifest
             .get("session_id")
             .and_then(Value::as_str)

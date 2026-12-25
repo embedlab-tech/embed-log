@@ -258,6 +258,8 @@ Every `sessions` subcommand takes the same `--dir`/`--config` pair to decide whi
 | `--dir <PATH>` (alias `--log-dir`) | Logs directory to inspect. Wins over everything else — if given, no config is even read. |
 | `-c, --config <PATH>` | Config file to read the logs directory (`logs.dir`) from when `--dir` is not given. Falls back to `EMBED_LOG_CONFIG_YML_PATH`, then `embed-log.yml` — same resolution `run` uses. |
 
+Both may stand before or after the subcommand, for `sessions` and `trace` alike. Every command for one session takes it as `sessions read ID` or `sessions read --session ID`. A session folder may be moved or copied: the files beside its `manifest.json` are the ones that count.
+
 Resolution order when `--dir` is omitted: resolve a config path (`--config` → `EMBED_LOG_CONFIG_YML_PATH` → `embed-log.yml`); if that file exists, use its `logs.dir` (resolved the same way `run` resolves it — absolute paths pass through, relative paths resolve against the config file's own location); otherwise fall back to `./logs` (the historical default). Whenever the directory wasn't given explicitly via `--dir`, a one-line note is printed to **stderr** saying which directory was picked and why, so the choice is never silent — stdout output (JSONL, compact lines, etc.) is unaffected, so scripts and agents parsing it don't need to filter anything out:
 
 ```bash
@@ -415,6 +417,8 @@ embed-log sessions search --session latest --regex 'timeout'
 ```
 
 `search` scans `combined.jsonl` files under the selected log directory and prints matching entries. It can filter by session id/prefix (including `latest`), job id, source id, source kind, time window, message substring/regex, and packet fields such as source/destination UDP port or IP address.
+
+When a search covers several sessions, `@session=ID` precedes the hits of each, and in JSON every record has its session as a last field. A session whose log cannot be read is named on stderr.
 
 Relative time filters, as an alternative to `--from`/`--to`:
 

@@ -43,6 +43,19 @@ export function timelineMarkName(mark) {
     return `${mark.lane || mark.label || mark.kind}${mark.state && mark.lane !== 'idle' ? ` ${mark.state}` : ''}`;
 }
 
+/** Measure mode: a plain drag measures in every graph, so that nobody has to know about Shift. */
+let timelineMeasuring = false;
+
+export function timelineIsMeasuring() {
+    return timelineMeasuring;
+}
+
+export function timelineSetMeasuring(on) {
+    if (timelineMeasuring === !!on) return;
+    timelineMeasuring = !!on;
+    window.dispatchEvent(new CustomEvent('embed-log:measure-mode', { detail: timelineMeasuring }));
+}
+
 export class Timeline {
     constructor(options = {}) {
         this.canvas = options.canvas;
@@ -112,6 +125,8 @@ export class Timeline {
                 v0: view.from,
                 v1: view.to,
                 measure: !!event.shiftKey,
+                // In measure mode a drag puts the cursors, and a click still selects.
+                mode: timelineMeasuring && grabbed === null && !event.shiftKey && xy.x >= this.padLeft,
                 moved: false,
             };
             if (this.drag.measure) {
@@ -125,6 +140,13 @@ export class Timeline {
             if (this.drag) {
                 const dx = xy.x - this.drag.x;
                 if (Math.abs(dx) > 3) this.drag.moved = true;
+                if (this.drag.mode && !this.drag.moved) return;
+                if (this.drag.mode && this.drag.cursor === null) {
+                    const from = this.snap(this.drag.x, this.drag.y, event);
+                    this.cursors = [from.time, null];
+                    this.cursorNames = [from.name, null];
+                    this.drag.cursor = 1;
+                }
                 if (this.drag.cursor !== null) {
                     const at = this.snap(xy.x, xy.y, event);
                     this.placeCursor(this.drag.cursor, at.time, at.name);
@@ -137,7 +159,7 @@ export class Timeline {
                 return;
             }
             this.pointer = { x: xy.x, y: xy.y, alt: event.altKey };
-            canvas.style.cursor = this.cursorAtPixel(xy.x) === null ? '' : 'ew-resize';
+            canvas.style.cursor = this.cursorAtPixel(xy.x) !== null ? 'ew-resize' : timelineMeasuring ? 'crosshair' : '';
             if (this.onHover) {
                 const mark = this.markAtPoint(xy.x, xy.y);
                 this.onHover(mark, this.timeAtPixel(xy.x), event.clientX, event.clientY);
@@ -217,7 +239,13 @@ export class Timeline {
         if (typeof document !== 'undefined') {
             document.addEventListener('keydown', event => {
                 if (event.key === 'Escape') {
-                    if (this.cursors.some(time => time !== null)) this.clearSelection();
+                    // The first Esc removes the cursors, the next one ends the measure mode.
+                    if (this.cursors.some(time => time !== null)) {
+                        this.clearSelection();
+                        event.timelineUsed = true;
+                    } else if (!event.timelineUsed) {
+                        timelineSetMeasuring(false);
+                    }
                     return;
                 }
                 const n = ['a', 'b'].indexOf(event.key.toLowerCase());
