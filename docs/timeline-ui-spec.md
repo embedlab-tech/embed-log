@@ -164,6 +164,8 @@ Statistics cover the selection, or the visible range without one: average, minim
 
 Cursors A and B are one pair for a trace and the current beside it: placed in one, they appear in the other at the same moment, linked or not. They stay at their moments while the view changes, and a new session starts without them. A cursor outside the view leaves its flag at the edge.
 
+- **Measure** in either graph turns the measure mode on for all of them: a plain drag places both cursors, a click still selects, and a line says how until there is a cursor. The first Esc removes the cursors, the next one ends the mode.
+- **Logs:** lines between the cursors have a coloured edge: by their own trace time where they have one, else by the time they were received.
 - **Exact:** in a trace a cursor within 8 pixels of an edge takes the time of that edge and its name, for example `manifest_check start`. Alt turns this off. Blocks merged from several have no edges until they are zoomed apart. The current has no edges to snap to.
 - **Below the trace:** both moments, counted from the start of the trace, and the time between them in full.
 - **Below the current:** length, average, minimum, maximum, charge and energy between the cursors, also while one is being moved.

@@ -191,6 +191,25 @@ export class SamplesTrack {
             ctx.stroke();
         }
         ctx.globalAlpha = 1;
+        this.nameParts(ctx, frame, data, top);
+    }
+
+    /** A shaded or flat part says what it is, where there is room. */
+    nameParts(ctx, frame, data, top) {
+        const off = (data.settings || []).map((setting, n, all) => ({
+            name: setting.output === false ? 'output off' : '', from: setting.at, to: all[n + 1]?.at ?? frame.to,
+        }));
+        ctx.textAlign = 'center';
+        ctx.fillStyle = frame.css('--text');
+        for (const { name, from, to } of [
+            ...(data.gaps || []).map(gap => ({ name: 'not measured', ...gap })),
+            ...(data.settling || []).map(settling => ({ name: 'settling', ...settling })),
+            ...off.filter(part => part.name),
+        ]) {
+            const left = Math.max(frame.xOf(from), frame.padLeft);
+            const right = Math.min(frame.xOf(to), frame.width - frame.padRight);
+            if (right - left > ctx.measureText(name).width + 8) ctx.fillText(name, (left + right) / 2, top + 8);
+        }
     }
 
     drawLevels(ctx, frame, channel, top) {

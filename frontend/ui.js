@@ -715,15 +715,18 @@ export function _uiSetupPane(id) {
             if (!val) {
                 state.filters[id] = null;
                 input.classList.remove("invalid");
+                input.title = "";
             } else {
                 try {
                     state.filters[id] = new RegExp(val, "i");
                     input.classList.remove("invalid");
+                    input.title = "";
                 } catch {
                     // Keep the last valid filter while showing the error —
                     // don't clear it, so the user can fix the regex without
                     // losing their filtering context.
                     input.classList.add("invalid");
+                    input.title = "Not a valid regular expression. The last valid filter still applies.";
                 }
             }
             rerenderPane(id);

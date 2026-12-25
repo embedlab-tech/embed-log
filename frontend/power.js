@@ -1,11 +1,11 @@
 // The window of an instrument source, such as a PPK2: live current over time.
 // It is an ordinary view of the window space. See docs/instruments.md.
-import { Timeline } from './timeline.js';
+import { Timeline, timelineIsMeasuring, timelineSetMeasuring } from './timeline.js';
 import { SamplesTrack, powerDecodeWindow, powerFormat } from './powerTrack.js';
 import { powerCreateSupply } from './powerSupply.js';
 import { isInstrumentTimeline, parseTraceSpan } from './traceConfig.js';
 import { linkLine, linkToRecording, linkToTrace } from './timeLink.js';
-import { measureCopy, measureMissing, measureParts } from './measure.js';
+import { MEASURE_HINT, measureCopy, measureMissing, measureParts, measureTellLogs } from './measure.js';
 import { TABS, state } from './state.js';
 import { wsSend } from './ws.js';
 import { rebuildLayout } from './tabcreate.js';
@@ -38,7 +38,8 @@ function powerCreateDock(title) {
             <button type="button" data-part="fit" title="Show the whole recording">Fit all</button>
             <button type="button" data-part="zoom-in">Zoom in</button>
             <button type="button" data-part="zoom-out">Zoom out</button>
-            <button type="button" data-part="zoom-selection" title="Measure: Shift-drag over the graph, or press A and B" disabled>Zoom to selection</button>
+            <button type="button" data-part="measure" aria-pressed="false" title="Measure time, current and energy between two cursors">Measure</button>
+            <button type="button" data-part="zoom-selection" title="Zoom to what lies between the cursors" disabled>Zoom to selection</button>
             <button type="button" data-part="scale" aria-pressed="false" title="Logarithmic scale for the current">Log scale</button>
             <button type="button" data-part="live" aria-pressed="true" title="Follow the newest data">Live</button>
             <button type="button" data-part="link" aria-pressed="false" hidden title="Show the same moments as the trace">Link to trace</button>
@@ -48,7 +49,7 @@ function powerCreateDock(title) {
             <canvas data-part="canvas" tabindex="0"></canvas>
             <div class="power-tip" data-part="tip" hidden></div>
         </div>
-        <div class="power-stats"><span class="power-cells" data-part="stats"></span><span class="power-note" data-part="missing" role="status"></span>
+        <div class="power-stats"><span class="power-cells" data-part="stats"></span><span class="power-note" data-part="missing" role="status"></span><span class="measure-hint" data-part="hint" hidden></span>
             <button type="button" data-part="copy" title="Copy this measurement as one line of text" hidden>Copy</button>
             <button type="button" data-part="clear" title="Remove the cursors (Esc)" aria-label="Remove the cursors" hidden>×</button></div>
         <div class="power-message" data-part="error" role="status" hidden></div>`;
@@ -105,12 +106,30 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
             part('zoom-selection').disabled = !timeline.measurement;
             part('copy').hidden = !timeline.measurement;
             part('clear').hidden = !some;
+            showMeasureMode();
+            if (!quiet && !latestTrace) tellLogs();
             statsKey = '';
             if (!quiet) { exactness = null; tellTrace(); }
             redraw();
         },
     });
     timeline.setBounds(0, 0);
+
+    function showMeasureMode() {
+        const on = timelineIsMeasuring();
+        part('measure').setAttribute('aria-pressed', String(on));
+        part('measure').classList.toggle('active', on);
+        // A trace beside it already says how.
+        part('hint').textContent = MEASURE_HINT.replace(' double-click a block,', '');
+        part('hint').hidden = !on || !!latestTrace || timeline.cursors.some(time => time !== null);
+    }
+    window.addEventListener('embed-log:measure-mode', showMeasureMode);
+
+    /** With a trace, the trace tells the log panes; it knows the time of a line better. */
+    function tellLogs() {
+        const range = timeline.measurement?.sort((a, b) => a - b).map(hostAt);
+        measureTellLogs(range && range[0] !== null ? { source: null, hostFrom: range[0], hostTo: range[1] } : null);
+    }
 
     const message = text => {
         part('error').textContent = text;
@@ -385,11 +404,17 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
         }
     }
 
-    function clockAt(time) {
+    /** The time of the computer in ms, or null without a clock. */
+    function hostAt(time) {
         const pairs = info?.clock || [];
         const pair = pairs.findLast?.(p => p[0] <= time) || pairs[0];
-        if (!pair) return '';
-        const date = new Date(pair[1] + (time - pair[0]) / 1e6);
+        return pair ? pair[1] + (time - pair[0]) / 1e6 : null;
+    }
+
+    function clockAt(time) {
+        const host = hostAt(time);
+        if (host === null) return '';
+        const date = new Date(host);
         return `${date.toLocaleTimeString('en-GB')}.${String(date.getMilliseconds()).padStart(3, '0')}  `;
     }
 
@@ -427,6 +452,7 @@ function powerCreateController({ id, title, source, channels, log, spanNs, isDef
     part('fit').onclick = () => timeline.fitAll();
     part('zoom-in').onclick = () => zoom(0.5);
     part('zoom-out').onclick = () => zoom(2);
+    part('measure').onclick = () => timelineSetMeasuring(!timelineIsMeasuring());
     part('zoom-selection').onclick = () => {
         const [a, b] = timeline.measurement;
         timeline.emitView(Math.min(a, b), Math.max(a, b), false);

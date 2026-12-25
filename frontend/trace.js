@@ -1,9 +1,9 @@
 // The trace dock. See docs/trace-viewer.md.
 import { traceDataProviderKind, createTraceProvider } from './traceData.js';
-import { Timeline } from './timeline.js';
+import { Timeline, timelineIsMeasuring, timelineSetMeasuring } from './timeline.js';
 import { TraceLanesTrack, tracePanelBusyShare, tracePanelFormatDuration, tracePanelFormatRange, tracePanelStateWords, tracePanelKeyEntries, tracePanelRenderDetails, tracePanelRenderStats } from './tracePanels.js';
 import { state, PANES, TABS } from './state.js';
-import { measureCopy, measureParts } from './measure.js';
+import { MEASURE_HINT, measureCopy, measureParts, measureTellLogs } from './measure.js';
 import { windowSpaceRegisterView, windowSpaceRegisteredElement, windowSpaceInsertViewRow, windowSpaceInsertViewInRow, windowSpaceGetLayout, windowSpaceFindView, windowSpaceApplySaved, windowSpaceViewIds } from './windowSpace.js';
 import { rebuildLayout } from './tabcreate.js';
 import { getLine, markerRawIndex, scrollPaneToTraceNs, scrollPaneToTs, syncPanes } from './lines.js';
@@ -66,6 +66,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             `    <button id="${id('trace-fit')}" class="trace-fit" type="button" title="Fit the whole trace">Fit all</button>`,
             `    <button id="${id('trace-zoom-in')}" class="trace-zoom-in" type="button" title="Zoom in">Zoom in</button>`,
             `    <button id="${id('trace-zoom-out')}" class="trace-zoom-out" type="button" title="Zoom out">Zoom out</button>`,
+            '    <button class="trace-measure-toggle" type="button" aria-pressed="false" title="Measure time, current and energy between two cursors">Measure</button>',
             `    <button id="${id('trace-unit')}" class="trace-unit" type="button" title="Switch the time unit between seconds and kernel ticks">Time: seconds</button>`,
             `    <button id="${id('trace-stats-toggle')}" class="trace-stats-toggle" type="button" aria-pressed="false" title="Show or hide the statistics panel">Statistics</button>`,
             `    <button id="${id('trace-follow')}" class="trace-follow" type="button" aria-pressed="false" hidden title="Follow the live trace">Follow</button>`,
@@ -83,6 +84,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             `    <canvas id="${id('trace-overview')}" class="trace-overview" tabindex="0" aria-label="Overview of the whole trace"></canvas>`,
             '    <div class="trace-foot">',
             `        <div id="${id('trace-details')}" class="trace-details"></div>`,
+            `        <span class="trace-measure-hint" hidden>${MEASURE_HINT}</span>`,
             '        <div class="trace-cursors" hidden>',
             '            <span class="trace-cursor-a"></span><span class="trace-cursor-b"></span>',
             `            <span id="${id('trace-measure')}" class="trace-measure" title="Time between the cursors" hidden></span>`,
@@ -786,6 +788,7 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             const parts = measureParts(times, names, traceLanes ? Number(traceLanes.start) || 0 : 0);
             const textOf = key => parts.find(part => part.key === key)?.text || '';
             cursorsLine.hidden = !parts.length;
+            traceShowMeasureMode();
             cursorsLine.querySelector('.trace-cursor-a').textContent = textOf('a');
             cursorsLine.querySelector('.trace-cursor-b').textContent = textOf('b');
             const delta = textOf('delta');
@@ -795,11 +798,42 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             measure.textContent = ticks;
             measure.hidden = !ticks;
             traceWarnOfGaps();
+            traceTellLogs();
             if (traceProviderKind === 'http') {
                 window.dispatchEvent(new CustomEvent('embed-log:trace-cursors', {
                     detail: { trace: controller.api, times: times.slice(), names: names.slice(), quiet },
                 }));
             }
+        }
+
+        const measureToggle = el('.trace-measure-toggle');
+
+        function traceShowMeasureMode() {
+            const on = timelineIsMeasuring();
+            measureToggle.setAttribute('aria-pressed', String(on));
+            measureToggle.classList.toggle('active', on);
+            el('.trace-measure-hint').hidden = !on || !cursorsLine.hidden;
+        }
+        measureToggle.addEventListener('click', () => timelineSetMeasuring(!timelineIsMeasuring()));
+        window.addEventListener('embed-log:measure-mode', traceShowMeasureMode);
+
+        let traceLogsAsked = 0;
+
+        /** The log lines between the cursors are marked in their panes. */
+        async function traceTellLogs() {
+            const mine = ++traceLogsAsked;
+            const range = timelineController.measurement;
+            if (!range || !traceHandle) {
+                measureTellLogs(null);
+                return;
+            }
+            const [from, to] = range.sort((a, b) => a - b);
+            const source = traceView.source;
+            const handle = traceHandle;
+            const hosts = await Promise.all([from, to].map(time =>
+                handle.query({ get: 'link', time }).then(reply => reply.host_ms, () => null)));
+            if (mine !== traceLogsAsked) return;
+            measureTellLogs({ source, from, to, hostFrom: hosts[0] ?? null, hostTo: hosts[1] ?? null });
         }
 
         /** Events that were lost between the cursors may hide what is measured there. */
@@ -1018,6 +1052,31 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
             if (thread) traceRenderDetailsAt(thread, traceView.cursor);
         }
 
+        /** The next time a thread runs, from the marked moment on and then from the start: a thread has no label to jump to. */
+        async function traceFindThread(thread, handle, stale) {
+            const { start, end } = timelineController.boundsValues();
+            let at = traceView.cursor ?? start;
+            let around = false;
+            // A thread that waits runs again after a few steps, so this ends early.
+            for (let step = 0; step < 100; step++) {
+                const now = await handle.query({ get: 'details', thread, at });
+                if (stale()) return true;
+                if (!now || now.error) return false;
+                if (now.state === 'running' && now.start !== traceView.cursor) {
+                    traceFocusInterval(now.start, now.end, thread);
+                    note.textContent = `Thread ${thread}`;
+                    return true;
+                }
+                at = now.end;
+                if (at >= end || !(at > now.start)) {
+                    if (around) return false;
+                    around = true;
+                    at = start;
+                }
+            }
+            return false;
+        }
+
         async function traceSearchStep() {
             if (!traceHandle || !traceView) return;
             const text = findInput.value.trim();
@@ -1078,6 +1137,9 @@ import { parseTraceSpan, configuredTraceTimelines, traceSourceMatchesTimeline, t
                 }
                 if (stale()) return;
                 if (!hits.length) {
+                    const reply = await handle.query({ get: 'search', text, limit: 1 });
+                    if (stale()) return;
+                    if (reply.threads?.length && await traceFindThread(reply.threads[0], handle, stale)) return;
                     note.textContent = `No hits for "${text}".`;
                     return;
                 }
