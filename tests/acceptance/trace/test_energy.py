@@ -59,6 +59,34 @@ def test_every_run_of_one_span_and_a_range(cli, session):
     assert "work" in failure["error"]["message"], "names the spans there are"
 
 
+def switched(session, tmp_path, *settings):
+    """The recording with (at ms, output) as its only settings."""
+    path = tmp_path / "logs" / session[0] / "power.samples.json"
+    content = json.loads(path.read_text())
+    content["settings"] = [{"at": at * 1_000_000, "voltage_mv": 3000, "output": on, "confirmed": True, "requested_by": "cli"} for at, on in settings]
+    path.write_text(json.dumps(content))
+
+
+def test_no_energy_while_the_output_was_off(cli, session, tmp_path):
+    """The board ran on another supply then, so 0 J would be wrong."""
+    switched(session, tmp_path, (0, False))
+    for args in ([], ["--name", "work"], ["--from", "1s", "--to", "1.2s"]):
+        assert "output of power was off" in json.loads(cli("energy", *session, *args, "--json", code=1))["error"]["message"]
+
+
+def test_the_part_with_the_output_off_is_not_measured(cli, session, tmp_path):
+    switched(session, tmp_path, (0, False), (2000, True))    # on from 1.5 s of the trace: after the first run
+    first, second = json.loads(cli("energy", *session, "--name", "work", "--json"))["runs"]
+    assert first["energy_j"] is None and first["measured_ns"] == 0 and first["partial"]
+    assert second["energy_j"] == pytest.approx(0.006, rel=0.03) and not second["partial"]
+    out = json.loads(cli("energy", *session, "--from", "1.4s", "--to", "1.6s", "--json"))
+    assert out["range"]["measured_ns"] == pytest.approx(1e8, rel=0.05) and out["range"]["partial"]
+    assert out["output_off_ns"] == pytest.approx(1.5e9, rel=0.01)
+    assert "output was off for 1.5" in cli("energy", *session)
+    switched(session, tmp_path, (0, True), (900, False), (2000, True))
+    assert json.loads(cli("energy", *session, "--json"))["output_off_ns"] == pytest.approx(1.1e9, rel=0.01)
+
+
 def test_a_session_without_a_current_says_so(cli, session, tmp_path):
     manifest = tmp_path / "logs" / session[0] / "manifest.json"
     content = json.loads(manifest.read_text())

@@ -158,6 +158,52 @@ def test_from_a_line_to_the_trace(written):
     assert out["event"] == (out["time_ns"] - 5_000_000) // 1_000_000 and out["log"]["sequence"] == other
 
 
+def clocks(written, pairs):
+    path = written.folder / "dut.trace.json"
+    info = json.loads(path.read_text())
+    info["clocks"] = [{"offset": 0, "boot_id": boot, "trace_ns": ns, "uptime_ticks": ticks, "ticks_per_sec": 10_000} for ns, ticks, boot in pairs]
+    path.write_text(json.dumps(info))
+
+
+# The trace began 100 ms after the uptime.
+RUNNING = [(0, 1000, 7), (1_000_000_000, 11_000, 7), (2_000_000_000, 21_000, 7)]
+
+
+@pytest.mark.parametrize("stamp, at, unsure", [("[0000001300]", 1_200_000_000, 1_100_000), ("[00:00:01.300,000]", 1_200_000_000, 1_100_000),
+                                               ("[00:00:01.300,250]", 1_200_250_000, 131_000)])
+def test_a_late_line_belongs_where_it_was_written(written, stamp, at, unsure):
+    """Deferred logging sends a line when the CPU is free: written at 1.2 s, it arrived at 2.4 s."""
+    clocks(written, RUNNING)
+    n = written.line(f"{stamp} <inf> app: late", written.host(2.4e9), {"source": "dut", "time_ns": 2_400_000_000})
+    out = written("link", "--log-seq", n)
+    assert (out["time_ns"], out["arrived_ns"], out["exact"], out["uncertainty_ns"]) == (at, 2_400_000_000, False, unsure)
+    around = written("around", "--log-seq", n, "--before", 0, "--after", 0)
+    assert (around["events"][0]["event"], around["arrived_ns"], around["uncertainty_ns"]) == (1195, 2_400_000_000, unsure)
+    assert "(arrived +2.395" in written.cli("around", written.id, "--log-seq", n, "--dir", written.logs)
+    punctual = written.line("[0000002480] <inf> app: punctual", written.host(2.4e9), {"source": "dut", "time_ns": 2_380_000_000})
+    assert written("link", "--event", 1195)["log"]["sequence"] == n and written("link", "--event", 2375)["log"]["sequence"] == punctual
+
+
+def test_a_line_from_before_the_trace(written):
+    clocks(written, RUNNING)
+    n = written.line("[0000000003] <inf> app: boot", written.host(5e8), {"source": "dut", "time_ns": 500_000_000})
+    out = written("link", "--log-seq", n)
+    assert out["outside"] is True and (out["event"], out["arrived_ns"]) == (0, 500_000_000)
+
+
+@pytest.mark.parametrize("message, pairs", [
+    ("[0000042598] <inf> app: counts 32768 a second", RUNNING),       # read as milliseconds it would come from the future
+    ("[0000001300] <inf> app: two boots", [*RUNNING, (2_500_000_000, 100, 8)]),
+    ("[0000001300] <inf> app: no clock", []),
+    ("[12] no time", RUNNING), ("[00:01.300,000] no time", RUNNING), ("[99999999999999999999] no time", RUNNING),
+    ("[99999999999999999:00:01.300,000] no time", RUNNING)])
+def test_a_time_that_cannot_be_right_is_not_used(written, message, pairs):
+    clocks(written, pairs)
+    n = written.line(message, written.host(2.4e9), {"source": "dut", "time_ns": 2_400_000_000})
+    out = written("link", "--log-seq", n)
+    assert out["time_ns"] == 2_400_000_000 and "arrived_ns" not in out
+
+
 def test_from_the_trace_to_a_line(written):
     a = written.line("exact", written.host(1.0e9) + 90, {"source": "dut", "time_ns": 1_000_000_000})
     b = written.line("by time", written.host(1.5e9), source="host")

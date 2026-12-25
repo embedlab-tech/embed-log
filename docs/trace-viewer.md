@@ -129,7 +129,10 @@ What the capture records, so that a click can go both ways:
 - The record of a log line that came from a TEXT frame gets `"trace": {"source": "dut", "time_ns": N}` in `combined.jsonl` and on `/ws`:
   the time of the last event received before the frame that completed the line. It is left out before the first event, and when
   a gap, a reboot or a new session lies between that event and the frame. `source` is the trace's name, so `dut@2` after a restart.
-- A line with `trace` is placed exactly there. Every other line goes through its receive time and `link`.
+- A line with `trace` is placed there. Every other line goes through its receive time and `link`.
+- On the command line, a line with `trace` that begins with Zephyr's uptime (`[0000008543]` in milliseconds or `[00:00:08.543,000]`) is placed where it was
+  written, through `clocks`: deferred logging can send it seconds later. A time that cannot be right is not used: later than the arrival, more than a
+  minute before it, or without clock pairs of a single boot. The page still uses the arrival.
 
 CLI, both with `--source`, `--dir` and `--json` like the other commands. `N` is the `sequence` of a log record:
 
@@ -141,6 +144,7 @@ CLI, both with `--source`, `--dir` and `--json` like the other commands. `N` is 
 - `--time` is relative to the first event, as in `around`. `time_ns` is absolute, `event` the last event at or before it, `host_ms` its host time.
 - `log` is the asked line, or the line of any source nearest to the moment (the first of equals): by `trace.time_ns` where a line has it, else by its
   receive time (`timestamp_iso`) through `link`. `exact` is true when the `trace` of `log` was used; `uncertainty_ns` is 0 then, else that of `link`.
+- A line placed by its own uptime has `"exact": false`, the `uncertainty_ns` of that time, and `"arrived_ns"`, the `time_ns` of its `trace`. `around --log-seq` too.
 - A line whose `trace` names another trace of the session, such as `dut@2`, is never nearest; asking for it is a failure that names its trace.
 - `"outside": true` is added when a line without `trace` was received before or after the trace; its time is cut, as in `link`.
 - Without a clock pair, `host_ms` is null and only lines with `trace` can be found (`log` is null if there is none, `uncertainty_ns` too);
