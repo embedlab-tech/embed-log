@@ -381,6 +381,12 @@ struct TraceInfo {
 struct InfoClock {
     #[serde(default)]
     ticks_per_sec: u32,
+    #[serde(default)]
+    boot_id: u64,
+    #[serde(default)]
+    trace_ns: u64,
+    #[serde(default)]
+    uptime_ticks: u64,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -576,6 +582,21 @@ struct Candidate<'a> {
     exact: bool,
     uncertainty_ns: u64,
     outside: bool,
+    /// Where the line arrived in the trace, when `moment` is the time written in the line.
+    arrived_ns: Option<u64>,
+}
+
+impl Candidate<'_> {
+    fn add_to(&self, answer: &mut Value) {
+        answer["uncertainty_ns"] = json!(self.uncertainty_ns);
+        answer["log"] = self.record.json();
+        if let Some(arrived) = self.arrived_ns {
+            answer["arrived_ns"] = json!(arrived);
+        }
+        if self.outside {
+            answer["outside"] = Value::Bool(true);
+        }
+    }
 }
 
 fn parse_viewer_answer(viewer: &Viewer, question: Value) -> Result<Value, String> {
@@ -639,52 +660,136 @@ fn find_record(records: &[LogRecord], sequence: u64) -> Result<&LogRecord> {
         .ok_or_else(|| anyhow::anyhow!("sequence {sequence} does not exist in the session log"))
 }
 
+/// The uptime that Zephyr writes at the start of a log line, and how finely, both in ns.
+/// `[0000008543]` counts milliseconds, or cycles on a slow clock; `[00:00:08.543,000]` is clear.
+fn uptime_in_line(message: &str) -> Option<(u64, u64)> {
+    let stamp = message.trim_start().strip_prefix('[')?.split(']').next()?;
+    let digits = |text: &str| -> Option<u64> {
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    if stamp.len() >= 8 {
+        if let Some(ms) = digits(stamp) {
+            return Some((ms.checked_mul(1_000_000)?, 1_000_000));
+        }
+    }
+    let (clock, fraction) = stamp.split_once('.')?;
+    let (ms, us) = fraction.split_once(',')?;
+    if ms.len() != 3 || us.len() != 3 {
+        return None;
+    }
+    let mut parts = clock.split(':');
+    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let seconds = digits(hours)?.checked_mul(3600)? + digits(minutes)? * 60 + digits(seconds)?;
+    let us = seconds.checked_mul(1_000_000)? + digits(ms)? * 1000 + digits(us)?;
+    // Many boards count milliseconds and print the rest as 000; the others tick at 32 kHz or faster.
+    let step = if us % 1000 == 0 { 1_000_000 } else { 31_000 };
+    Some((us.checked_mul(1000)?, step))
+}
+
+/// When the firmware wrote a line that arrived in its trace, and how well that is known. Deferred logging
+/// sends a line when the CPU is free, which can be seconds later. `None` if the line has no usable time.
+fn written_at(clocks: &[InfoClock], message: &str, arrived_ns: u64) -> Option<(i128, u64)> {
+    const LATEST_NS: i128 = 60_000_000_000;
+    let (uptime, step) = uptime_in_line(message)?;
+    let uptime = uptime as i128;
+    let first = clocks.first()?;
+    if first.ticks_per_sec == 0
+        || clocks
+            .iter()
+            .any(|c| c.boot_id != first.boot_id || c.ticks_per_sec != first.ticks_per_sec)
+    {
+        return None;
+    }
+    // Pairs of uptime and trace time around the line, or the nearest one.
+    let ticks = first.ticks_per_sec as i128;
+    let pair = |clock: &InfoClock| {
+        let at = clock.uptime_ticks as i128 * 1_000_000_000 / ticks;
+        (at, clock.trace_ns as i128 - at)
+    };
+    let before = clocks.iter().map(pair).filter(|p| p.0 <= uptime).max();
+    let after = clocks.iter().map(pair).filter(|p| p.0 > uptime).min();
+    let (offset, unsure) = match (before, after) {
+        (Some(a), Some(b)) => (
+            a.1 + (b.1 - a.1) * (uptime - a.0) / (b.0 - a.0),
+            (b.1 - a.1).abs(),
+        ),
+        // Two clocks of a board may drift apart by 200 ppm.
+        (Some(p), None) | (None, Some(p)) => (p.1, (uptime - p.0).abs() / 5000),
+        (None, None) => return None,
+    };
+    let unsure = unsure + step as i128 + 1_000_000_000 / ticks;
+    let written = uptime + offset;
+    let late = arrived_ns as i128 - written;
+    // Written after it arrived, or very long before: another unit or another clock.
+    (late >= -unsure && late <= LATEST_NS && unsure < 100_000_000)
+        .then_some((written, unsure as u64))
+}
+
+/// Where a log line belongs in the trace. `None` without a clock.
+fn place_line<'a>(
+    loaded: &LoadedTrace,
+    viewer: &Viewer,
+    record: &'a LogRecord,
+    first_ns: u64,
+) -> Result<Option<Candidate<'a>>> {
+    let sequence = record.sequence;
+    let Some(trace_source) = &record.trace_source else {
+        return Ok(plain_moment(viewer, record)?.map(|moment| Candidate {
+            record,
+            moment: moment.time_ns,
+            exact: false,
+            uncertainty_ns: moment.uncertainty_ns,
+            outside: moment.outside,
+            arrived_ns: None,
+        }));
+    };
+    if trace_source != &loaded.source {
+        bail!(
+            "log sequence {sequence} belongs to trace {trace_source}, not {}",
+            loaded.source
+        );
+    }
+    let arrived = record
+        .trace_time_ns
+        .ok_or_else(|| anyhow::anyhow!("log sequence {sequence} has no trace time"))?;
+    Ok(Some(
+        match written_at(&loaded.info.clocks, &record.message, arrived) {
+            Some((written, uncertainty_ns)) => Candidate {
+                record,
+                moment: written.max(first_ns as i128) as u64,
+                exact: false,
+                uncertainty_ns,
+                outside: written < first_ns as i128,
+                arrived_ns: Some(arrived),
+            },
+            None => Candidate {
+                record,
+                moment: arrived,
+                exact: true,
+                uncertainty_ns: 0,
+                outside: false,
+                arrived_ns: None,
+            },
+        },
+    ))
+}
+
 fn nearest_log<'a>(
     loaded: &LoadedTrace,
     viewer: &Viewer,
     records: &'a [LogRecord],
+    first_ns: u64,
     target_ns: u64,
-) -> Result<Option<Candidate<'a>>> {
-    let mut best: Option<(u64, Candidate<'a>)> = None;
-    for record in records {
-        let candidate = if let Some(trace_source) = &record.trace_source {
-            if trace_source != &loaded.source {
-                continue;
-            }
-            let Some(time_ns) = record.trace_time_ns else {
-                continue;
-            };
-            Candidate {
-                record,
-                moment: time_ns,
-                exact: true,
-                uncertainty_ns: 0,
-                outside: false,
-            }
-        } else {
-            let moment = match plain_moment(viewer, record) {
-                Ok(Some(moment)) => moment,
-                Ok(None) => continue,
-                Err(_) => continue,
-            };
-            Candidate {
-                record,
-                moment: moment.time_ns,
-                exact: false,
-                uncertainty_ns: moment.uncertainty_ns,
-                outside: moment.outside,
-            }
-        };
-        let distance = candidate.moment.abs_diff(target_ns);
-        let replace = match &best {
-            None => true,
-            Some((best_distance, _)) => distance < *best_distance,
-        };
-        if replace {
-            best = Some((distance, candidate));
-        }
-    }
-    Ok(best.map(|(_, candidate)| candidate))
+) -> Option<Candidate<'a>> {
+    records
+        .iter()
+        .filter_map(|record| place_line(loaded, viewer, record, first_ns).ok().flatten())
+        .min_by_key(|candidate| candidate.moment.abs_diff(target_ns))
 }
 
 fn import_trace(
@@ -995,6 +1100,39 @@ fn energy_text(energy_j: Option<f64>) -> String {
     }
 }
 
+/// The stretches of a recording in which the instrument supplied the board.
+fn output_on(metadata: &Value, end: u64) -> Vec<(u64, u64)> {
+    let mut settings: Vec<(u64, bool)> = metadata["settings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|setting| Some((setting["at"].as_u64()?, setting["output"].as_bool()?)))
+        .collect();
+    settings.sort_by_key(|setting| setting.0);
+    // Without a word about the output, the current counts.
+    let (mut on, mut stretches) = (settings.is_empty().then_some(0), Vec::new());
+    for (at, output) in settings {
+        match (on, output) {
+            (None, true) => on = Some(at),
+            (Some(from), false) => {
+                stretches.push((from, at));
+                on = None;
+            }
+            _ => {}
+        }
+    }
+    stretches.extend(on.map(|from| (from, end)));
+    stretches
+}
+
+/// What of the stretches lies between two moments.
+fn within(stretches: &[(u64, u64)], from: u64, to: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+    stretches
+        .iter()
+        .map(move |(start, end)| (from.max(*start), to.min(*end)))
+        .filter(|(start, end)| end > start)
+}
+
 fn energy_trace(
     trace_arg: &str,
     name: Option<&str>,
@@ -1033,17 +1171,29 @@ fn energy_trace(
         let host_ms = hosts[0] + (time_ns as f64 - first_ns as f64) * slope;
         host_to_recording_t(&clock, host_ms).min(recording.end())
     };
+    // With the output off the board got its supply from elsewhere: that is no measurement of 0 A.
+    let powered = output_on(recording.metadata(), recording.end());
+    let (trace_from, trace_to) = (recorded_at(first_ns), recorded_at(last_ns));
+    let on_ns: u64 = within(&powered, trace_from, trace_to)
+        .map(|(from, to)| to - from)
+        .sum();
+    let off_ns = trace_to.saturating_sub(trace_from) - on_ns;
+    if off_ns > 0 && on_ns == 0 {
+        bail!("the output of {power} was off during the whole trace, so its current is not that of the traced board");
+    }
     let cost = |start: u64, end: u64| {
         let mut cost = Cost {
             duration_ns: end.saturating_sub(start),
             ..Cost::default()
         };
-        let (from, to) = (recorded_at(start), recorded_at(end));
-        if to > from {
+        for (from, to) in within(&powered, recorded_at(start), recorded_at(end)) {
             if let Some(stats) = recording.stats("current", Range { from, to }) {
-                cost.measured_ns = stats.measured_ns;
-                cost.charge_c = stats.charge_c;
-                cost.energy_j = stats.energy_j;
+                cost.add(&Cost {
+                    duration_ns: 0,
+                    measured_ns: stats.measured_ns,
+                    charge_c: stats.charge_c,
+                    energy_j: stats.energy_j,
+                });
             }
         }
         cost
@@ -1118,6 +1268,7 @@ fn energy_trace(
     }
     answer["uncertainty_ns"] = json!(uncertainty);
     answer["clock_pairs"] = json!(loaded.info.host.len());
+    answer["output_off_ns"] = json!(off_ns);
     if json_output {
         println!("{}", serde_json::to_string_pretty(&answer)?);
         return Ok(());
@@ -1135,6 +1286,12 @@ fn energy_trace(
     )];
     if gaps > 0 {
         head.push("warning: trace has a gap; spans may be missing".to_string());
+    }
+    if off_ns > 0 {
+        head.push(format!(
+            "warning: the output was off for {} of the trace; that time counts as not measured",
+            format_time(off_ns)
+        ));
     }
     head.extend(lines);
     print_bounded(head, "lines");
@@ -1289,8 +1446,6 @@ fn around_trace(
     }
     let first_ns = events[0]["time_ns"].as_u64().unwrap_or(0);
     let mut log_line: Option<Value> = None;
-    let mut uncertainty_ns: Option<u64> = None;
-    let mut outside = false;
     let target = match (event, time, log_seq) {
         (Some(index), None, None) => {
             let index = usize::try_from(index).context("event index is too large")?;
@@ -1317,27 +1472,12 @@ fn around_trace(
                 Some(records) => find_record(records, sequence)?,
                 None => bail!("session has no log for sequence {sequence}"),
             };
-            let moment = if let Some(trace_source) = &record.trace_source {
-                if trace_source != &loaded.source {
-                    bail!(
-                        "log sequence {sequence} belongs to trace {trace_source}, not {}",
-                        loaded.source
-                    );
-                }
-                let trace_time = record
-                    .trace_time_ns
-                    .ok_or_else(|| anyhow::anyhow!("log sequence {sequence} has no trace time"))?;
-                uncertainty_ns = Some(0);
-                trace_time
-            } else {
-                let moment = plain_moment(&viewer, record)?
-                    .ok_or_else(|| anyhow::anyhow!("no clock pair is known (clock)"))?;
-                uncertainty_ns = Some(moment.uncertainty_ns);
-                outside = moment.outside;
-                moment.time_ns
-            };
-            log_line = Some(record.json());
-            match last_event_at_or_before(&events, moment) {
+            let placed = place_line(&loaded, &viewer, record, first_ns)?
+                .ok_or_else(|| anyhow::anyhow!("no clock pair is known (clock)"))?;
+            let mut answer = json!({});
+            placed.add_to(&mut answer);
+            log_line = Some(answer);
+            match last_event_at_or_before(&events, placed.moment) {
                 Some(index) => index,
                 None => bail!("no event at or before log sequence {sequence}"),
             }
@@ -1356,18 +1496,24 @@ fn around_trace(
             "events": selected,
         });
         if let Some(log) = log_line {
-            output["log"] = log;
-            output["uncertainty_ns"] = json!(uncertainty_ns.unwrap_or(0));
-            if outside {
-                output["outside"] = Value::Bool(true);
+            for (name, value) in log.as_object().into_iter().flatten() {
+                output[name] = value.clone();
             }
         }
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
-    if let Some(log) = log_line {
+    if let Some(answer) = log_line {
+        let log = &answer["log"];
+        let arrived = match answer["arrived_ns"].as_u64() {
+            Some(arrived) => format!(
+                " (arrived {})",
+                format_relative_time(arrived.saturating_sub(first_ns))
+            ),
+            None => String::new(),
+        };
         let log_text = format!(
-            "log seq={} {} | {}",
+            "log seq={} {}{arrived} | {}",
             log["sequence"], log["source_id"], log["message"]
         );
         print_around_with_log(
@@ -1404,48 +1550,20 @@ fn link_trace(
             Some(records) => find_record(records, sequence)?,
             None => bail!("session has no log for sequence {sequence}"),
         };
-        if let Some(trace_source) = &record.trace_source {
-            if trace_source != &loaded.source {
-                bail!(
-                    "log sequence {sequence} belongs to trace {trace_source}, not {}",
-                    loaded.source
-                );
-            }
-            let time_ns = record
-                .trace_time_ns
-                .ok_or_else(|| anyhow::anyhow!("log sequence {sequence} has no trace time"))?;
-            let event = last_event_at_or_before(&events, time_ns)
-                .ok_or_else(|| anyhow::anyhow!("no event at or before trace time {time_ns}"))?;
-            let host_ms =
-                viewer_link_time(&viewer, time_ns).map_err(|error| anyhow::anyhow!(error))?;
-            json!({
-                "time_ns": time_ns,
-                "event": event,
-                "host_ms": host_ms,
-                "uncertainty_ns": 0,
-                "exact": true,
-                "log": record.json(),
-            })
-        } else {
-            let moment = plain_moment(&viewer, record)?
-                .ok_or_else(|| anyhow::anyhow!("no clock pair is known (clock)"))?;
-            let event = last_event_at_or_before(&events, moment.time_ns)
-                .ok_or_else(|| anyhow::anyhow!("no event at or before log sequence {sequence}"))?;
-            let host_ms = viewer_link_time(&viewer, moment.time_ns)
-                .map_err(|error| anyhow::anyhow!(error))?;
-            let mut output = json!({
-                "time_ns": moment.time_ns,
-                "event": event,
-                "host_ms": host_ms,
-                "uncertainty_ns": moment.uncertainty_ns,
-                "exact": false,
-                "log": record.json(),
-            });
-            if moment.outside {
-                output["outside"] = Value::Bool(true);
-            }
-            output
-        }
+        let placed = place_line(&loaded, &viewer, record, first_ns)?
+            .ok_or_else(|| anyhow::anyhow!("no clock pair is known (clock)"))?;
+        let time_ns = placed.moment;
+        let event = last_event_at_or_before(&events, time_ns)
+            .ok_or_else(|| anyhow::anyhow!("no event at or before log sequence {sequence}"))?;
+        let host_ms = viewer_link_time(&viewer, time_ns).map_err(|error| anyhow::anyhow!(error))?;
+        let mut output = json!({
+            "time_ns": time_ns,
+            "event": event,
+            "host_ms": host_ms,
+            "exact": placed.exact,
+        });
+        placed.add_to(&mut output);
+        output
     } else {
         let (time_ns, event) = match (event, time) {
             (Some(index), None) => {
@@ -1468,7 +1586,7 @@ fn link_trace(
             _ => unreachable!("clap requires exactly one of --log-seq, --event or --time"),
         };
         let candidate = match records.as_deref() {
-            Some(records) => nearest_log(&loaded, &viewer, records, time_ns)?,
+            Some(records) => nearest_log(&loaded, &viewer, records, first_ns, time_ns),
             None => None,
         };
         let host_ms = viewer_link_time(&viewer, time_ns).map_err(|error| anyhow::anyhow!(error))?;
@@ -1481,12 +1599,8 @@ fn link_trace(
             "log": Value::Null,
         });
         if let Some(candidate) = candidate {
-            output["uncertainty_ns"] = json!(candidate.uncertainty_ns);
             output["exact"] = json!(candidate.exact);
-            output["log"] = candidate.record.json();
-            if candidate.outside {
-                output["outside"] = Value::Bool(true);
-            }
+            candidate.add_to(&mut output);
         }
         output
     };
@@ -1527,6 +1641,9 @@ fn print_link_text(answer: &Value) {
             log.get("source_id").and_then(Value::as_str).unwrap_or("?"),
             log.get("message").and_then(Value::as_str).unwrap_or(""),
         ));
+    }
+    if let Some(arrived) = answer.get("arrived_ns").and_then(Value::as_u64) {
+        lines.push(format!("arrived: {}", format_relative_time(arrived)));
     }
     if answer.get("outside").and_then(Value::as_bool) == Some(true) {
         lines.push("outside: true".to_string());

@@ -27,7 +27,7 @@ Text output has at most 100 lines, whatever `--limit` says; where it leaves some
 | `import FILE --metadata M [--source S] [--dir D]` | `{"session_id", "session_dir", "source"}`; source defaults to the file name without extension |
 | `summary TRACE` | `Summary` |
 | `spans TRACE [--name N]` | `{label: SpanStats}` |
-| `energy TRACE [--name N \| --from T --to T] [--power SOURCE]` | `{"trace", "power", "gaps", "uncertainty_ns", "clock_pairs", "spans": {label: Cost}}`; with `--name` also `"runs": [Cost]`, with a range `"range": Cost` instead of `spans` |
+| `energy TRACE [--name N \| --from T --to T] [--power SOURCE]` | `{"trace", "power", "gaps", "uncertainty_ns", "clock_pairs", "output_off_ns", "spans": {label: Cost}}`; with `--name` also `"runs": [Cost]`, with a range `"range": Cost` instead of `spans` |
 | `blocked TRACE --thread T` | `Blocked`; an unknown thread is a failure that names the known ones |
 | `events TRACE [--from N] [--limit N] [--name EVENT]` | `{"total", "events": [{"event", "time_ns", "name", "fields"}]}`; from 0, limit 50; `total` counts all matches |
 | `around TRACE (--event N \| --time T) [--before N] [--after N]` | like `events`, 20 on each side; `--time` is relative to the first event, with a unit, and picks the last event at or before it |
@@ -35,7 +35,7 @@ Text output has at most 100 lines, whatever `--limit` says; where it leaves some
 | `check TRACE --rule R...` | `{"verdict", "rules": [RuleResult]}`; exit 0 pass, 1 fail, 2 undecided, 3 a rule cannot be read |
 | `export TRACE --perfetto OUT` | `{"path", "events"}` |
 
-`energy` needs a current recorded in the same session (`--power` where there are several). `Cost` is `{"duration_ns", "measured_ns", "avg", "charge_c", "energy_j", "partial"}`,
+`energy` needs a current recorded in the same session (`--power` where there are several). While the output of the instrument was off, the board had another supply: that time counts as not measured, and `energy` fails if it covers the whole trace. `Cost` is `{"duration_ns", "measured_ns", "avg", "charge_c", "energy_j", "partial"}`,
 in amperes, coulombs and joules; a span also has `count` and `energy_per_run_j`, a run `start_ns` and `event`. Trace and current are matched through the computer's clock:
 `uncertainty_ns` says how well at least, and few `clock_pairs` say little about that. The current is kept in steps of 1 ms, so shorter spans have `null`. `partial`: a part was not measured.
 The text of `blocked` also says how long the thread was ready while another one had the CPU, which is not blocking.
