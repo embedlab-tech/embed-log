@@ -556,6 +556,7 @@ impl SessionExporter {
             "traceData.js",
             "traceConfig.js",
             "timeline.js",
+            "measure.js",
             "tracePanels.js",
             "trace.js",
         ];

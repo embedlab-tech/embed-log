@@ -1329,14 +1329,14 @@ mark.hl {
     color: var(--text);
     max-width: 400px;
 }
-.trace-measure {
-    background: var(--bg);
-    border: 1px solid var(--accent);
-    border-radius: 3px;
-    padding: 2px 5px;
-    font-size: 11px;
-    color: var(--text);
-}
+/* On one line with the details, so that the graph does not jump when a cursor appears. */
+.trace-foot { display: flex; flex-shrink: 0; align-items: center; gap: 12px; height: 20px; }
+.trace-foot .trace-details { flex: 1; min-width: 0; text-overflow: ellipsis; }
+.trace-cursors { display: flex; align-items: center; gap: 10px; font-size: 11px; white-space: nowrap; color: var(--text); }
+.trace-cursors button,
+.power-stats button { padding: 0 6px; font-size: 11px; }
+.trace-measure { color: var(--ansi-3); font-weight: 700; }
+.trace-cursor-warning { color: var(--ansi-1); }
 .trace-stats {
     flex: none;
     width: 330px;
@@ -1356,9 +1356,11 @@ mark.hl {
 .trace-overview[hidden],
 .trace-tip[hidden],
 .trace-measure[hidden],
+.trace-cursors[hidden],
 .trace-stats[hidden],
 .trace-source[hidden],
-.trace-follow[hidden] { display: none; }
+.trace-follow[hidden],
+.power-bar [hidden] { display: none; }
 
 /* ---- View moving ---- */
 .view.view-dragging { opacity: 0.75; }
@@ -1451,7 +1453,7 @@ mark.hl {
 .power-current { min-width: 104px; font-size: 16px; font-weight: 700; white-space: nowrap; }
 .power-state { white-space: nowrap; }
 .power-space { flex: 1; }
-.power-graph { position: relative; flex: 1; min-height: 60px; }
+.power-graph { position: relative; flex: 1; min-height: 60px; margin: 0 6px; }   /* as wide as a trace, so that times line up */
 .power-graph canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
 .power-graph canvas:focus-visible { outline: 1px solid var(--accent); }
 .power-tip {
@@ -1466,6 +1468,9 @@ mark.hl {
 }
 .power-tip[hidden] { display: none; }
 .power-stats { gap: 2px 18px; min-height: 24px; }
+.power-cells { display: contents; }
+.power-stats button[hidden] { display: none; }
+.power-stats .power-note { color: var(--ansi-3); }
 .power-label { opacity: .7; }
 .power-message { padding: 4px 8px; color: var(--ansi-3); }
 .power-message[hidden] { display: none; }

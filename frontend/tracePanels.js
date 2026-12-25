@@ -1,4 +1,5 @@
 // Details, search, statistics. See docs/trace-viewer.md.
+import { timelineMarkName } from './timeline.js';
 
 function tracePanelFixedSignificant(value, digits = 3) {
     const abs = Math.abs(Number(value) || 0);
@@ -292,12 +293,34 @@ export class TraceLanesTrack {
         return hits[0];
     }
 
+    /** The closest edge of a mark in the lane at `y`. Merged marks have no exact edges. */
+    snapAt(x, y, near) {
+        const frame = this.frame;
+        if (!frame) return null;
+        let best = null;
+        for (const mark of this.marks) {
+            if (mark.count > 1 || mark.kind === 'marker' || mark.kind === 'value') continue;
+            if (mark.kind !== 'gap' && (y < mark.y - 1 || y > mark.y + mark.h + 1)) continue;
+            for (const [time, side] of [[mark.start, 'start'], [mark.end, 'end']]) {
+                if (side === 'end' && mark.end === mark.start) continue;
+                const far = Math.abs(frame.xOf(time) - x);
+                // Where one block ends the next one starts: that start is the better name. A span says more than its thread.
+                const rank = far + (side === 'end' ? 1.5 : 0) + (mark.kind === 'span' ? 0 : 0.5);
+                if (far > near || (best && rank >= best.rank)) continue;
+                const name = mark.kind === 'gap' ? 'trace gap' : timelineMarkName(mark);
+                best = { rank, time, name: mark.end > mark.start ? `${name} ${side}` : name };
+            }
+        }
+        return best && { time: best.time, name: best.name };
+    }
+
     async stats(range) {
         if (!this.handle) return null;
         return this.handle.query({ get: 'stats', from: range.from, to: range.to });
     }
 
     draw(ctx, frame) {
+        this.frame = frame;
         const view = frame.view;
         const { width, height, padLeft, padRight, axisWidth, axisHeight } = frame;
         const xOf = frame.xOf;
@@ -541,7 +564,7 @@ export class TraceLanesTrack {
         };
 
         const drawStateWords = mark => {
-            if (mark.count !== 1 || mark.h < 12) return;
+            if (mark.count !== 1 || mark.h < 12 || mark.w < 24) return;
             const words = mark.lane === 'idle' ? 'idle' : tracePanelStateWords(mark.state, mark.reason);
             if (!words || words === 'unknown') return;
             const x0 = Math.max(mark.x, padLeft);
@@ -556,9 +579,25 @@ export class TraceLanesTrack {
             ctx.fillText(words, pillX + 5, mark.y + mark.h / 2);
         };
 
+        // Zoomed far out there are thousands of marks. Smoothing their edges takes the browser most of the time of a
+        // picture, so they lie on whole pixels of the screen, and neighbours that look the same are one rectangle.
+        const dpr = frame.dpr || 1;
+        const snap = value => Math.round(value * dpr) / dpr;
+        let run = null;
         for (const mark of marks) {
-            if (mark.kind === 'state') drawState(mark);
+            if (mark.kind !== 'state' || mark.x + mark.w < padLeft || mark.x > width) continue;
+            const x = snap(Math.max(mark.x, padLeft - 1));
+            const right = Math.max(x + 1, snap(Math.min(mark.x + mark.w, width + 1)));
+            if (run && run.lane === mark.lane && run.state === mark.state && run.reason === mark.reason
+                && x >= run.x && x <= run.x + run.w) {
+                run.w = Math.max(run.w, right - run.x);
+                continue;
+            }
+            if (run) drawState(run);
+            const y = snap(mark.y);
+            run = { lane: mark.lane, state: mark.state, reason: mark.reason, x, y, w: right - x, h: snap(mark.y + mark.h) - y };
         }
+        if (run) drawState(run);
         for (const mark of marks) {
             if (mark.kind === 'state') drawStateWords(mark);
         }
@@ -599,8 +638,9 @@ export class TraceLanesTrack {
             const label = mark.label === null || mark.label === undefined || mark.label === '' ? '' : String(mark.label);
             if (!label) continue;
             const text = mark.value !== null && mark.value !== undefined && mark.value !== '' ? `${label} ${mark.value}` : label;
-            const labelWidth = ctx.measureText(text).width;
             const nextX = n + 1 < eventMarks.length ? eventMarks[n + 1].x : width - padRight;
+            if (nextX - mark.x < 7) continue;
+            const labelWidth = ctx.measureText(text).width;
             if (mark.x + 5 + labelWidth < Math.min(width - padRight, nextX - 2)) {
                 ctx.fillText(text, mark.x + 5, eventLabelY);
             }

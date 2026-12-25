@@ -88,12 +88,14 @@ test('shift-drag measures', async ({ page, open }) => {
   await dock.show(1_000_000_000, 1_400_000_000);
   const measure = page.locator('#trace-measure'), box = await dock.canvas.boundingBox(), { perPixel } = await dock.scale();
   await expect(measure).toBeHidden();
+  await page.keyboard.down('Alt');   // exactly where the pointer is, not on the closest edge
   await page.keyboard.down('Shift');
   await page.mouse.move(box.x + 700, box.y + 60);
   await page.mouse.down();
   await page.mouse.move(box.x + 400, box.y + 90, { steps: 4 });
   await page.mouse.up();
   await page.keyboard.up('Shift');
+  await page.keyboard.up('Alt');
   await expect(measure).toBeVisible();
   const text = await measure.textContent();
   expect(Math.abs(nanoseconds(text) - 300 * perPixel), text).toBeLessThan(4 * perPixel);

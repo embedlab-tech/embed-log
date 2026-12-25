@@ -1,7 +1,7 @@
 """Two zephyr-trace devices, `dut` and `dut2`, and two quiet text sources, `x` and `y`.
 
 Prints {"port"} when ready, then answers every JSON command on stdin with one JSON line.
-The first argument is the `ui` part of the configuration as JSON.
+The first argument is the `ui` part of the configuration as JSON, the second one adds a simulated instrument.
 """
 import json
 import pathlib
@@ -64,7 +64,12 @@ def main():
                 quiet[name] = {"type": "udp", "port": s.getsockname()[1]}
         log = EmbedLog(cli, folder, trace(a), dut2=trace(b), **quiet)
         if len(sys.argv) > 1:
-            log.config.write_text(json.dumps(json.loads(log.config.read_text()) | {"ui": json.loads(sys.argv[1])}))
+            config = json.loads(log.config.read_text()) | {"ui": json.loads(sys.argv[1])}
+            if len(sys.argv) > 2:   # a simulated instrument named `power`; the argument describes it, as in docs/instruments.md
+                (folder / "sim.json").write_text(sys.argv[2])
+                config["sources"]["power"] = {"type": "instrument", "driver": "sim", "path": str(folder / "sim.json"), "mode": "ampere",
+                                              "voltage_mv": 3300, "policy": {"output": "allow"}}
+            log.config.write_text(json.dumps(config))
         with log:
             a.settimeout(10)
             b.settimeout(10)

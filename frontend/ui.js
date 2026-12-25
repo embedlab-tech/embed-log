@@ -662,7 +662,8 @@ window.__embedLogRefreshLevelControls = () => {
     for (const refresh of _levelControlRefreshers.values()) refresh();
 };
 
-const FILTER_INPUT_DEBOUNCE_MS = 150;
+/** Typing waits so long before it filters: hardly at all, unless the last time took long because the log is large. */
+const FILTER_INPUT_DEBOUNCE_MS = [40, 150];
 
 export function _uiSetupPane(id) {
     const input = document.querySelector(`.filter-input[data-pane="${id}"]`);
@@ -733,11 +734,14 @@ export function _uiSetupPane(id) {
         let applying = null;
         const sessionId = () => window.__embedLogSession?.id;
         let pendingSession;
+        let applyCost = 0;
         function flushPendingApply() {
             if (pendingApply !== null) {
                 clearTimeout(pendingApply);
                 pendingApply = null;
+                const started = performance.now();
                 if (input.isConnected && pendingSession === sessionId()) applying = apply();
+                applyCost = performance.now() - started;
             }
         }
         async function navigate(direction) {
@@ -754,7 +758,7 @@ export function _uiSetupPane(id) {
         input.addEventListener('input', () => {
             clearTimeout(pendingApply);
             pendingSession = sessionId();
-            pendingApply = setTimeout(flushPendingApply, FILTER_INPUT_DEBOUNCE_MS);
+            pendingApply = setTimeout(flushPendingApply, Math.max(FILTER_INPUT_DEBOUNCE_MS[0], Math.min(FILTER_INPUT_DEBOUNCE_MS[1], applyCost * 3)));
         });
         mode.addEventListener('click', () => {
             clearTimeout(pendingApply);
