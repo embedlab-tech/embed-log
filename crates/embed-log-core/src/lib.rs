@@ -9,6 +9,10 @@ pub mod net;
 pub mod parsers;
 pub mod postprocess;
 pub mod runtime;
+/// The serial switch. The ports themselves are Unix-only (a pty has no Windows equivalent) and
+/// live behind `#[cfg(unix)]` in the module; what stays portable is the model of the sniff
+/// sources, which is read out of the config so a non-Unix run registers the same nothing.
+pub mod serial;
 pub mod session;
 pub mod sources;
 

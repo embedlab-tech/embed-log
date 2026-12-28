@@ -7,6 +7,7 @@ pub(crate) mod instrument;
 pub(crate) mod misc;
 pub(crate) mod run;
 pub(crate) mod schema;
+pub(crate) mod serial;
 pub(crate) mod session_import;
 pub(crate) mod sessions;
 pub(crate) mod skill;

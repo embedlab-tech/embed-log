@@ -387,7 +387,7 @@ fn semantics(path: &str) -> Semantics {
     });
 
     match path {
-        "watch" | "sessions" | "trace" | "instrument" | "tunnel" => Semantics {
+        "watch" | "sessions" | "trace" | "instrument" | "tunnel" | "serial" | "route" => Semantics {
             mutates: false,
             execution: "command_group",
             targeting: Value::Null,
@@ -532,6 +532,44 @@ fn semantics(path: &str) -> Semantics {
                 "direction both|a-to-b|b-to-a applies at once without reopening; bytes from a blocked side are dropped and counted",
             ],
         },
+        "serial.status" => Semantics {
+            mutates: false,
+            execution: "daemon",
+            targeting: read_target,
+            output: json!({"modes":["text","json"],"json_envelope":{"ok":true,"serial":"<status>"}}),
+            errors: &["BAD_REQUEST"],
+            notes: &[
+                "one line per endpoint (port|virtual, path or link -> pty, state, counters) and one per route (a <-> b, on|off, direction, bytes per way)",
+                "--json emits {\"ok\":true,\"serial\":{\"endpoints\":[...],\"routes\":[...]}}",
+                "a run whose config has no serial: or tunnels: section answers BAD_REQUEST",
+            ],
+        },
+        "route.on" | "route.switch" => Semantics {
+            mutates: true,
+            execution: "daemon",
+            targeting: mutation_target,
+            output: json!({"modes":["text","json"],"json_envelope":{"ok":true,"serial":"<status>"}}),
+            errors: &["ENDPOINT_BUSY", "UNKNOWN_ROUTE", "BAD_REQUEST"],
+            notes: &[
+                "every command answers with the whole status after the change, so one call shows what the switch looks like now",
+                "on fails with ENDPOINT_BUSY naming the route that already holds one of its endpoints; switch turns those routes off and this one on in one step",
+                "an endpoint in no route that is on has its bytes dropped and counted (dropped_unrouted)",
+                "every accepted change writes a session timeline marker (route <R> on|off|switch|direction <d>)",
+            ],
+        },
+        "route.off" | "route.direction" => Semantics {
+            mutates: true,
+            execution: "daemon",
+            targeting: mutation_target,
+            output: json!({"modes":["text","json"],"json_envelope":{"ok":true,"serial":"<status>"}}),
+            errors: &["UNKNOWN_ROUTE", "BAD_REQUEST"],
+            notes: &[
+                "every command answers with the whole status after the change, so one call shows what the switch looks like now",
+                "off closes the route without closing a port another route of the switch holds",
+                "direction both|a-to-b|b-to-a applies at once without closing any port; bytes from a blocked side are dropped and counted",
+                "every accepted change writes a session timeline marker (route <R> on|off|switch|direction <d>)",
+            ],
+        },
         "watch.add" => Semantics {
             mutates: true,
             execution: "daemon",
@@ -655,6 +693,9 @@ fn error_catalog() -> Value {
             {"code":"SESSION_NOT_FOUND","commands":["sessions.*"],"meaning":"The selected offline session could not be resolved."},
             {"code":"SOURCE_NOT_FOUND","commands":["tx","watch.add","sessions.read"],"meaning":"The selected source does not exist."},
             {"code":"SOURCE_NOT_WRITABLE","commands":["tx"],"meaning":"The selected source cannot accept TX."},
+            {"code":"ENDPOINT_BUSY","commands":["route.on","route.switch"],"meaning":"An endpoint of the route is held by another route that is on; the message names it."},
+            {"code":"UNKNOWN_ROUTE","commands":["route.*"],"meaning":"The config's serial.routes: section has no route of that name."},
+            {"code":"BAD_REQUEST","commands":["serial.status","route.*"],"meaning":"The run owns no serial switch, or the route command asked for nothing the switch can change."},
             {"code":"CURSOR_INVALID","commands":["sessions.read","sessions.around"],"meaning":"Stored sequence or requested cursor/context is invalid."},
             {"code":"SCHEMA_SELECTOR_NOT_FOUND","commands":["schema"],"meaning":"The requested command or schema topic is unknown."},
             {"code":"EXPECT_TIMEOUT","commands":["tx"],"meaning":"No matching RX record arrived before the expectation deadline."},
@@ -680,7 +721,7 @@ fn config_capabilities() -> Value {
         "canonical_version": 2,
         "format": "yaml",
         "strict_unknown_fields": true,
-        "top_level": ["version", "server", "logs", "sources", "ui", "tunnels"],
+        "top_level": ["version", "server", "logs", "sources", "ui", "serial", "tunnels"],
         "source_types": ["uart", "file", "udp", "instrument"],
         "parser_types": ["text", "hex-coap", "slip-coap", "zephyr-dict", "zephyr-dict-hex"],
         "instrument_source_fields": ["driver", "path", "mode", "voltage_mv", "on_exit", "policy", "record"],

@@ -124,6 +124,16 @@ impl RuntimeStats {
     }
 }
 
+/// The serial switch of one `embed-log run`, as [`ServerState`] keeps it.
+///
+/// The switch is Unix only (design section 8): where there is no pseudo-terminal there is nothing
+/// to hold, the commands answer why, and the type collapses to nothing at all.
+#[cfg(unix)]
+pub type SerialHandle = Option<Arc<crate::serial::SerialSwitch>>;
+/// There is no switch to report where there is no pty.
+#[cfg(not(unix))]
+pub type SerialHandle = ();
+
 /// Shared state for the HTTP + WebSocket server.
 #[derive(Clone)]
 pub struct ServerState {
@@ -174,7 +184,13 @@ pub struct ServerState {
     /// Live trace capture state, locked when taking a file snapshot for a live question.
     pub trace_manager: Option<Arc<Mutex<crate::trace_live::TraceManager>>>,
     /// Configured serial tunnels, switched through the control API.
+    ///
+    /// The runtime builds these over [`ServerState::serial`], so a tunnel is a route of the one
+    /// switch and `tunnel.status` and `serial.status` never disagree about it.
     pub tunnels: Arc<crate::tunnel::TunnelManager>,
+    /// The switch the run owns for its whole life: `serial.status` reports it, the tests carry
+    /// `None` (`Default`) because no run started for them.
+    pub serial: SerialHandle,
 }
 
 /// Start the axum HTTP + WebSocket server.
@@ -1262,6 +1278,7 @@ mod tests {
             watch_counter: Arc::new(AtomicU64::new(1)),
             control_api: true,
             tunnels: Default::default(),
+            serial: Default::default(),
         };
         (state, rx)
     }

@@ -23,7 +23,10 @@ use crate::models::LogEntry;
 use crate::parsers::create_parser;
 use crate::trace_live::{host_ms_now, TraceLine};
 
-const UART_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// How long to wait before the next attempt at a serial port that is not there or has failed.
+/// Shared with the serial switch (`crate::serial`) so a disappearing device behaves the same
+/// whether it carries a log source or a switch port.
+pub(crate) const UART_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 // Start with a soft flush, then keep notifying so parser deadlines can fire.
 const UART_PARSER_IDLE: Duration = Duration::from_secs(1);
 const UART_PARSER_IDLE_REPEAT: Duration = Duration::from_millis(250);

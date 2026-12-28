@@ -370,6 +370,9 @@ async fn handle_control_command(
         "watch.delete" => Some(handle_watch_delete(&cmd, state, msg_id)),
         "tunnel.status" => Some(handle_tunnel_status(&cmd, state, msg_id)),
         "tunnel.set" => Some(handle_tunnel_set(&cmd, state, msg_id).await),
+        "serial.status" => Some(handle_serial_status(state, msg_id)),
+        "route.set" => Some(handle_route_set(&cmd, state, msg_id).await),
+        "route.switch" => Some(handle_route_switch(&cmd, state, msg_id).await),
         _ => {
             let mut resp = serde_json::json!({
                 "type": "error",
@@ -440,6 +443,7 @@ async fn handle_tunnel_set(
     }
     let manager = state.tunnels.clone();
     let name = name.to_string();
+    let route = name.clone();
     // Opening ports and joining the forwarding threads block.
     let result = tokio::task::spawn_blocking(move || {
         let mut status = match direction {
@@ -458,11 +462,16 @@ async fn handle_tunnel_set(
     .await
     .unwrap_or_else(|e| Err(format!("tunnel task failed: {e}")));
     match result {
-        Ok(status) => make_response(
-            "tunnel.result",
-            msg_id,
-            serde_json::json!({"ok": true, "tunnels": [status]}),
-        ),
+        Ok(status) => {
+            // A tunnel is a route of the switch, so switching it is a route change of design 3.3
+            // and belongs in the session timeline (`route <N> on|off|direction <d>`).
+            record_route_change(state, &route, enabled, direction).await;
+            make_response(
+                "tunnel.result",
+                msg_id,
+                serde_json::json!({"ok": true, "tunnels": [status]}),
+            )
+        }
         Err(e) => make_tunnel_error(msg_id, &e),
     }
 }
@@ -473,6 +482,251 @@ fn make_tunnel_error(msg_id: Option<&str>, error: &str) -> String {
         msg_id,
         serde_json::json!({"ok": false, "error": error}),
     )
+}
+
+/// Handle `serial.status` — the whole switch: every endpoint with its counters, every route with
+/// its own (design section 5). `state.serial` is the switch the run owns, so this is the same
+/// status the tunnels of `tunnel.status` are routes of.
+#[cfg(unix)]
+fn handle_serial_status(state: &super::ServerState, msg_id: Option<&str>) -> String {
+    match state.serial.as_ref() {
+        Some(switch) => serial_ok(msg_id, &switch.status()),
+        None => make_serial_error(msg_id, crate::serial::BAD_REQUEST, NO_SWITCH),
+    }
+}
+
+/// Handle `serial.status` where there is no switch to report: no pty, no serial switch
+/// (design section 8).
+#[cfg(not(unix))]
+fn handle_serial_status(_state: &super::ServerState, msg_id: Option<&str>) -> String {
+    make_serial_error(msg_id, "BAD_REQUEST", UNIX_ONLY)
+}
+
+/// Why no `serial.*` or `route.*` command can do anything in a run that owns no switch: the
+/// config asked for no port, so there is nothing to report or switch.
+#[cfg(unix)]
+const NO_SWITCH: &str =
+    "this run has no serial switch: the config has no serial: or tunnels: section";
+/// Why no `serial.*` or `route.*` command works where there is no pseudo-terminal.
+#[cfg(not(unix))]
+const UNIX_ONLY: &str =
+    "the serial switch is Unix only: a pseudo-terminal has no Windows equivalent";
+
+/// The answer of a `serial.*` command the switch accepted: `ok` and the whole status, so one
+/// round trip shows what the switch looks like now (design section 5).
+#[cfg(unix)]
+fn serial_ok(msg_id: Option<&str>, status: &impl serde::Serialize) -> String {
+    make_response(
+        "serial.result",
+        msg_id,
+        serde_json::json!({"ok": true, "serial": status}),
+    )
+}
+
+/// A refused `serial.*` or `route.*` command, in the shape every one of them answers with.
+///
+/// `code` is the machine-readable reason (`BAD_REQUEST`, `UNKNOWN_ROUTE`, `ENDPOINT_BUSY`):
+/// the commands that reach the switch hand on its own code, the ones refused before it say
+/// `BAD_REQUEST`.
+fn make_serial_error(msg_id: Option<&str>, code: &str, error: &str) -> String {
+    make_response(
+        "serial.result",
+        msg_id,
+        serde_json::json!({"ok": false, "code": code, "error": error}),
+    )
+}
+
+/// The fields of `route.set`: the route to change, and what to change on it. Anything wrong is
+/// returned as the message of a `BAD_REQUEST` that names the field, the way `tunnel.set` does.
+///
+/// `route.switch` reads the name out of it and ignores the rest; a request that carries a broken
+/// `enabled` or `direction` is refused all the same, because a command that does not mean what it
+/// says is a bad request.
+#[cfg(unix)]
+fn route_request(
+    cmd: &serde_json::Value,
+) -> Result<
+    (
+        String,
+        Option<bool>,
+        Option<crate::config::models::TunnelDirection>,
+    ),
+    String,
+> {
+    let route = cmd
+        .get("route")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing 'route'".to_string())?;
+    let enabled = match cmd.get("enabled") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_bool()
+                .ok_or_else(|| "'enabled' must be a boolean".to_string())?,
+        ),
+    };
+    let direction = match cmd.get("direction") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| "'direction' must be a string".to_string())?
+                .parse::<crate::config::models::TunnelDirection>()?,
+        ),
+    };
+    Ok((route.to_string(), enabled, direction))
+}
+
+/// Handle `route.set` — `route` with `enabled?` and/or `direction?` (design section 5).
+///
+/// The answer is the full status of the switch, so the caller sees the route it changed and the
+/// routes the change touched; a refusal answers `ok: false` with the code of the switch
+/// (`ENDPOINT_BUSY` naming the route that holds an endpoint, `UNKNOWN_ROUTE`, `BAD_REQUEST`).
+/// A change that went through is a route change of design 3.3 and lands in the session timeline.
+#[cfg(unix)]
+async fn handle_route_set(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    let (route, enabled, direction) = match route_request(cmd) {
+        Ok(request) => request,
+        Err(e) => return make_serial_error(msg_id, crate::serial::BAD_REQUEST, &e),
+    };
+    if enabled.is_none() && direction.is_none() {
+        return make_serial_error(
+            msg_id,
+            crate::serial::BAD_REQUEST,
+            "route.set needs 'enabled' or 'direction' (or both)",
+        );
+    }
+    let Some(switch) = state.serial.clone() else {
+        return make_serial_error(msg_id, crate::serial::BAD_REQUEST, NO_SWITCH);
+    };
+    // A route change takes the forward locks of the endpoints it touches and may open a port,
+    // so it runs off the executor, exactly as `tunnel.set` does.
+    let changed = route.clone();
+    let result = tokio::task::spawn_blocking(move || switch.route_set(&route, enabled, direction))
+        .await
+        .unwrap_or_else(|e| {
+            Err(crate::serial::SerialError::new(
+                crate::serial::BAD_REQUEST,
+                format!("route task failed: {e}"),
+            ))
+        });
+    match result {
+        Ok(status) => {
+            record_route_change(state, &changed, enabled, direction).await;
+            serial_ok(msg_id, &status)
+        }
+        Err(e) => make_serial_error(msg_id, e.code, &e.message),
+    }
+}
+
+/// Handle `route.switch` — `route`: the routes in the way go off, this one comes on, in one step
+/// (design section 5). An unknown name is `UNKNOWN_ROUTE`; there is no conflict to fail on.
+#[cfg(unix)]
+async fn handle_route_switch(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    let (route, _, _) = match route_request(cmd) {
+        Ok(request) => request,
+        Err(e) => return make_serial_error(msg_id, crate::serial::BAD_REQUEST, &e),
+    };
+    let Some(switch) = state.serial.clone() else {
+        return make_serial_error(msg_id, crate::serial::BAD_REQUEST, NO_SWITCH);
+    };
+    let changed = route.clone();
+    let result = tokio::task::spawn_blocking(move || switch.route_switch(&route))
+        .await
+        .unwrap_or_else(|e| {
+            Err(crate::serial::SerialError::new(
+                crate::serial::BAD_REQUEST,
+                format!("route task failed: {e}"),
+            ))
+        });
+    match result {
+        Ok(status) => {
+            write_route_marker(state, &format!("route {changed} switch")).await;
+            serial_ok(msg_id, &status)
+        }
+        Err(e) => make_serial_error(msg_id, e.code, &e.message),
+    }
+}
+
+/// `route.set` and `route.switch` where there is no switch to change (design section 8): the
+/// request can never be satisfied here, so the code is the one of a bad request.
+#[cfg(not(unix))]
+async fn handle_route_set(
+    _cmd: &serde_json::Value,
+    _state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    make_serial_error(msg_id, "BAD_REQUEST", UNIX_ONLY)
+}
+
+/// See [`handle_route_set`].
+#[cfg(not(unix))]
+async fn handle_route_switch(
+    _cmd: &serde_json::Value,
+    _state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    make_serial_error(msg_id, "BAD_REQUEST", UNIX_ONLY)
+}
+
+/// The pane the route markers hang on in the session. The switch is not a log source, so it gets
+/// a pane of its own instead of borrowing a line of some source's log.
+const ROUTE_MARKER_PANE: &str = "SERIAL";
+
+/// The session timeline markers of one route command (design 3.3): one per change it asked for,
+/// so `route.set` with an `enabled` and a `direction` writes two, in the order the switch applies
+/// them, and a command the switch refused writes none (its caller never gets here).
+/// `tunnel.set` goes through here too: a tunnel is a route of the switch, so its changes write the
+/// same markers.
+async fn record_route_change(
+    state: &super::ServerState,
+    route: &str,
+    enabled: Option<bool>,
+    direction: Option<crate::config::models::TunnelDirection>,
+) {
+    if let Some(direction) = direction {
+        write_route_marker(
+            state,
+            &format!("route {route} direction {}", direction.as_str()),
+        )
+        .await;
+    }
+    if let Some(enabled) = enabled {
+        write_route_marker(
+            state,
+            &format!("route {route} {}", if enabled { "on" } else { "off" }),
+        )
+        .await;
+    }
+}
+
+/// Write one route change to the session timeline: `route <R> on|off|switch|direction <d>`.
+///
+/// The text goes into `label` (what the marker list of a session shows) and into `description`
+/// (what the frontend shows for a marker), so the same marker reads the same everywhere. A
+/// marker that cannot be written is a warning and not a refused command: the switch has already
+/// moved, and rolling that back would leave the bench in a worse state than a missing marker.
+async fn write_route_marker(state: &super::ServerState, label: &str) {
+    let now = chrono::Local::now();
+    let marker = serde_json::json!({
+        "paneId": ROUTE_MARKER_PANE,
+        "numTs": now.timestamp_millis() as f64,
+        "label": label,
+        "description": label,
+        "createdAt": now.to_rfc3339(),
+        "origin": "route",
+    });
+    if let Err(e) = persist_marker(state, ROUTE_MARKER_PANE, None, marker).await {
+        warn!("[serial] no session marker for {label:?}: {e}");
+    }
 }
 
 async fn handle_dictionary(
@@ -1408,19 +1662,10 @@ async fn handle_marker_create(
         }
     };
 
-    // Get session manager to persist markers
-    let session_manager = match &state.session_manager {
-        Some(mgr) => mgr,
-        None => {
-            return make_result_error("marker", msg_id, source_id, "session manager unavailable");
-        }
-    };
-
-    // Create new marker in frontend-compatible format.
+    // Create the marker in the frontend-compatible format and put it on the session timeline.
     let now = chrono::Local::now();
     let mut new_marker = serde_json::json!({
         "paneId": source_id,
-        "lineIdx": line_idx,
         "endIdx": line_idx,
         "numTs": num_ts,
         "description": description,
@@ -1437,12 +1682,50 @@ async fn handle_marker_create(
         new_marker["sequence"] = serde_json::json!(sequence);
     }
 
-    // Replace any existing marker at this (paneId, lineIdx) and persist.
-    let pane_id = source_id.to_string();
+    match persist_marker(state, source_id, Some(line_idx), new_marker).await {
+        Ok(()) => make_response(
+            "marker.result",
+            msg_id,
+            serde_json::json!({
+                "ok": true,
+                "source_id": source_id,
+            }),
+        ),
+        Err(e) => make_result_error("marker", msg_id, source_id, &e),
+    }
+}
+
+/// Persist one marker on the current session and tell every control client about it: the code
+/// behind `marker.create`, which the route-change markers of design 3.3 go through too, so a
+/// session has one marker file and one way of writing it.
+///
+/// `line_idx` is where the marker sits in its pane: `Some(idx)` replaces the marker already at
+/// `(pane_id, idx)` — what a marker of a log line is, two markers of the same line are one —
+/// while `None` puts it behind the last marker of the pane, for an event that is not a log line
+/// and has no line to point at.
+async fn persist_marker(
+    state: &super::ServerState,
+    pane_id: &str,
+    line_idx: Option<u64>,
+    mut marker: serde_json::Value,
+) -> Result<(), String> {
+    let session_manager = state
+        .session_manager
+        .clone()
+        .ok_or_else(|| "session manager unavailable".to_string())?;
+    let pane_id = pane_id.to_string();
     let broadcast_tx = state.broadcast_tx.clone();
-    let update = super::ws_server::update_markers(
-        session_manager.clone(),
-        move |markers, _| replace_marker(markers, &pane_id, line_idx, new_marker),
+    super::ws_server::update_markers(
+        session_manager,
+        move |markers, record_count| {
+            let line_idx = line_idx.unwrap_or_else(|| {
+                // An event sits in the timeline behind the records written so far.
+                marker["sequence"] = serde_json::json!(record_count);
+                next_marker_line(markers, &pane_id)
+            });
+            marker["lineIdx"] = serde_json::json!(line_idx);
+            replace_marker(markers, &pane_id, line_idx, marker);
+        },
         move |manager, markers, _| {
             let payload = serde_json::json!({
                 "type": "markers_update",
@@ -1452,23 +1735,20 @@ async fn handle_marker_create(
             let _ = broadcast_tx.send(LiveEvent::new(payload));
         },
     )
-    .await;
-    match update {
-        Ok(_) => make_response(
-            "marker.result",
-            msg_id,
-            serde_json::json!({
-                "ok": true,
-                "source_id": source_id,
-            }),
-        ),
-        Err(e) => make_result_error(
-            "marker",
-            msg_id,
-            source_id,
-            &format!("failed to save markers: {e}"),
-        ),
-    }
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("failed to save markers: {e}"))
+}
+
+/// The first line index of `pane_id` that no marker uses yet, so appending a marker of an event
+/// never overwrites one that is already there (`replace_marker` keys on `(paneId, lineIdx)`).
+fn next_marker_line(markers: &[serde_json::Value], pane_id: &str) -> u64 {
+    markers
+        .iter()
+        .filter(|m| m.get("paneId").and_then(|v| v.as_str()) == Some(pane_id))
+        .filter_map(|m| m.get("lineIdx").and_then(|v| v.as_u64()))
+        .max()
+        .map_or(0, |last| last + 1)
 }
 
 /// Search the replay buffer for a broadcast payload matching `source_id` and `line_idx`.
@@ -1582,6 +1862,7 @@ mod tests {
             watch_counter: Arc::new(AtomicU64::new(1)),
             control_api: true,
             tunnels: Default::default(),
+            serial: Default::default(),
         }
     }
 
@@ -2330,6 +2611,7 @@ mod tests {
             watch_counter: Arc::new(AtomicU64::new(1)),
             control_api: true,
             tunnels: Default::default(),
+            serial: Default::default(),
         };
         (state, dir)
     }
@@ -2623,6 +2905,7 @@ mod tests {
             watch_counter: Arc::new(AtomicU64::new(1)),
             control_api: true,
             tunnels: Default::default(),
+            serial: Default::default(),
         };
 
         let mut sub = ControlSubscription::new();
@@ -2695,5 +2978,452 @@ mod tests {
                 .unwrap();
         let resp: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(resp["type"], "error");
+    }
+
+    /// A switch with one physical port that is not there, one virtual port and one route that is
+    /// off: the smallest thing `serial.status` has to describe, and the shape of a bench whose
+    /// board is unplugged.
+    #[cfg(unix)]
+    fn desk_switch(tag: &str) -> crate::serial::SerialSwitch {
+        use crate::config::models::{
+            PhysicalPortConfig, RouteConfig, SerialConfig, SniffConfig, SniffParser,
+            VirtualPortConfig,
+        };
+        use std::collections::BTreeMap;
+
+        let link = temp_session_dir(tag).join("station-port");
+        let model = SerialConfig {
+            ports: BTreeMap::from([(
+                "P".to_string(),
+                PhysicalPortConfig {
+                    path: "/definitely/not/a/serial/port".to_string(),
+                    baud: None,
+                    sniff: SniffConfig {
+                        parser: SniffParser::Off,
+                        raw_capture: false,
+                    },
+                    on_demand: false,
+                },
+            )]),
+            virtual_ports: BTreeMap::from([(
+                "V".to_string(),
+                VirtualPortConfig {
+                    link: link.display().to_string(),
+                },
+            )]),
+            routes: BTreeMap::from([(
+                "R".to_string(),
+                RouteConfig {
+                    a: "P".to_string(),
+                    b: "V".to_string(),
+                    direction: crate::config::models::TunnelDirection::Both,
+                    enabled: false,
+                },
+            )]),
+        };
+        crate::serial::SerialSwitch::start(&model, 115_200).expect("the switch starts")
+    }
+
+    #[cfg(unix)]
+    fn named<'a>(list: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        list.as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == name))
+            .unwrap_or_else(|| panic!("no entry named {name:?} in {list}"))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serial_status_answers_the_whole_switch() {
+        let mut state = test_control_state();
+        state.serial = Some(Arc::new(desk_switch("serial-status")));
+        let link = state
+            .serial
+            .as_ref()
+            .unwrap()
+            .status()
+            .endpoints
+            .iter()
+            .find(|e| e.name == "V")
+            .and_then(|e| e.link.clone())
+            .expect("the virtual port is published");
+        let mut sub = ControlSubscription::new();
+
+        let response =
+            handle_control_command(r#"{"id":"s1","type":"serial.status"}"#, &state, &mut sub)
+                .await
+                .unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&response).unwrap();
+
+        assert_eq!(resp["type"], "serial.result", "{resp}");
+        assert_eq!(resp["id"], "s1");
+        assert_eq!(resp["ok"], true, "{resp}");
+        let endpoints = &resp["serial"]["endpoints"];
+        assert_eq!(named(endpoints, "P")["kind"], "physical");
+        assert_eq!(
+            named(endpoints, "P")["state"],
+            "reconnecting",
+            "a missing port is reported, not fatal"
+        );
+        assert!(named(endpoints, "P")["error"].is_string(), "{endpoints}");
+        assert_eq!(named(endpoints, "V")["kind"], "virtual");
+        assert_eq!(named(endpoints, "V")["state"], "open");
+        assert_eq!(named(endpoints, "V")["link"], link);
+        assert!(std::fs::read_link(&link).is_ok(), "{link} is published");
+        let route = named(&resp["serial"]["routes"], "R");
+        assert_eq!(
+            (route["a"].as_str(), route["b"].as_str()),
+            (Some("P"), Some("V"))
+        );
+        assert_eq!(route["enabled"], false);
+        assert_eq!(route["direction"], "both");
+        for counter in ["rx_bytes", "tx_bytes", "dropped_unrouted", "sniff_dropped"] {
+            assert!(
+                named(endpoints, "P")[counter].is_number(),
+                "{counter} missing"
+            );
+        }
+        for counter in ["bytes_a_to_b", "bytes_b_to_a"] {
+            assert!(route[counter].is_number(), "{counter} missing");
+        }
+
+        // Hand the switch back before the test ends, so its threads do not outlive it.
+        state.serial.take();
+    }
+
+    /// A state without a switch (what the unit tests build, and what a run whose config asks for
+    /// nothing looks like) answers the question instead of pretending the bench is empty.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serial_status_without_a_switch_says_so() {
+        let state = test_control_state();
+        assert!(state.serial.is_none());
+        let mut sub = ControlSubscription::new();
+
+        let response =
+            handle_control_command(r#"{"id":"s2","type":"serial.status"}"#, &state, &mut sub)
+                .await
+                .unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&response).unwrap();
+
+        assert_eq!(resp["type"], "serial.result", "{resp}");
+        assert_eq!(resp["id"], "s2");
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert_eq!(resp["code"], "BAD_REQUEST", "{resp}");
+        assert!(resp["error"].as_str().unwrap().contains("serial"), "{resp}");
+        assert!(
+            resp["serial"].is_null(),
+            "no status to go with a refusal: {resp}"
+        );
+    }
+
+    /// A switch of three virtual ports and two routes that share `A`: `R` (A↔B) and `LINK` (A↔C),
+    /// both off. Virtual ports only, so a route test costs no device and no reconnect thread, and
+    /// the shared endpoint is the whole point: it is what makes `ENDPOINT_BUSY` happen.
+    #[cfg(unix)]
+    fn bench_switch(tag: &str) -> crate::serial::SerialSwitch {
+        use crate::config::models::{RouteConfig, SerialConfig, VirtualPortConfig};
+        use std::collections::BTreeMap;
+
+        let dir = temp_session_dir(tag);
+        let port = |name: &str| {
+            (
+                name.to_string(),
+                VirtualPortConfig {
+                    link: dir.join(name).display().to_string(),
+                },
+            )
+        };
+        let route = |name: &str, a: &str, b: &str| {
+            (
+                name.to_string(),
+                RouteConfig {
+                    a: a.to_string(),
+                    b: b.to_string(),
+                    direction: crate::config::models::TunnelDirection::Both,
+                    enabled: false,
+                },
+            )
+        };
+        let model = SerialConfig {
+            ports: BTreeMap::new(),
+            virtual_ports: BTreeMap::from([port("A"), port("B"), port("C")]),
+            routes: BTreeMap::from([route("R", "A", "B"), route("LINK", "A", "C")]),
+        };
+        crate::serial::SerialSwitch::start(&model, 115_200).expect("the switch starts")
+    }
+
+    /// The `label` of every marker of the session, in the order they were written.
+    #[cfg(unix)]
+    fn marker_labels(dir: &std::path::Path) -> Vec<String> {
+        let text = std::fs::read_to_string(dir.join("markers.json")).unwrap_or_default();
+        let value: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        value["markers"]
+            .as_array()
+            .map(|markers| {
+                markers
+                    .iter()
+                    .filter_map(|m| m["label"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// One control command of a test, answered and parsed.
+    #[cfg(unix)]
+    async fn command(state: &ServerState, text: &str) -> serde_json::Value {
+        let mut sub = ControlSubscription::new();
+        let response = handle_control_command(text, state, &mut sub).await.unwrap();
+        serde_json::from_str(&response).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_set_answers_the_full_status_after_the_change() {
+        let mut state = test_control_state();
+        state.serial = Some(Arc::new(bench_switch("route-set")));
+
+        let resp = command(
+            &state,
+            r#"{"id":"r1","type":"route.set","route":"R","enabled":true,"direction":"a-to-b"}"#,
+        )
+        .await;
+
+        assert_eq!(resp["type"], "serial.result", "{resp}");
+        assert_eq!(resp["id"], "r1");
+        assert_eq!(resp["ok"], true, "{resp}");
+        let route = named(&resp["serial"]["routes"], "R");
+        assert_eq!(route["enabled"], true, "{resp}");
+        assert_eq!(route["direction"], "a-to-b", "{resp}");
+        assert_eq!(named(&resp["serial"]["routes"], "LINK")["enabled"], false);
+        assert!(
+            named(&resp["serial"]["endpoints"], "A")["state"]
+                .as_str()
+                .is_some(),
+            "the endpoints come along, not only the route: {resp}"
+        );
+
+        state.serial.take();
+    }
+
+    /// Every refusal names its reason in `code`: the switch's own codes for what only the switch
+    /// can know, `BAD_REQUEST` for what the command got wrong before reaching it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_command_refusals_carry_the_code() {
+        let mut state = test_control_state();
+        state.serial = Some(Arc::new(bench_switch("route-refusals")));
+
+        let cases = [
+            (
+                r#"{"type":"route.set","route":"NOPE","enabled":true}"#,
+                "UNKNOWN_ROUTE",
+                "NOPE",
+            ),
+            (
+                r#"{"type":"route.switch","route":"NOPE"}"#,
+                "UNKNOWN_ROUTE",
+                "configured routes",
+            ),
+            (
+                r#"{"type":"route.set","route":"R"}"#,
+                "BAD_REQUEST",
+                "enabled",
+            ),
+            (
+                r#"{"type":"route.set","route":"R","direction":"sideways"}"#,
+                "BAD_REQUEST",
+                "sideways",
+            ),
+            (
+                r#"{"type":"route.set","route":"R","enabled":"yes"}"#,
+                "BAD_REQUEST",
+                "boolean",
+            ),
+            (
+                r#"{"type":"route.set","enabled":true}"#,
+                "BAD_REQUEST",
+                "route",
+            ),
+            (r#"{"type":"route.switch"}"#, "BAD_REQUEST", "route"),
+        ];
+        for (text, code, names) in cases {
+            let resp = command(&state, text).await;
+            assert_eq!(resp["type"], "serial.result", "{text} -> {resp}");
+            assert_eq!(resp["ok"], false, "{text} -> {resp}");
+            assert_eq!(resp["code"], code, "{text} -> {resp}");
+            assert!(
+                resp["error"].as_str().unwrap().contains(names),
+                "{text} -> {resp} should name {names:?}"
+            );
+            assert!(resp["serial"].is_null(), "{text} -> {resp}");
+        }
+
+        // A route that is on is not an error, and a refused one has changed nothing at all.
+        let on = command(&state, r#"{"type":"route.set","route":"R","enabled":true}"#).await;
+        assert_eq!(on["ok"], true, "{on}");
+        let busy = command(
+            &state,
+            r#"{"type":"route.set","route":"LINK","enabled":true}"#,
+        )
+        .await;
+        assert_eq!(busy["code"], "ENDPOINT_BUSY", "{busy}");
+        assert!(busy["error"].as_str().unwrap().contains('R'), "{busy}");
+        let status = command(&state, r#"{"type":"serial.status"}"#).await;
+        assert_eq!(named(&status["serial"]["routes"], "R")["enabled"], true);
+        assert_eq!(named(&status["serial"]["routes"], "LINK")["enabled"], false);
+
+        state.serial.take();
+    }
+
+    /// A switch, an `on` and an `off` are the four route changes of design 3.3, and each of them
+    /// is a marker in the session — one per change, so a command that changed two things wrote two.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_route_change_is_a_session_marker() {
+        let (mut state, dir) = test_state_with_session("route-markers");
+        state.serial = Some(Arc::new(bench_switch("route-markers")));
+
+        for text in [
+            r#"{"type":"route.set","route":"R","enabled":true}"#,
+            r#"{"type":"route.set","route":"R","enabled":false,"direction":"b-to-a"}"#,
+            r#"{"type":"route.switch","route":"LINK"}"#,
+        ] {
+            let resp = command(&state, text).await;
+            assert_eq!(resp["ok"], true, "{text} -> {resp}");
+        }
+
+        let mut labels = marker_labels(&dir);
+        labels.sort();
+        assert_eq!(
+            labels,
+            [
+                "route LINK switch",
+                "route R direction b-to-a",
+                "route R off",
+                "route R on",
+            ],
+            "markers.json of the session"
+        );
+
+        // One marker per change, each on a line of its own, so none overwrote another, and the
+        // text is in `description` too (what the frontend shows for a marker).
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("markers.json")).unwrap())
+                .unwrap();
+        let markers = raw["markers"].as_array().unwrap();
+        assert_eq!(markers.len(), 4);
+        let lines: Vec<u64> = markers
+            .iter()
+            .map(|m| {
+                m["lineIdx"]
+                    .as_u64()
+                    .expect("a marker of the switch has a line")
+            })
+            .collect();
+        assert_eq!(lines, [0, 1, 2, 3], "{markers:?}");
+        for marker in markers {
+            assert_eq!(marker["paneId"], "SERIAL", "{marker}");
+            assert_eq!(marker["origin"], "route", "{marker}");
+            assert_eq!(marker["description"], marker["label"], "{marker}");
+            assert!(marker["numTs"].is_number(), "{marker}");
+            assert!(marker["createdAt"].is_string(), "{marker}");
+        }
+
+        state.serial.take();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A refused command tells about a change that did not happen, so it writes no marker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_route_command_writes_no_marker() {
+        let (mut state, dir) = test_state_with_session("route-marker-refusal");
+        state.serial = Some(Arc::new(bench_switch("route-marker-refusal")));
+
+        let resp = command(
+            &state,
+            r#"{"type":"route.set","route":"NOPE","enabled":true}"#,
+        )
+        .await;
+        assert_eq!(resp["ok"], false, "{resp}");
+
+        assert!(std::fs::read_to_string(dir.join("markers.json")).is_err());
+
+        state.serial.take();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The session is a record, not a precondition: a run whose session cannot take the marker
+    /// (no session at all, as in the unit tests) still switches the route.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_route_change_without_a_session_still_switches() {
+        let mut state = test_control_state();
+        assert!(state.session_manager.is_none());
+        state.serial = Some(Arc::new(bench_switch("route-no-session")));
+
+        let resp = command(&state, r#"{"type":"route.set","route":"R","enabled":true}"#).await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(named(&resp["serial"]["routes"], "R")["enabled"], true);
+
+        state.serial.take();
+    }
+
+    /// `tunnel.set` switches a route of the same switch, so it writes the same marker
+    /// (`route <N> on|off|direction <d>`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tunnel_change_is_a_route_marker_too() {
+        use crate::config::models::{AppConfig, TunnelConfig};
+        use serialport::{SerialPort, TTYPort};
+        use std::collections::BTreeMap;
+
+        // Two "devices": pty pairs whose master side the test holds, as a real port is held.
+        let first = TTYPort::pair().expect("pty pair");
+        let second = TTYPort::pair().expect("pty pair");
+        let mut config = AppConfig::default();
+        config.tunnels = BTreeMap::from([(
+            "OLD".to_string(),
+            TunnelConfig {
+                a: first.1.name().expect("pty name"),
+                b: second.1.name().expect("pty name"),
+                baud: None,
+                enabled: false,
+                direction: crate::config::models::TunnelDirection::Both,
+            },
+        )]);
+        let switch = Arc::new(
+            crate::serial::SerialSwitch::start(&config.serial_model(), 115_200)
+                .expect("the switch of a tunnel config starts"),
+        );
+
+        let (mut state, dir) = test_state_with_session("tunnel-marker");
+        state.serial = Some(Arc::clone(&switch));
+        state.tunnels = Arc::new(crate::tunnel::TunnelManager::with_switch(
+            &config.tunnels,
+            115_200,
+            Arc::clone(&switch),
+        ));
+
+        let on = command(
+            &state,
+            r#"{"type":"tunnel.set","tunnel":"OLD","enabled":true}"#,
+        )
+        .await;
+        assert_eq!(on["ok"], true, "{on}");
+        let off = command(
+            &state,
+            r#"{"type":"tunnel.set","tunnel":"OLD","enabled":false}"#,
+        )
+        .await;
+        assert_eq!(off["ok"], true, "{off}");
+
+        let mut labels = marker_labels(&dir);
+        labels.sort();
+        assert_eq!(labels, ["route OLD off", "route OLD on"], "markers.json");
+
+        state.serial.take();
+        std::fs::remove_dir_all(dir).ok();
     }
 }

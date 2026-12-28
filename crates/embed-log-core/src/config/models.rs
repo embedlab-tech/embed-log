@@ -413,6 +413,112 @@ fn is_both(direction: &TunnelDirection) -> bool {
     *direction == TunnelDirection::Both
 }
 
+/// How the traffic of a physical port is recorded in the session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SniffParser {
+    /// SLIP frames carrying UDP/CoAP datagrams (the bench's link format).
+    #[default]
+    SlipCoap,
+    /// One line per chunk, the raw bytes in hex.
+    Hex,
+    /// The port is not recorded; no sniff sources are created for it.
+    Off,
+}
+
+/// `sniff:` of a physical port: how its traffic is recorded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SniffConfig {
+    /// Decoder for the recorded bytes; `off` records nothing.
+    #[serde(default, skip_serializing_if = "is_slip_coap")]
+    pub parser: SniffParser,
+    /// Also keep the raw bytes, as `parser.raw_capture` of a UART source does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_capture: bool,
+}
+
+fn is_slip_coap(parser: &SniffParser) -> bool {
+    *parser == SniffParser::SlipCoap
+}
+
+impl SniffConfig {
+    /// True when the port is recorded the default way (SLIP/CoAP, no raw capture).
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// A physical serial port embed-log owns for the whole run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalPortConfig {
+    /// Device path, e.g. `/dev/cu.usbserial-12202`.
+    pub path: String,
+    /// Baud rate; defaults to the global baud rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baud: Option<u32>,
+    /// How the port's traffic is recorded.
+    #[serde(default, skip_serializing_if = "SniffConfig::is_default")]
+    pub sniff: SniffConfig,
+    /// Set only by the `tunnels:` desugaring: the port is opened while its route is on
+    /// and closed again when it goes off, so another program can own it meanwhile.
+    /// Not a YAML key.
+    #[serde(skip)]
+    pub on_demand: bool,
+}
+
+/// A virtual serial port: a pty whose slave is published at a stable symlink path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualPortConfig {
+    /// Stable path other programs open, e.g. `/tmp/bench/rdr-com`.
+    pub link: String,
+}
+
+/// Which two endpoints are joined, and which way bytes flow while the route is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    /// Name of a physical or virtual port.
+    pub a: String,
+    /// Name of another physical or virtual port.
+    pub b: String,
+    /// Which way bytes are forwarded; changeable at runtime.
+    #[serde(default, skip_serializing_if = "is_both")]
+    pub direction: TunnelDirection,
+    /// Join the endpoints when embed-log starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+}
+
+/// The `serial:` section: the ports embed-log owns, the virtual ports it publishes and
+/// the routes between them. Design: docs/design/serial-switch.md section 4.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerialConfig {
+    /// Physical serial ports, keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<String, PhysicalPortConfig>,
+    /// Virtual ports (ptys behind a symlink), keyed by name.
+    #[serde(
+        default,
+        rename = "virtual",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub virtual_ports: BTreeMap<String, VirtualPortConfig>,
+    /// Routes between two endpoints, keyed by name; off unless `enabled`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, RouteConfig>,
+}
+
+impl SerialConfig {
+    /// True when the section carries nothing, so `config_to_v2_yaml` leaves `serial:` out.
+    pub fn is_empty(&self) -> bool {
+        self.ports.is_empty() && self.virtual_ports.is_empty() && self.routes.is_empty()
+    }
+}
+
 /// Server settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -517,11 +623,59 @@ pub struct AppConfig {
     /// Named serial tunnels between two ports.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tunnels: BTreeMap<String, TunnelConfig>,
+    /// Physical ports, virtual ports and routes of the serial switch.
+    #[serde(default, skip_serializing_if = "SerialConfig::is_empty")]
+    pub serial: SerialConfig,
+    /// The config file laid its own tabs out (`ui.tabs`, or the `tabs:` of a v1 file). Set by the
+    /// loader: without it, a config that lists no `ui:` reads back with the tabs the loader
+    /// generated per source, and nothing can tell the two apart. The runtime keeps the generated
+    /// tabs of the sniffed ports to the second case (design 3.4).
+    #[serde(skip)]
+    pub ui_lists_tabs: bool,
 }
 
 impl AppConfig {
     fn default_baudrate() -> u32 {
         115200
+    }
+
+    /// The serial switch model: the `serial:` section plus every `tunnels:` entry
+    /// desugared into physical ports `<N>.a` and `<N>.b` (never sniffed, opened only
+    /// while the route is on) and a route `<N>`.
+    ///
+    /// `tunnels:` stays a shorthand the user may keep; everything downstream — the
+    /// switchboard, `serial.status`, the CLI — sees one model built here.
+    pub fn serial_model(&self) -> SerialConfig {
+        let mut model = self.serial.clone();
+        for (name, tunnel) in &self.tunnels {
+            let a = format!("{name}.a");
+            let b = format!("{name}.b");
+            for (endpoint, path) in [(&a, &tunnel.a), (&b, &tunnel.b)] {
+                model.ports.insert(
+                    endpoint.clone(),
+                    PhysicalPortConfig {
+                        path: path.clone(),
+                        baud: tunnel.baud,
+                        // Existing tunnel configs must not grow new session sources.
+                        sniff: SniffConfig {
+                            parser: SniffParser::Off,
+                            raw_capture: false,
+                        },
+                        on_demand: true,
+                    },
+                );
+            }
+            model.routes.insert(
+                name.clone(),
+                RouteConfig {
+                    a,
+                    b,
+                    direction: tunnel.direction,
+                    enabled: tunnel.enabled,
+                },
+            );
+        }
+        model
     }
 }
 
@@ -539,6 +693,191 @@ impl Default for AppConfig {
             frontend_plugins: HashMap::new(),
             level_profiles: BTreeMap::new(),
             tunnels: BTreeMap::new(),
+            serial: SerialConfig::default(),
+            ui_lists_tabs: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port(path: &str) -> PhysicalPortConfig {
+        PhysicalPortConfig {
+            path: path.to_string(),
+            baud: None,
+            sniff: SniffConfig::default(),
+            on_demand: false,
+        }
+    }
+
+    #[test]
+    fn sniff_parser_names_are_kebab_case() {
+        for (name, expected) in [
+            ("slip-coap", SniffParser::SlipCoap),
+            ("hex", SniffParser::Hex),
+            ("off", SniffParser::Off),
+        ] {
+            // Written bare, read bare or quoted.
+            assert_eq!(
+                serde_yaml::to_string(&expected).unwrap().trim(),
+                name,
+                "{expected:?}"
+            );
+            for yaml in [name.to_string(), format!("\"{name}\"")] {
+                assert_eq!(
+                    serde_yaml::from_str::<SniffParser>(&yaml).unwrap(),
+                    expected,
+                    "{yaml}"
+                );
+            }
+        }
+        assert_eq!(SniffParser::default(), SniffParser::SlipCoap);
+        for wrong in ["pcap", "slip_coap", "SLIP_COAP", "slipcoap"] {
+            assert!(
+                serde_yaml::from_str::<SniffParser>(wrong).is_err(),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn serial_types_apply_their_defaults() {
+        let port: PhysicalPortConfig = serde_yaml::from_str("path: /dev/p").unwrap();
+        assert_eq!(port.baud, None);
+        assert_eq!(
+            port.sniff.parser,
+            SniffParser::SlipCoap,
+            "sniff is on by default"
+        );
+        assert!(!port.sniff.raw_capture);
+        assert!(
+            !port.on_demand,
+            "only the desugaring opens a port on demand"
+        );
+
+        let route: RouteConfig = serde_yaml::from_str("a: P\nb: Q").unwrap();
+        assert_eq!(route.direction, TunnelDirection::Both);
+        assert!(!route.enabled, "a route is off until it is switched on");
+
+        let sniff: SniffConfig = serde_yaml::from_str("parser: hex").unwrap();
+        assert_eq!((sniff.parser, sniff.raw_capture), (SniffParser::Hex, false));
+
+        let empty: SerialConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(empty.is_empty());
+        assert!(SerialConfig::default().is_empty());
+    }
+
+    #[test]
+    fn serial_types_reject_unknown_fields() {
+        for yaml in [
+            "links: {}",
+            "ports:\n  P:\n    path: /dev/p\n    label: P",
+            "ports:\n  P:\n    path: /dev/p\n    baudrate: 9600",
+            "ports:\n  P:\n    path: /dev/p\n    on_demand: true",
+            "ports:\n  P:\n    path: /dev/p\n    sniff:\n      parser: pcap",
+            "ports:\n  P:\n    path: /dev/p\n    sniff:\n      raw: true",
+            "virtual:\n  V:\n    link: /tmp/v\n    label: V",
+            "routes:\n  R:\n    a: P\n    b: Q\n    enable: true",
+            "routes:\n  R:\n    a: P\n    b: Q\n    direction: sideways",
+        ] {
+            assert!(
+                serde_yaml::from_str::<SerialConfig>(yaml).is_err(),
+                "must be rejected:\n{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_section_is_named_virtual() {
+        let config: SerialConfig =
+            serde_yaml::from_str("virtual:\n  V:\n    link: /tmp/v\n").unwrap();
+        assert_eq!(config.virtual_ports["V"].link, "/tmp/v");
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(yaml.contains("virtual:"), "{yaml}");
+        assert!(!yaml.contains("virtual_ports:"), "{yaml}");
+    }
+
+    #[test]
+    fn canonical_serial_yaml_omits_defaults() {
+        let config: SerialConfig = serde_yaml::from_str(
+            "ports:\n  P:\n    path: /dev/p\n  Q:\n    path: /dev/q\n    baud: 460800\n    sniff:\n      parser: hex\n      raw_capture: true\n",
+        )
+        .unwrap();
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(yaml.contains("path: /dev/q"), "{yaml}");
+        assert!(yaml.contains("parser: hex"), "{yaml}");
+        assert!(yaml.contains("raw_capture: true"), "{yaml}");
+        assert!(
+            !yaml.contains("sniff: {}"),
+            "a default sniff block is not written:\n{yaml}"
+        );
+        assert!(!yaml.contains("raw_capture: false"), "{yaml}");
+        assert!(!yaml.contains("on_demand"), "{yaml}");
+        assert!(!yaml.contains("enabled: false"), "{yaml}");
+        let again: SerialConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(again, config);
+    }
+
+    #[test]
+    fn tunnels_desugar_into_ports_and_a_route() {
+        let mut config = AppConfig::default();
+        config.serial.ports.insert("P".to_string(), port("/dev/p"));
+        config.serial.virtual_ports.insert(
+            "V".to_string(),
+            VirtualPortConfig {
+                link: "/tmp/v".to_string(),
+            },
+        );
+        config.serial.routes.insert(
+            "R".to_string(),
+            RouteConfig {
+                a: "P".to_string(),
+                b: "V".to_string(),
+                direction: TunnelDirection::Both,
+                enabled: true,
+            },
+        );
+        config.tunnels.insert(
+            "OLD".to_string(),
+            TunnelConfig {
+                a: "/dev/x".to_string(),
+                b: "/dev/y".to_string(),
+                baud: Some(460_800),
+                enabled: true,
+                direction: TunnelDirection::AToB,
+            },
+        );
+
+        let model = config.serial_model();
+        assert_eq!(model.ports["OLD.a"].path, "/dev/x");
+        assert_eq!(model.ports["OLD.b"].path, "/dev/y");
+        assert_eq!(model.ports["OLD.a"].baud, Some(460_800));
+        assert_eq!(model.ports["OLD.b"].baud, Some(460_800));
+        assert_eq!(model.ports["OLD.a"].sniff.parser, SniffParser::Off);
+        assert_eq!(model.ports["OLD.b"].sniff.parser, SniffParser::Off);
+        assert!(model.ports["OLD.a"].on_demand && model.ports["OLD.b"].on_demand);
+        assert!(!model.ports["P"].on_demand, "a configured port stays open");
+
+        let route = &model.routes["OLD"];
+        assert_eq!((route.a.as_str(), route.b.as_str()), ("OLD.a", "OLD.b"));
+        assert_eq!(route.direction, TunnelDirection::AToB);
+        assert!(route.enabled);
+
+        // The serial section is part of the model, and the config itself is not changed.
+        assert!(model.routes.contains_key("R"));
+        assert!(model.virtual_ports.contains_key("V"));
+        assert_eq!(model.ports.len(), 3);
+        assert_eq!(config.serial.ports.len(), 1);
+        assert_eq!(config.serial.routes.len(), 1);
+    }
+
+    #[test]
+    fn a_config_without_tunnels_models_its_serial_section_unchanged() {
+        let mut config = AppConfig::default();
+        config.serial.ports.insert("P".to_string(), port("/dev/p"));
+        assert_eq!(config.serial_model(), config.serial);
+        assert!(AppConfig::default().serial_model().is_empty());
     }
 }

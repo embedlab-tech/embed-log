@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -37,6 +37,8 @@ struct V2Config {
     level_profiles: std::collections::BTreeMap<String, LevelProfile>,
     #[serde(default)]
     tunnels: std::collections::BTreeMap<String, TunnelConfig>,
+    #[serde(default)]
+    serial: SerialConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -134,6 +136,8 @@ pub fn load_config(path: &Path) -> Result<AppConfig, ConfigError> {
         reject_removed_fields(&raw)?;
         let mut config: AppConfig = serde_yaml::from_value(raw)?;
         config.version = 1;
+        // A v1 file always names its own tabs; there is no layout generated for it.
+        config.ui_lists_tabs = !config.tabs.is_empty();
         config
     };
 
@@ -331,6 +335,10 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
         .chain(v2.merges.iter().map(|merge| merge.name.clone()))
         .chain(timelines.iter().map(|timeline| timeline.id.clone()))
         .collect();
+    // Whether the file itself laid the UI out, as opposed to the tabs generated per source below:
+    // the runtime needs the difference, because the ports it sniffs add a tab only to a config
+    // that left the layout to it (design 3.4).
+    let ui_lists_tabs = v2.ui.as_ref().is_some_and(|ui| !ui.tabs.is_empty());
     let tabs = match v2.ui {
         Some(ui) => {
             let mut tabs = Vec::with_capacity(ui.tabs.len());
@@ -430,6 +438,8 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
         frontend_plugins: Default::default(),
         level_profiles: v2.level_profiles,
         tunnels: v2.tunnels,
+        serial: v2.serial,
+        ui_lists_tabs,
     })
 }
 
@@ -1457,6 +1467,10 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
     if !config.tunnels.is_empty() {
         root["tunnels"] = serde_json::to_value(&config.tunnels)?;
     }
+    // The desugared tunnel ports live in `serial_model()`, never in this section.
+    if !config.serial.is_empty() {
+        root["serial"] = serde_json::to_value(&config.serial)?;
+    }
     Ok(serde_yaml::to_string(&root)?)
 }
 
@@ -1937,20 +1951,15 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
     }
 
     validate_tunnels(config)?;
+    validate_serial(config)?;
+    validate_serial_paths(config)?;
 
     Ok(())
 }
 
-/// A tunnel needs two different, non-empty ports that no UART source or other tunnel uses.
+/// A tunnel needs two different, non-empty ports; the path itself is checked in
+/// [`validate_serial_paths`], which knows every user of a device path.
 fn validate_tunnels(config: &AppConfig) -> Result<(), ConfigError> {
-    let mut owners: std::collections::HashMap<String, String> = config
-        .sources
-        .iter()
-        .filter(|src| src.source_type.eq_ignore_ascii_case("uart"))
-        .filter_map(|src| {
-            yaml_string(&src.port).map(|p| (p.to_string(), format!("source {:?}", src.name)))
-        })
-        .collect();
     for (name, tunnel) in &config.tunnels {
         if name.is_empty() {
             return Err(ConfigError::validation("tunnel names must be non-empty"));
@@ -1961,12 +1970,6 @@ fn validate_tunnels(config: &AppConfig) -> Result<(), ConfigError> {
                     "tunnels.{name}.{side} must be a non-empty serial port path"
                 )));
             }
-            let owner = format!("tunnel {name:?}");
-            if let Some(previous) = owners.insert(path.clone(), owner) {
-                return Err(ConfigError::validation(format!(
-                    "tunnels.{name}.{side} {path:?} is already used by {previous}"
-                )));
-            }
         }
         if tunnel.baud == Some(0) {
             return Err(ConfigError::validation(format!(
@@ -1974,6 +1977,201 @@ fn validate_tunnels(config: &AppConfig) -> Result<(), ConfigError> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Claim a device path for one config key; the error names both the path and the previous user.
+fn claim_path(
+    owners: &mut HashMap<String, String>,
+    path: &str,
+    key: &str,
+) -> Result<(), ConfigError> {
+    match owners.insert(path.to_string(), key.to_string()) {
+        Some(previous) if previous != key => Err(ConfigError::validation(format!(
+            "{key} {path:?} is already used by {previous}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// A device path has exactly one user (design 3.1): a physical port of the switch, a UART
+/// log source or a tunnel shorthand. Two UART sources on one path stay allowed, as before.
+fn validate_serial_paths(config: &AppConfig) -> Result<(), ConfigError> {
+    let mut owners: HashMap<String, String> = HashMap::new();
+    for src in config
+        .sources
+        .iter()
+        .filter(|src| src.source_type.eq_ignore_ascii_case("uart"))
+    {
+        if let Some(path) = yaml_string(&src.port) {
+            let key = format!("source {:?}", src.name);
+            owners.entry(path.to_string()).or_insert(key);
+        }
+    }
+    for (name, tunnel) in &config.tunnels {
+        for (side, path) in [("a", &tunnel.a), ("b", &tunnel.b)] {
+            claim_path(&mut owners, path, &format!("tunnels.{name}.{side}"))?;
+        }
+    }
+    for (name, port) in &config.serial.ports {
+        claim_path(
+            &mut owners,
+            &port.path,
+            &format!("serial.ports.{name}.path"),
+        )?;
+    }
+    Ok(())
+}
+
+/// The serial switch rules of design section 4. Every error names the key path of the
+/// offending value, e.g. `serial.routes.LINK.b: unknown endpoint "NOPE"`.
+fn validate_serial(config: &AppConfig) -> Result<(), ConfigError> {
+    let serial = &config.serial;
+
+    // ── Endpoints: one namespace for physical and virtual ports ──
+    let mut endpoints: BTreeMap<&str, String> = BTreeMap::new();
+    for (name, port) in &serial.ports {
+        if name.is_empty() {
+            return Err(ConfigError::validation(
+                "serial.ports: port names must be non-empty",
+            ));
+        }
+        if port.path.trim().is_empty() {
+            return Err(ConfigError::validation(format!(
+                "serial.ports.{name}.path must be a non-empty serial port path"
+            )));
+        }
+        if port.baud == Some(0) {
+            return Err(ConfigError::validation(format!(
+                "serial.ports.{name}.baud must be greater than zero"
+            )));
+        }
+        endpoints.insert(name.as_str(), format!("serial.ports.{name}"));
+    }
+
+    let mut links: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, virtual_port) in &serial.virtual_ports {
+        if name.is_empty() {
+            return Err(ConfigError::validation(
+                "serial.virtual: virtual port names must be non-empty",
+            ));
+        }
+        if virtual_port.link.trim().is_empty() || !Path::new(virtual_port.link.trim()).is_absolute()
+        {
+            return Err(ConfigError::validation(format!(
+                "serial.virtual.{name}.link must be an absolute path other programs can open (got {:?})",
+                virtual_port.link
+            )));
+        }
+        if let Some(previous) = links.insert(virtual_port.link.as_str(), name.as_str()) {
+            return Err(ConfigError::validation(format!(
+                "serial.virtual.{name}.link {:?} is already the link of virtual port {previous:?}",
+                virtual_port.link
+            )));
+        }
+        if let Some(previous) = endpoints.insert(name.as_str(), format!("serial.virtual.{name}")) {
+            return Err(ConfigError::validation(format!(
+                "serial.virtual.{name}: endpoint name {name:?} is already used by {previous}"
+            )));
+        }
+    }
+
+    // Every name of the model (design 4): the serial names plus what the `tunnels:`
+    // shorthand stands for, a route `<N>` and its ports `<N>.a` and `<N>.b`.
+    let mut names: BTreeMap<String, String> = endpoints
+        .iter()
+        .map(|(name, key)| ((*name).to_string(), key.clone()))
+        .collect();
+    for (name, route) in &serial.routes {
+        if name.is_empty() {
+            return Err(ConfigError::validation(
+                "serial.routes: route names must be non-empty",
+            ));
+        }
+        let key = format!("serial.routes.{name}");
+        if let Some(previous) = names.insert(name.clone(), key.clone()) {
+            return Err(ConfigError::validation(format!(
+                "{key}: name {name:?} is already used by {previous}"
+            )));
+        }
+        for (side, endpoint) in [("a", &route.a), ("b", &route.b)] {
+            if !endpoints.contains_key(endpoint.as_str()) {
+                return Err(ConfigError::validation(format!(
+                    "{key}.{side}: unknown endpoint {endpoint:?} (names of serial.ports and serial.virtual)"
+                )));
+            }
+        }
+        if route.a == route.b {
+            return Err(ConfigError::validation(format!(
+                "{key}: a and b must name two different endpoints, both are {:?}",
+                route.a
+            )));
+        }
+    }
+    for name in config.tunnels.keys() {
+        for (used, key) in [
+            (name.clone(), format!("tunnels.{name}")),
+            (format!("{name}.a"), format!("tunnels.{name}.a")),
+            (format!("{name}.b"), format!("tunnels.{name}.b")),
+        ] {
+            if let Some(previous) = names.insert(used.clone(), key.clone()) {
+                return Err(ConfigError::validation(format!(
+                    "{key}: name {used:?} is already used by {previous}"
+                )));
+            }
+        }
+    }
+
+    // ── Exclusivity: an endpoint is in at most one route that starts on ──
+    let mut on: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, route) in serial.routes.iter().filter(|(_, route)| route.enabled) {
+        for (side, endpoint) in [("a", &route.a), ("b", &route.b)] {
+            if let Some(previous) = on.insert(endpoint.as_str(), name.as_str()) {
+                return Err(ConfigError::validation(format!(
+                    "serial.routes.{name}.{side}: endpoint {endpoint:?} is already enabled by route {previous:?}; an endpoint is in at most one route that is on"
+                )));
+            }
+        }
+    }
+
+    // ── Sources and merges share this namespace; a port that is sniffed also reserves
+    // the sources its sniffer creates, `<PORT>.rx` and `<PORT>.tx` (design 3.4) ──
+    let mut sources: BTreeMap<&str, String> = config
+        .sources
+        .iter()
+        .map(|src| (src.name.as_str(), format!("source {:?}", src.name)))
+        .collect();
+    for merge in &config.merges {
+        sources
+            .entry(merge.name.as_str())
+            .or_insert_with(|| format!("merge {:?}", merge.name));
+    }
+    for (name, key) in &names {
+        if let Some(owner) = sources.get(name.as_str()) {
+            return Err(ConfigError::validation(format!(
+                "{key}: name {name:?} collides with {owner}"
+            )));
+        }
+    }
+    for (name, port) in &serial.ports {
+        if port.sniff.parser == SniffParser::Off {
+            continue;
+        }
+        for suffix in [".rx", ".tx"] {
+            let created = format!("{name}{suffix}");
+            let owner = sources.get(created.as_str()).or_else(|| {
+                names
+                    .get(&created)
+                    .filter(|key| **key != format!("serial.ports.{name}"))
+            });
+            if let Some(owner) = owner {
+                return Err(ConfigError::validation(format!(
+                    "serial.ports.{name}.sniff: port {name:?} is recorded as {name}.rx and {name}.tx, and {created:?} is already used by {owner}"
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2050,6 +2248,7 @@ ui:
         assert_eq!(cfg.sources[1].port.as_u64(), Some(16_000));
         assert_eq!(cfg.tabs[0].label, "Device");
         assert_eq!(cfg.tabs[0].panes.len(), 2);
+        assert!(cfg.ui_lists_tabs, "the file listed this layout itself");
         std::fs::remove_file(path).ok();
     }
 
@@ -2069,7 +2268,49 @@ sources:
         assert_eq!(cfg.server.ws_port, 18080);
         assert_eq!(cfg.tabs.len(), 1);
         assert_eq!(cfg.tabs[0].label, "LOG");
+        assert!(
+            !cfg.ui_lists_tabs,
+            "the tabs were generated per source, not listed by the file"
+        );
         std::fs::remove_file(path).ok();
+    }
+
+    /// The runtime tells the two apart because a port it sniffs adds a tab to a config that left
+    /// the layout to it, and no tab to a config that wrote one (design 3.4).
+    #[test]
+    fn only_a_ui_section_of_its_own_counts_as_a_listed_layout() {
+        let write = |name: &str, body: &str| {
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let listed = write(
+            "embed-log-v2-ui-listed-test.yml",
+            "version: 2\nsources:\n  LOG:\n    type: file\n    path: device.log\nui:\n  tabs:\n    - title: All\n      sources: [LOG]\n",
+        );
+        assert!(load_config(&listed).unwrap().ui_lists_tabs);
+
+        let empty = write(
+            "embed-log-v2-ui-empty-test.yml",
+            "version: 2\nsources:\n  LOG:\n    type: file\n    path: device.log\nui:\n  tabs: []\n",
+        );
+        assert!(
+            !load_config(&empty).unwrap().ui_lists_tabs,
+            "a ui that lists no tabs leaves the layout where it was"
+        );
+
+        let v1 = write(
+            "embed-log-v1-ui-listed-test.yml",
+            "version: 1\nsources:\n  - name: LOG\n    type: file\n    port: device.log\ntabs:\n  - label: All\n    panes: [LOG]\n",
+        );
+        assert!(
+            load_config(&v1).unwrap().ui_lists_tabs,
+            "v1 always names its tabs"
+        );
+
+        for path in [listed, empty, v1] {
+            std::fs::remove_file(path).ok();
+        }
     }
 
     #[test]
@@ -2202,6 +2443,266 @@ tunnels:
     baudrate: 9600
 "#;
         assert!(load_yaml("embed-log-tunnel-typo", typo).is_err());
+    }
+
+    #[test]
+    fn serial_section_parses_and_round_trips_next_to_tunnels() {
+        let yaml = r#"
+version: 2
+sources:
+  READER:
+    type: uart
+    path: /dev/ttyR
+serial:
+  ports:
+    RDR:
+      path: /dev/ttyA
+      baud: 460800
+    CTRL:
+      path: /dev/ttyB
+      sniff:
+        parser: "off"
+  virtual:
+    STATION:
+      link: /tmp/bench/ctrl
+  routes:
+    LINK:
+      a: RDR
+      b: CTRL
+      direction: a-to-b
+tunnels:
+  OLD:
+    a: /dev/ttyX
+    b: /dev/ttyY
+"#;
+        let cfg = load_yaml("embed-log-serial-section", yaml).unwrap();
+        assert_eq!(cfg.serial.ports["RDR"].baud, Some(460_800));
+        assert_eq!(cfg.serial.ports["RDR"].sniff.parser, SniffParser::SlipCoap);
+        assert_eq!(cfg.serial.ports["CTRL"].sniff.parser, SniffParser::Off);
+        assert_eq!(cfg.serial.virtual_ports["STATION"].link, "/tmp/bench/ctrl");
+        assert_eq!(cfg.serial.routes["LINK"].direction, TunnelDirection::AToB);
+        assert!(!cfg.serial.routes["LINK"].enabled);
+
+        // `serial:` and `tunnels:` stay apart, and the desugared ports are not written back.
+        let yaml = config_to_v2_yaml(&cfg).unwrap();
+        assert!(yaml.contains("serial:"), "{yaml}");
+        assert!(yaml.contains("tunnels:"), "{yaml}");
+        assert!(
+            !yaml.contains("OLD.a"),
+            "the desugared tunnel ports are not written back:\n{yaml}"
+        );
+        let again = load_yaml("embed-log-serial-round-trip", &yaml).unwrap();
+        assert_eq!(again.serial, cfg.serial);
+        assert_eq!(again.tunnels, cfg.tunnels);
+
+        // The model adds them again on the next load.
+        let model = again.serial_model();
+        assert_eq!(model.ports["OLD.a"].path, "/dev/ttyX");
+        assert!(model.ports["OLD.b"].on_demand);
+        assert_eq!(model.routes["OLD"].a, "OLD.a");
+    }
+
+    #[test]
+    fn a_config_without_serial_is_unchanged_and_writes_no_serial_key() {
+        let cfg = load_yaml(
+            "embed-log-serial-absent",
+            "version: 2\nsources:\n  LOG:\n    type: file\n    path: a.log\n",
+        )
+        .unwrap();
+        assert!(cfg.serial.is_empty());
+        assert!(cfg.serial_model().is_empty());
+        let yaml = config_to_v2_yaml(&cfg).unwrap();
+        assert!(!yaml.contains("serial:"), "{yaml}");
+        assert!(!yaml.contains("tunnels:"), "{yaml}");
+    }
+
+    #[test]
+    fn serial_section_rejects_unknown_fields() {
+        let error = load_yaml(
+            "embed-log-serial-typo",
+            "version: 2\nserial:\n  links: {}\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown field `links`"), "{error}");
+    }
+
+    /// The `serial:` body of a v2 config, ready to paste after `serial:`.
+    fn serial_config(body: &str) -> String {
+        format!("version: 2\nserial:\n{body}")
+    }
+
+    fn serial_error(tag: &str, body: &str) -> String {
+        load_yaml(tag, &serial_config(body))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn serial_ports_need_a_path_and_a_positive_baud() {
+        let error = serial_error(
+            "serial-zero-baud",
+            "  ports:\n    P:\n      path: /dev/ttyP\n      baud: 0\n",
+        );
+        assert!(error.contains("serial.ports.P.baud"), "{error}");
+        assert!(error.contains("greater than zero"), "{error}");
+
+        let error = serial_error("serial-empty-path", "  ports:\n    P:\n      path: ' '\n");
+        assert!(error.contains("serial.ports.P.path"), "{error}");
+
+        // An unset baud rate means the global one, which is fine.
+        load_yaml(
+            "serial-no-baud",
+            &serial_config("  ports:\n    P:\n      path: /dev/ttyP\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn route_endpoints_are_checked_at_their_key_path() {
+        let error = serial_error(
+            "serial-route-unknown",
+            "  ports:\n    P:\n      path: /dev/ttyP\n  routes:\n    LINK:\n      a: P\n      b: GONE\n",
+        );
+        assert!(error.contains("serial.routes.LINK.b"), "{error}");
+        assert!(error.contains("GONE"), "{error}");
+
+        let error = serial_error(
+            "serial-route-loop",
+            "  ports:\n    P:\n      path: /dev/ttyP\n  routes:\n    LOOP:\n      a: P\n      b: P\n",
+        );
+        assert!(error.contains("serial.routes.LOOP"), "{error}");
+        assert!(error.contains("different endpoints"), "{error}");
+    }
+
+    #[test]
+    fn one_enabled_route_claims_an_endpoint() {
+        let two_overlapping = |a_on: bool, b_on: bool| {
+            format!(
+                "  ports:\n    P:\n      path: /dev/ttyP\n    Q:\n      path: /dev/ttyQ\n  routes:\n    A:\n      a: P\n      b: Q\n      enabled: {a_on}\n    B:\n      a: P\n      b: Q\n      enabled: {b_on}\n"
+            )
+        };
+        let error = serial_error("serial-two-enabled", &two_overlapping(true, true));
+        for needle in ["serial.routes.B", "P", "A"] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        // Overlapping routes are fine as long as at most one of them starts on.
+        for (a_on, b_on) in [(true, false), (false, true), (false, false)] {
+            load_yaml(
+                "serial-one-enabled",
+                &serial_config(&two_overlapping(a_on, b_on)),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_device_path_has_one_user() {
+        let yaml = "version: 2\nsources:\n  LOG:\n    type: uart\n    path: /dev/ttyShared\nserial:\n  ports:\n    P:\n      path: /dev/ttyShared\n";
+        let error = load_yaml("serial-path-source", yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("serial.ports.P.path"), "{error}");
+        assert!(error.contains("source \"LOG\""), "{error}");
+
+        let yaml = "version: 2\ntunnels:\n  T:\n    a: /dev/ttyShared\n    b: /dev/ttyOther\nserial:\n  ports:\n    P:\n      path: /dev/ttyShared\n";
+        let error = load_yaml("serial-path-tunnel", yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("/dev/ttyShared"), "{error}");
+        assert!(error.contains("tunnels.T.a"), "{error}");
+
+        // Two UART sources on one path stayed legal before the switch and stay legal.
+        load_yaml(
+            "serial-two-uart-sources",
+            "version: 2\nsources:\n  A:\n    type: uart\n    path: /dev/ttySame\n  B:\n    type: uart\n    path: /dev/ttySame\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn virtual_links_are_absolute_and_used_once() {
+        let error = serial_error(
+            "serial-link-relative",
+            "  virtual:\n    V:\n      link: bench/v\n",
+        );
+        assert!(error.contains("serial.virtual.V.link"), "{error}");
+        assert!(error.contains("absolute"), "{error}");
+
+        let error = serial_error(
+            "serial-link-twice",
+            "  virtual:\n    V:\n      link: /tmp/bench/v\n    W:\n      link: /tmp/bench/v\n",
+        );
+        assert!(error.contains("/tmp/bench/v"), "{error}");
+    }
+
+    #[test]
+    fn serial_names_live_in_one_namespace() {
+        // A port and a virtual port cannot share a name.
+        let error = serial_error(
+            "serial-ns-port-virtual",
+            "  ports:\n    X:\n      path: /dev/ttyX\n  virtual:\n    X:\n      link: /tmp/bench/x\n",
+        );
+        assert!(error.contains("serial.virtual.X"), "{error}");
+        assert!(error.contains("serial.ports.X"), "{error}");
+
+        // Neither can a route, nor a tunnel and the names its shorthand stands for.
+        let error = serial_error(
+            "serial-ns-route-port",
+            "  ports:\n    X:\n      path: /dev/ttyX\n    Y:\n      path: /dev/ttyY\n  routes:\n    X:\n      a: X\n      b: Y\n",
+        );
+        assert!(error.contains("serial.routes.X"), "{error}");
+        let error = load_yaml(
+            "serial-ns-tunnel-port",
+            "version: 2\nserial:\n  ports:\n    OLD.a:\n      path: /dev/ttyA\ntunnels:\n  OLD:\n    a: /dev/ttyB\n    b: /dev/ttyC\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("tunnels.OLD.a"), "{error}");
+
+        // Sources and merges are the same namespace.
+        let error = load_yaml(
+            "serial-ns-source",
+            "version: 2\nsources:\n  LINK:\n    type: file\n    path: a.log\nserial:\n  routes:\n    LINK:\n      a: P\n      b: Q\n  ports:\n    P:\n      path: /dev/ttyP\n    Q:\n      path: /dev/ttyQ\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("serial.routes.LINK"), "{error}");
+        assert!(error.contains("source \"LINK\""), "{error}");
+        let error = load_yaml(
+            "serial-ns-merge",
+            "version: 2\nsources:\n  A:\n    type: file\n    path: a.log\n  B:\n    type: file\n    path: b.log\nmerges:\n  - name: ALL\n    of: [A, B]\nserial:\n  ports:\n    ALL:\n      path: /dev/ttyAll\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("merge \"ALL\""), "{error}");
+    }
+
+    #[test]
+    fn a_sniffed_port_reserves_its_source_names() {
+        for (parser, reserved) in [("slip-coap", true), ("hex", true), ("\"off\"", false)] {
+            let yaml = format!(
+                "version: 2\nsources:\n  P.rx:\n    type: file\n    path: a.log\nserial:\n  ports:\n    P:\n      path: /dev/ttyP\n      sniff:\n        parser: {parser}\n"
+            );
+            let result = load_yaml("serial-sniff-name", &yaml);
+            if reserved {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("serial.ports.P.sniff"), "{error}");
+                assert!(error.contains("P.rx"), "{error}");
+                assert!(error.contains("source \"P.rx\""), "{error}");
+            } else {
+                result.unwrap();
+            }
+        }
+
+        // The merged view of the port is a source name too.
+        let error = load_yaml(
+            "serial-sniff-merge-name",
+            "version: 2\nsources:\n  A:\n    type: file\n    path: a.log\n  B:\n    type: file\n    path: b.log\nmerges:\n  - name: P\n    of: [A, B]\nserial:\n  ports:\n    P:\n      path: /dev/ttyP\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("merge \"P\""), "{error}");
     }
 
     #[test]

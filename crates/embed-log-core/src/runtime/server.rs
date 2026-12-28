@@ -19,7 +19,7 @@ use crate::naming::slugify;
 use crate::net::control_ws::SourceInfo;
 use crate::net::live::{LiveEvent, LiveMessage};
 use crate::net::ws_server::{
-    start_server, ExportCallback, RotateCallback, RuntimeStats, ServerState,
+    start_server, ExportCallback, RotateCallback, RuntimeStats, SerialHandle, ServerState,
 };
 use crate::session::manager::atomic_write_file;
 use crate::session::{SessionExporter, SessionManager};
@@ -64,6 +64,40 @@ struct ResolvedSource {
     shutdown: Option<Arc<InstrumentRuntime>>,
 }
 
+/// The tabs and the virtual merges of one run: what the config file lists, plus the one tab and
+/// the one merge each sniffed port of the switch brings along (design 3.4).
+///
+/// Kept as one pair because everything reads them together: a tab that names a merge no one
+/// defines shows an empty pane, and a merge no tab names is never shown at all.
+struct UiLayout {
+    tabs: Vec<crate::config::TabConfig>,
+    merges: Vec<crate::config::MergeConfig>,
+}
+
+impl UiLayout {
+    /// The layout of `config` with `sniff`'s per-port tabs and merges appended.
+    ///
+    /// A config that lays its own tabs out keeps exactly that layout: the generated tab is there
+    /// for the config that asked for a switch and left the layout to embed-log, so a recorded port
+    /// is never a recording nobody can open.
+    fn for_run(config: &AppConfig, sniff: &crate::serial::sniff::SniffPlan) -> Self {
+        Self {
+            tabs: config
+                .tabs
+                .iter()
+                .chain(sniff.tabs.iter())
+                .cloned()
+                .collect(),
+            merges: config
+                .merges
+                .iter()
+                .chain(sniff.merges.iter())
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// Loaded plugin data for the config message.
 #[derive(Clone)]
 struct LoadedPlugins {
@@ -73,6 +107,112 @@ struct LoadedPlugins {
     pane_plugins: serde_json::Value,
     /// Custom plugin JS source code: `{ "custom-line": "..." }`
     scripts: serde_json::Value,
+}
+
+/// Stop the switch of the run: the reader threads leave the ports, every endpoint closes and the
+/// symlinks of the virtual ports go with them (design 3.2), so no station is left holding a path
+/// that leads to a dead pty. Closing a port joins its opener thread, so it goes to a blocking one.
+#[cfg(unix)]
+async fn stop_serial(serial: &SerialHandle) {
+    let Some(switch) = serial.as_ref() else {
+        return;
+    };
+    let switch = Arc::clone(switch);
+    if tokio::task::spawn_blocking(move || switch.stop())
+        .await
+        .is_err()
+    {
+        warn!("[serial] the switch did not finish stopping");
+    }
+    info!("[serial] switch stopped");
+}
+
+/// There was no switch to own the ports, so there is nothing to hand back.
+#[cfg(not(unix))]
+async fn stop_serial(_serial: &SerialHandle) {}
+
+/// Start the sniffer that records the traffic of the ports the run owns (design 3.4).
+///
+/// One subscription for the whole run and one thread: the switch hands every subscriber its own
+/// bounded queue, and each record goes to the writer task of its own `<PORT>.rx` / `<PORT>.tx`, so
+/// a port that floods costs its own records (`sniff_dropped`) and not the route beside it. The
+/// clone of each writer queue is taken here, while the writers exist and before the map of queues
+/// moves into [`ServerState`].
+///
+/// A run that owns no switch, or owns ports nobody asked to record, gets no thread at all.
+#[cfg(unix)]
+fn start_sniffer(
+    serial: &SerialHandle,
+    sniff: &crate::serial::sniff::SniffPlan,
+    source_txs: &HashMap<String, mpsc::Sender<LogEntry>>,
+) -> Option<crate::serial::sniff::Sniffer> {
+    let switch = serial.as_ref()?;
+    if sniff.is_empty() {
+        return None;
+    }
+    let sinks: HashMap<String, mpsc::Sender<LogEntry>> = sniff
+        .sources
+        .iter()
+        .filter_map(|src| {
+            source_txs
+                .get(&src.name)
+                .map(|tx| (src.name.clone(), tx.clone()))
+        })
+        .collect();
+    match crate::serial::sniff::Sniffer::start(switch, sniff, sinks) {
+        Ok(sniffer) => Some(sniffer),
+        // The bench keeps working without its recording; the reason is in the log, and the
+        // sources are still there, empty, so the session says what was not captured.
+        Err(e) => {
+            error!("[serial] cannot sniff the ports: {e}; the routes still forward");
+            None
+        }
+    }
+}
+
+/// No switch, no taps, nothing to sniff.
+#[cfg(not(unix))]
+fn start_sniffer(
+    _serial: &SerialHandle,
+    _sniff: &crate::serial::sniff::SniffPlan,
+    _source_txs: &HashMap<String, mpsc::Sender<LogEntry>>,
+) -> Option<()> {
+    None
+}
+
+/// Stop the sniffer and wait for its thread, so the queues of the run lose their last sniff
+/// sender before the session is closed. It joins, so it goes to the blocking pool.
+#[cfg(unix)]
+async fn stop_sniffer(sniffer: Option<crate::serial::sniff::Sniffer>) {
+    let Some(sniffer) = sniffer else { return };
+    if tokio::task::spawn_blocking(move || sniffer.stop())
+        .await
+        .is_err()
+    {
+        warn!("[serial] the sniffer did not finish stopping");
+    }
+}
+
+/// There was no sniffer.
+#[cfg(not(unix))]
+async fn stop_sniffer(_sniffer: Option<()>) {}
+
+/// Hand the bench back at the end of a run: the tunnels off first, then the switch that owns the
+/// ports.
+///
+/// Both close calls join threads, so both go to the blocking pool. Neither is left to the `Drop`
+/// of the last handle: a run that ends in an error would otherwise drop the switch whenever the
+/// HTTP task happens to release its state, and the station links of the virtual ports would be
+/// removed by whoever held the last clone.
+async fn hand_back_bench(tunnels: &Arc<crate::tunnel::TunnelManager>, serial: &SerialHandle) {
+    let manager = Arc::clone(tunnels);
+    if tokio::task::spawn_blocking(move || manager.disable_all())
+        .await
+        .is_err()
+    {
+        warn!("[tunnel] the tunnels did not finish switching off");
+    }
+    stop_serial(serial).await;
 }
 
 impl LogServer {
@@ -100,6 +240,11 @@ impl LogServer {
 
     /// Run the server until the process is interrupted.
     pub async fn run(&self) -> Result<()> {
+        // ── 0. Own the serial ports for the whole run ──
+        // First, before a session directory exists and a log source reads anything: a config whose
+        // virtual port cannot be published is refused here and leaves nothing half-made behind.
+        let (serial, tunnels) = self.start_serial()?;
+
         // ── 1. Create session directory ──
         let session_id =
             make_session_id_for_root(&self.logs_root, self.config.server.job_id.as_deref())?;
@@ -165,6 +310,17 @@ impl LogServer {
             .map(TraceManager::manifest_entries)
             .unwrap_or_default();
 
+        // ── 2b. The sniff sources of the ports this run owns ──
+        // A physical port of `serial:` whose `sniff.parser` is not `off` is recorded as `<PORT>.rx`
+        // and `<PORT>.tx`, plus the merge `<PORT>` of the two (design 3.4). They are registered
+        // below exactly like a source and a merge of the config file — labels, kinds, writability,
+        // line counters, log files, writer tasks, manifest, tabs, export — so nothing downstream
+        // has to know that the bytes come off the switch instead of a device of their own.
+        let sniff = crate::serial::sniff::sniff_plan(&self.config);
+        let layout = UiLayout::for_run(&self.config, &sniff);
+        let tabs = &layout.tabs;
+        let merges = &layout.merges;
+
         // ── 3. Build labels, kinds, and source_files ──
         let mut pane_labels: HashMap<String, String> = HashMap::new();
         let mut pane_kinds: HashMap<String, String> = HashMap::new();
@@ -174,7 +330,14 @@ impl LogServer {
             pane_labels.insert(src.name.clone(), src.label.clone());
             pane_kinds.insert(src.name.clone(), src.source_type.clone());
         }
-        for merge in &self.config.merges {
+        for src in &sniff.sources {
+            pane_labels.insert(src.name.clone(), src.label.clone());
+            pane_kinds.insert(
+                src.name.clone(),
+                crate::serial::sniff::SNIFF_KIND.to_string(),
+            );
+        }
+        for merge in merges {
             pane_labels.insert(merge.name.clone(), merge_label(merge));
             pane_kinds.insert(merge.name.clone(), "merge".to_string());
         }
@@ -184,7 +347,11 @@ impl LogServer {
             .iter()
             .map(|src| (src.name.clone(), src.source.writable()))
             .collect();
-        for merge in &self.config.merges {
+        for src in &sniff.sources {
+            // Recorded bytes: nothing can be written into the record of what a device said.
+            source_writability.insert(src.name.clone(), false);
+        }
+        for merge in merges {
             source_writability.insert(merge.name.clone(), false);
         }
         let pane_commands = crate::config::load_command_suggestions(
@@ -208,7 +375,17 @@ impl LogServer {
                 (src.name.clone(), info)
             })
             .collect();
-        for merge in &self.config.merges {
+        for src in &sniff.sources {
+            source_metadata.insert(
+                src.name.clone(),
+                SourceInfo {
+                    source_type: crate::serial::sniff::SNIFF_KIND.to_string(),
+                    label: src.label.clone(),
+                    writable: false,
+                },
+            );
+        }
+        for merge in merges {
             source_metadata.insert(
                 merge.name.clone(),
                 SourceInfo {
@@ -223,25 +400,30 @@ impl LogServer {
         let line_counters: HashMap<String, Arc<AtomicU64>> = sources
             .iter()
             .map(|src| (src.name.clone(), Arc::new(AtomicU64::new(0))))
+            .chain(
+                sniff
+                    .sources
+                    .iter()
+                    .map(|src| (src.name.clone(), Arc::new(AtomicU64::new(0)))),
+            )
             .collect();
         // ── 4. Compute log file paths ──
-        let tab_label = self
-            .config
-            .tabs
-            .first()
-            .map(|t| t.label.as_str())
-            .unwrap_or("session");
+        let tab_label = tabs.first().map(|t| t.label.as_str()).unwrap_or("session");
         let mut log_paths: HashMap<String, PathBuf> = HashMap::new();
-        for src in &sources {
+        for src in sources
+            .iter()
+            .map(|s| s.name.as_str())
+            .chain(sniff.sources.iter().map(|s| s.name.as_str()))
+        {
             let log_name = format!(
                 "{}__{}__{}.log",
                 slugify(tab_label),
-                slugify(&src.name),
+                slugify(src),
                 slugify(&session_id),
             );
             let log_path = session_dir.join(&log_name);
-            source_files.insert(src.name.clone(), log_path.display().to_string());
-            log_paths.insert(src.name.clone(), log_path);
+            source_files.insert(src.to_string(), log_path.display().to_string());
+            log_paths.insert(src.to_string(), log_path);
         }
         let combined_path = session_dir.join("combined.jsonl");
 
@@ -250,9 +432,7 @@ impl LogServer {
 
         // ── 6. Create SessionManager and write manifest ──
         let started_at = Local::now().to_rfc3339();
-        let tabs_json: Vec<serde_json::Value> = self
-            .config
-            .tabs
+        let tabs_json: Vec<serde_json::Value> = tabs
             .iter()
             .map(|tab| {
                 let panes: Vec<String> = tab
@@ -284,7 +464,7 @@ impl LogServer {
             self.config.server.job_id.clone(),
             self.config.server.timestamp_mode.to_string(),
             None,
-            serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            serde_json::to_value(merges).unwrap_or_else(|_| json!([])),
         )
         .with_source_levels(crate::levels::source_levels_json(&self.config))
         .with_timelines(timelines_json.clone())
@@ -308,7 +488,10 @@ impl LogServer {
         );
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_BUFFER_SIZE)));
         let stats = Arc::new(RuntimeStats::new(
-            sources.iter().map(|src| src.name.clone()),
+            sources
+                .iter()
+                .map(|src| src.name.clone())
+                .chain(sniff.sources.iter().map(|src| src.name.clone())),
             self.config.server.queue_size,
         ));
         let mut source_txs: HashMap<String, mpsc::Sender<LogEntry>> = HashMap::new();
@@ -413,6 +596,25 @@ impl LogServer {
             });
         }
 
+        // ── 9b. The sniff sources ──
+        // A sniffed port has no `LogSource` of its own: what it records is the traffic the switch
+        // already saw (design 3.3). It feeds the session writer through a queue like every other
+        // source, so the record path, `subscribe` and `log.inject` are the ones config sources use.
+        for src in &sniff.sources {
+            let (entry_tx, entry_rx) = mpsc::channel::<LogEntry>(self.config.server.queue_size);
+            source_txs.insert(src.name.clone(), entry_tx);
+            writer_sources.push(SourceSpec {
+                name: src.name.clone(),
+                log_path: log_paths[&src.name].clone(),
+                entries: entry_rx,
+                stats: stats.source(&src.name),
+                line_counter: line_counters[&src.name].clone(),
+                // Levels are a property of a device's console text; a wire frame has none, and a
+                // guessed one would colour a CoAP line by accident.
+                level_detector: None,
+            });
+        }
+
         let writer = Writer::new(
             WriterShared {
                 broadcast_tx: broadcast_tx.clone(),
@@ -426,10 +628,21 @@ impl LogServer {
         let (writer, writer_task) = writer.spawn();
         join_handles.push(writer_task);
 
+        // ── 9c. The sniffer of the switch's taps ──
+        // The writer above owns the record path; what it lacks is the bytes, and the switch has
+        // them: every chunk it reads from or writes to a physical port is tapped for this thread.
+        let sniffer = start_sniffer(&serial, &sniff, &source_txs);
+
         // ── 10. Build config message ──
         let session_info = session_mgr.lock().unwrap().build_session_info();
-        let config_msg =
-            self.build_config_message(&pane_labels, &pane_kinds, &plugins, session_info, markers);
+        let config_msg = self.build_config_message(
+            &pane_labels,
+            &pane_kinds,
+            &plugins,
+            session_info,
+            markers,
+            &layout,
+        );
         let shared_config_msg = Arc::new(Mutex::new(config_msg.to_string()));
 
         // ── 11. Create export callback ──
@@ -440,7 +653,7 @@ impl LogServer {
             ts_mode: self.config.server.timestamp_mode.to_string(),
             plugins: plugins.clone(),
             session_mgr: session_mgr.clone(),
-            merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            merges: serde_json::to_value(merges).unwrap_or_else(|_| json!([])),
             source_levels: crate::levels::source_levels_json(&self.config),
         };
         let on_export: ExportCallback = Arc::new(move || export_session(&export_ctx));
@@ -467,7 +680,7 @@ impl LogServer {
             default_light_theme: self.config.server.default_light_theme.clone(),
             default_dark_theme: self.config.server.default_dark_theme.clone(),
             export_on_rotate: self.export_on_shutdown,
-            merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            merges: serde_json::to_value(merges).unwrap_or_else(|_| json!([])),
             timelines: timelines_json,
             trace_manager: trace_manager.clone(),
             instrument_runtimes: instrument_runtimes.clone(),
@@ -485,11 +698,7 @@ impl LogServer {
         let shutdown_export = on_export.clone();
         let shutdown_txs = source_txs.clone();
 
-        // ── 11b. Serial tunnels (ports open only while a tunnel is on) ──
-        let tunnels = Arc::new(crate::tunnel::TunnelManager::new(
-            &self.config.tunnels,
-            self.config.baudrate,
-        ));
+        // ── 11b. Switch on the tunnels the config asks for (their routes are on the run switch) ──
         for name in tunnels.enabled_at_start() {
             let manager = tunnels.clone();
             let result =
@@ -524,14 +733,14 @@ impl LogServer {
             watches,
             watch_counter,
             virtual_sources: Arc::new(
-                self.config
-                    .merges
+                merges
                     .iter()
                     .map(|merge| (merge.name.clone(), merge.of.clone()))
                     .collect(),
             ),
             control_api: self.config.server.control_api,
             tunnels: tunnels.clone(),
+            serial: serial.clone(),
         };
 
         let host = self.config.server.host.clone();
@@ -542,41 +751,48 @@ impl LogServer {
             tokio::spawn(async move { start_server(&host, port, Some(frontend_dir), state).await });
 
         // ── 13. Wait for shutdown or propagate an HTTP bind/server failure. ──
-        tokio::select! {
-            signal = shutdown_signal() => signal?,
-            result = &mut server_handle => {
-                return match result {
-                    Ok(Ok(())) => Err(anyhow::anyhow!("HTTP/WebSocket server stopped unexpectedly")),
-                    Ok(Err(error)) => Err(error.context("HTTP/WebSocket server failed")),
-                    Err(error) => Err(anyhow::anyhow!("HTTP/WebSocket server task failed: {error}")),
-                };
+        let failure = tokio::select! {
+            signal = shutdown_signal() => signal.context("wait for the shutdown signal").err(),
+            result = &mut server_handle => Some(match result {
+                Ok(Ok(())) => anyhow::anyhow!("HTTP/WebSocket server stopped unexpectedly"),
+                Ok(Err(error)) => error.context("HTTP/WebSocket server failed"),
+                Err(error) => anyhow::anyhow!("HTTP/WebSocket server task failed: {error}"),
+            }),
+        };
+        if failure.is_none() {
+            for runtime in &instrument_runtimes {
+                runtime.shutdown().await;
             }
-        }
-        for runtime in &instrument_runtimes {
-            runtime.shutdown().await;
-        }
-        if !instrument_runtimes.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        if let Some(manager) = &trace_manager {
-            let warnings = manager
-                .lock()
-                .map(|mut manager| manager.flush_all())
-                .unwrap_or_default();
-            for (source, message) in warnings {
-                if let Some(tx) = shutdown_txs.get(&source) {
-                    let _ = tx.send(LogEntry::new(Local::now(), source, message)).await;
-                }
-            }
-            if !shutdown_txs.is_empty() {
+            if !instrument_runtimes.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if let Some(manager) = &trace_manager {
+                let warnings = manager
+                    .lock()
+                    .map(|mut manager| manager.flush_all())
+                    .unwrap_or_default();
+                for (source, message) in warnings {
+                    if let Some(tx) = shutdown_txs.get(&source) {
+                        let _ = tx.send(LogEntry::new(Local::now(), source, message)).await;
+                    }
+                }
+                if !shutdown_txs.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
             }
         }
         server_handle.abort();
         info!("shutting down…");
-        {
-            let manager = tunnels.clone();
-            let _ = tokio::task::spawn_blocking(move || manager.disable_all()).await;
+        // The sniffer first: it holds a clone of every sniff queue, and the ports are of no use to
+        // a station once this run is over.
+        stop_sniffer(sniffer).await;
+        // The ports go back before anything else, so a station sees no stale symlink after this
+        // run (design 3.2) — and on the failure path too, where nothing else stops the switch.
+        hand_back_bench(&tunnels, &serial).await;
+
+        if let Some(error) = failure {
+            // A run that never served has no session to export.
+            return Err(error);
         }
 
         if self.export_on_shutdown {
@@ -590,6 +806,68 @@ impl LogServer {
         }
 
         Ok(())
+    }
+
+    /// Own the bench's serial ports for this run: one switch from `serial:` plus the `tunnels:`
+    /// desugared onto it, so the tunnel commands and `serial.status` answer from the same routes
+    /// (design section 5).
+    ///
+    /// A virtual port that cannot be published fails the run, with the path in the message: a
+    /// station handed a link that carries nothing is worse than a run that says why it did not
+    /// start. A physical port that is not there does not fail anything — its endpoint reports
+    /// `reconnecting` and is back within about a second of the device returning (design 3.1), which
+    /// is what a bench with a board unplugged looks like.
+    ///
+    /// A config with nothing to switch starts no switch at all, so `serial.status` can tell an empty
+    /// bench apart from a run that was never asked to own a port.
+    #[cfg(unix)]
+    fn start_serial(&self) -> Result<(SerialHandle, Arc<crate::tunnel::TunnelManager>)> {
+        let model = self.config.serial_model();
+        let switch = if model == crate::config::SerialConfig::default() {
+            None
+        } else {
+            let switch = crate::serial::SerialSwitch::start(&model, self.config.baudrate)
+                .context("cannot start the serial switch")?;
+            info!(
+                "[serial] switch up: {} port(s), {} virtual port(s), {} route(s)",
+                model.ports.len(),
+                model.virtual_ports.len(),
+                model.routes.len()
+            );
+            Some(Arc::new(switch))
+        };
+        // One switch for both faces of the same thing: the tunnel manager is the old face of this
+        // one, so `tunnel.status` and `serial.status` cannot disagree about a tunnel route.
+        let tunnels = Arc::new(match switch.as_ref() {
+            Some(switch) => crate::tunnel::TunnelManager::with_switch(
+                &self.config.tunnels,
+                self.config.baudrate,
+                Arc::clone(switch),
+            ),
+            None => crate::tunnel::TunnelManager::new(&self.config.tunnels, self.config.baudrate),
+        });
+        Ok((switch, tunnels))
+    }
+
+    /// No pseudo-terminal, no serial switch (design section 8): a config that asks for one is
+    /// refused with the reason. The `tunnels:` of an old config are not refused — they answer the
+    /// same Unix-only error per command that [`crate::tunnel`] gives since the switch replaced the
+    /// direct forwarding, so a Windows run of a config that always worked still runs.
+    #[cfg(not(unix))]
+    fn start_serial(&self) -> Result<(SerialHandle, Arc<crate::tunnel::TunnelManager>)> {
+        if self.config.serial != crate::config::SerialConfig::default() {
+            return Err(anyhow::anyhow!(
+                "the serial switch is Unix only: a pseudo-terminal has no Windows equivalent, so \
+                 the serial: section cannot be served here"
+            ));
+        }
+        Ok((
+            (),
+            Arc::new(crate::tunnel::TunnelManager::new(
+                &self.config.tunnels,
+                self.config.baudrate,
+            )),
+        ))
     }
 
     /// Load frontend plugins from the config and frontend directory.
@@ -877,9 +1155,9 @@ impl LogServer {
         plugins: &LoadedPlugins,
         session_info: serde_json::Value,
         markers: Vec<serde_json::Value>,
+        layout: &UiLayout,
     ) -> serde_json::Value {
-        let tabs_json: Vec<serde_json::Value> = self
-            .config
+        let tabs_json: Vec<serde_json::Value> = layout
             .tabs
             .iter()
             .map(|tab| {
@@ -919,7 +1197,7 @@ impl LogServer {
             pane_plugins: plugins.pane_plugins.clone(),
             plugin_scripts: plugins.scripts.clone(),
             markers,
-            merges: serde_json::to_value(&self.config.merges).unwrap_or_else(|_| json!([])),
+            merges: serde_json::to_value(&layout.merges).unwrap_or_else(|_| json!([])),
         })
     }
 }
@@ -1689,5 +1967,221 @@ mod tests {
         assert!(!exported.contains("<html>stale</html>"));
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    // -- the switch of the run (design section 5) ---------------------------------------------
+
+    /// A `LogServer` only as far as the switch: `start_serial` reads the config and nothing else.
+    #[cfg(unix)]
+    fn server_with(config: AppConfig) -> LogServer {
+        LogServer::new(config, PathBuf::from("frontend"), temp_dir("serial"))
+    }
+
+    /// The layout of a run is the config's own tabs and merges plus one tab and one merge per
+    /// recorded port — and a config that laid its UI out keeps that layout, while its ports stay
+    /// recorded (their merge is what its own tab can point at).
+    #[test]
+    fn the_layout_adds_one_tab_and_one_merge_per_recorded_port() {
+        let mut config: AppConfig = serde_json::from_value(json!({
+            "sources": [{"name": "LOG", "type": "file", "port": "a.log"}],
+            "tabs": [{"label": "Log", "panes": ["LOG"]}],
+            "merges": [{"name": "BOTH", "of": ["LOG"]}],
+            "serial": { "ports": { "P": { "path": "/dev/ttyP" } } },
+        }))
+        .unwrap();
+        config.ui_lists_tabs = true;
+
+        let laid_out = UiLayout::for_run(&config, &crate::serial::sniff::sniff_plan(&config));
+        let labels: Vec<&str> = laid_out.tabs.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, ["Log"], "its own layout is kept as written");
+        let merges: Vec<&str> = laid_out.merges.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(merges, ["BOTH", "P"], "the port is recorded all the same");
+        assert_eq!(laid_out.merges[1].of, ["P.rx", "P.tx"]);
+
+        config.ui_lists_tabs = false;
+        let generated = UiLayout::for_run(&config, &crate::serial::sniff::sniff_plan(&config));
+        let labels: Vec<&str> = generated.tabs.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Log", "P"],
+            "a port the layout ignores still gets a tab"
+        );
+    }
+
+    /// A virtual port whose link path is taken is a start error naming the path, and the file that
+    /// was sitting there survives: the station is not pointed at a pty embed-log did not create.
+    #[cfg(unix)]
+    #[test]
+    fn a_virtual_port_refused_at_start_names_the_path() {
+        let dir = temp_dir("serial-refused");
+        let taken = dir.join("taken");
+        std::fs::write(&taken, b"do not delete").unwrap();
+        let config: AppConfig = serde_json::from_value(json!({
+            "serial": { "virtual": { "V": { "link": taken.display().to_string() } } }
+        }))
+        .unwrap();
+
+        let error = match server_with(config).start_serial() {
+            Ok(_) => panic!("a link embed-log cannot publish fails the run"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&*taken.display().to_string()),
+            "the error names the path: {text}"
+        );
+        assert_eq!(std::fs::read(&taken).unwrap(), b"do not delete");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A physical port that is not there is the bench with a board unplugged: the run starts and
+    /// the endpoint says what is wrong with it (design 3.1).
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_physical_port_does_not_fail_the_start() {
+        let config: AppConfig = serde_json::from_value(json!({
+            "serial": { "ports": { "P": { "path": "/definitely/not/a/serial/port" } } }
+        }))
+        .unwrap();
+
+        let (serial, tunnels) = server_with(config)
+            .start_serial()
+            .expect("a port that is not there is not a start error");
+        let switch = serial.expect("a config with a port gets a switch");
+        let status = switch.status();
+        let port = status
+            .endpoints
+            .iter()
+            .find(|e| e.name == "P")
+            .expect("the port is listed");
+        assert_eq!(port.kind, crate::serial::EndpointKind::Physical);
+        assert_eq!(port.state, crate::serial::EndpointState::Reconnecting);
+        assert!(port.error.is_some(), "and says why: {port:?}");
+        assert!(tunnels.is_empty());
+    }
+
+    /// `tunnels:` are routes of the one switch the run starts, and their ports are on demand: while
+    /// the tunnel is off, both devices are free for another program.
+    #[cfg(unix)]
+    #[test]
+    fn the_tunnels_are_routes_of_the_run_switch() {
+        let config: AppConfig = serde_json::from_value(json!({
+            "tunnels": { "OLD": { "a": "/definitely/not/a/port/a", "b": "/definitely/not/a/port/b" } }
+        }))
+        .unwrap();
+
+        let (serial, tunnels) = server_with(config)
+            .start_serial()
+            .expect("a tunnel config starts the switch it desugars to");
+        let switch = serial.expect("a tunnel is a route of the run switch");
+        assert_eq!(tunnels.names(), vec!["OLD".to_string()]);
+
+        let status = switch.status();
+        let route = status
+            .routes
+            .iter()
+            .find(|r| r.name == "OLD")
+            .expect("serial.status shows the tunnel route");
+        assert!(!route.enabled, "a tunnel is off until someone asks");
+        let ports: Vec<_> = status
+            .endpoints
+            .iter()
+            .filter(|e| e.name.starts_with("OLD."))
+            .collect();
+        assert_eq!(ports.len(), 2, "both ports of the tunnel are on the switch");
+        for port in ports {
+            assert_eq!(port.state, crate::serial::EndpointState::Closed, "{port:?}");
+        }
+    }
+
+    /// The sniffer belongs to the run, not to the switch: without a switch of its own, or without
+    /// a single port that asked to be recorded, there is nothing to drain and no thread is started.
+    /// Writer queues that are missing are not a start error either — the run serves the bench, the
+    /// log says what was not recorded.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_with_nothing_to_sniff_starts_no_sniffer() {
+        let sniffed: AppConfig = serde_json::from_value(json!({
+            "serial": { "ports": { "P": { "path": "/definitely/not/a/serial/port" } } }
+        }))
+        .unwrap();
+        let plan = crate::serial::sniff::sniff_plan(&sniffed);
+        assert_eq!(
+            plan.sources
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["P.rx", "P.tx"],
+            "the config asks for both directions of the port"
+        );
+
+        assert!(
+            start_sniffer(&None, &plan, &HashMap::new()).is_none(),
+            "no switch, nothing to tap"
+        );
+        let quiet = crate::serial::sniff::SniffPlan::default();
+        let (serial, _tunnels) = server_with(sniffed)
+            .start_serial()
+            .expect("a port that is not there still starts a switch");
+        assert!(
+            start_sniffer(&serial, &quiet, &HashMap::new()).is_none(),
+            "no recorded port, nothing to run"
+        );
+
+        let sniffer = start_sniffer(&serial, &plan, &HashMap::new())
+            .expect("queues that are missing do not fail the run");
+        assert!(!sniffer.is_running(), "no queue to record into, no thread");
+        sniffer.stop();
+        sniffer.stop();
+    }
+
+    /// A config that asks for no port starts no switch, so `serial.status` can tell the two apart.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_without_serial_or_tunnels_starts_no_switch() {
+        let (serial, tunnels) = server_with(AppConfig::default())
+            .start_serial()
+            .expect("nothing to switch is not an error");
+        assert!(serial.is_none());
+        assert!(tunnels.is_empty());
+    }
+
+    /// A run that never got to serve hands the bench back too: `run` stops the switch on its way
+    /// out, so the link of a virtual port does not outlive the process that made it. Ctrl-C is the
+    /// path the acceptance test checks; this is the other way a run ends — a config whose port was
+    /// already taken — where nothing but `run` itself closes the switch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_that_cannot_serve_still_stops_the_switch() {
+        let dir = temp_dir("serial-bind-failure");
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to hold");
+        let taken = held.local_addr().expect("its address").port();
+        let link = dir.join("v-one");
+        let config: AppConfig = serde_json::from_value(json!({
+            "server": { "host": "127.0.0.1", "ws_port": taken },
+            "serial": { "virtual": { "V": { "link": link.display().to_string() } } },
+        }))
+        .unwrap();
+
+        // The port is held by this test, so the run ends by itself; the timeout is only there so a
+        // run that started serving fails the test instead of waiting for a Ctrl-C that never comes.
+        let ran = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            LogServer::new(config, PathBuf::from("frontend"), dir.clone()).run(),
+        )
+        .await
+        .expect("the run ends: the port belongs to somebody else");
+        let error = ran.expect_err("a port somebody else holds stops the server");
+        assert!(
+            format!("{error:#}").contains("HTTP/WebSocket server failed"),
+            "{error:#}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the station link goes with the run: {}",
+            link.display()
+        );
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

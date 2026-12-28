@@ -22,6 +22,7 @@ use commands::instrument::{cmd_instrument, InstrumentArgs};
 use commands::misc;
 use commands::run::{cmd_run, cmd_run_quick, RunOverrides};
 use commands::schema::cmd_schema;
+use commands::serial::{cmd_route, cmd_serial, RouteCommand, SerialCommand};
 use commands::sessions::{cmd_sessions, LogDirArgs, SessionsCommand};
 use commands::skill::cmd_skill;
 use commands::trace::{cmd_trace, TraceCommand};
@@ -269,6 +270,18 @@ enum Command {
         command: TunnelCommand,
     },
 
+    /// Inspect the serial switch (physical ports, virtual ports, routes) of a running daemon.
+    Serial {
+        #[command(subcommand)]
+        command: SerialCommand,
+    },
+
+    /// Switch the routes of a running daemon's serial switch on, off and between directions.
+    Route {
+        #[command(subcommand)]
+        command: RouteCommand,
+    },
+
     /// Manage temporary server-side log watches.
     Watch {
         #[command(subcommand)]
@@ -442,6 +455,8 @@ impl Cli {
             Some(Command::Sessions { command, .. }) => command.machine_output(),
             Some(Command::Trace { command, .. }) => command.machine_output(),
             Some(Command::Tunnel { command }) => command.machine_output(),
+            Some(Command::Serial { command }) => command.machine_output(),
+            Some(Command::Route { command }) => command.machine_output(),
             Some(Command::Hello) | Some(Command::Update { .. }) | None => false,
         }
     }
@@ -602,6 +617,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Instrument(args)) => cmd_instrument(args).await,
         Some(Command::Watch { command }) => cmd_watch(command).await,
         Some(Command::Tunnel { command }) => cmd_tunnel(command).await,
+        Some(Command::Serial { command }) => cmd_serial(command).await,
+        Some(Command::Route { command }) => cmd_route(command).await,
         Some(Command::Stop {
             instance,
             url,
