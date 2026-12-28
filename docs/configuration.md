@@ -55,6 +55,7 @@ The server port hosts browser HTTP, browser WebSocket, the status API, and the c
 | `ui` | object | generated | Optional tabs; one tab per source when omitted. |
 | `merges` | array | `[]` | Optional presentation-only virtual merged streams; never persisted as duplicate records. |
 | `level_profiles` | mapping | `{}` | Named log level detection profiles referenced by `sources.<ID>.levels`. See [Log levels](#log-levels). |
+| `tunnels` | mapping | `{}` | Named serial tunnels joining two ports byte for byte. See [Serial tunnels](#serial-tunnels). |
 
 Unknown version 2 fields are rejected rather than silently ignored. Runtime choices such as browser, TUI, and daemon mode belong to CLI flags.
 
@@ -341,6 +342,27 @@ ui:
 ```
 
 A merge must reference at least two distinct existing sources and must not collide with a source ID. Merges are presentation-only virtual sources: Embed-log persists and sequences each member record exactly once, stores the merge definition in `manifest.json`, and constructs the merged pane dynamically in the browser, TUI, and HTML export. No merge `.log` file or duplicate `combined.jsonl` record is created.
+
+## Serial tunnels
+
+A tunnel joins two serial ports: every byte received on `a` is written to `b`, and every byte received on `b` is written to `a` (A RX -> B TX, B RX -> A TX). Bytes are forwarded unchanged, so binary protocols (SLIP/CoAP, CBOR) pass through. A typical use is a bench where two boards normally talk over a UART link, but each board's link UART is wired to its own USB-serial adapter so a host can talk to each board alone first (for example during provisioning). Afterwards, switch the tunnel on to connect the boards through the host.
+
+```yaml
+tunnels:
+  DUT_LINK:
+    a: /dev/cu.usbserial-12202   # board 1 link UART
+    b: /dev/cu.usbserial-12203   # board 2 link UART
+    baud: 115200                 # optional, both ports; default 115200
+    enabled: false               # optional; true switches the tunnel on at start
+```
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `a`, `b` | string | required | Serial port paths. They must differ and must not be used by a UART source or another tunnel. |
+| `baud` | integer | `115200` | Baud rate of both ports. |
+| `enabled` | boolean | `false` | Switch the tunnel on when Embed-log starts. A port that cannot be opened leaves the tunnel `failed`; the server keeps running. |
+
+A tunnel holds its ports only while it is on: while it is off, another program can use them. Embed-log cannot tell whether another program has a port open without exclusive access, so stop that program before `embed-log tunnel on`, otherwise both read from the port and bytes are lost. Switch tunnels at runtime with [`embed-log tunnel`](cli.md#serial-tunnels) or the control API commands `tunnel.status` (`{"type":"tunnel.status","tunnel":"<name>"}`, `tunnel` optional) and `tunnel.set` (`{"type":"tunnel.set","tunnel":"<name>","enabled":true}`); both answer `tunnel.result` with `ok` and a `tunnels` list (`name`, `a`, `b`, `baud`, `state` = `off` | `running` | `failed`, `bytes_a_to_b`, `bytes_b_to_a`, `error`). An I/O error on either port (for example a USB unplug) stops both directions and closes both ports; the tunnel reports `failed` with the error until it is switched on or off again. Tunnel traffic is not recorded in the session.
 
 ## Log levels
 

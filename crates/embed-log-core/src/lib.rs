@@ -18,3 +18,4 @@ pub mod trace_live;
 
 // The included trace modules refer to these items at the crate root.
 pub use trace_lib::{DecodeError, Event, Gap, GapReason, Metadata, Value};
+pub mod tunnel;

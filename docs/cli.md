@@ -184,6 +184,18 @@ embed-log watch remove "$watch_id" --instance bench-a --json
 
 `--ttl` controls how long the server actively matches; it defaults to 30 seconds and is capped at 24 hours. Matched or expired state remains queryable until `watch remove` or process shutdown. `watch wait --timeout` only limits that CLI invocation and does not alter server TTL. JSON failures use `WATCH_EXPIRED`, `WATCH_WAIT_TIMEOUT`, or `WATCH_NOT_FOUND`. All watch mutations require `--instance`, `EMBED_LOG_INSTANCE`, or `--url`; they never infer the sole daemon. Matched watch output includes the triggering record's session-global `sequence` and exposes it as `next_cursor` for bounded follow-up reads.
 
+### Serial tunnels
+
+Tunnels configured under [`tunnels:`](configuration.md#serial-tunnels) start off unless `enabled: true`. Switch them on a running daemon:
+
+```bash
+embed-log tunnel status --url http://127.0.0.1:18083            # all tunnels
+embed-log tunnel on DUT_LINK --url http://127.0.0.1:18083       # open both ports, forward both ways
+embed-log tunnel off DUT_LINK --url http://127.0.0.1:18083      # stop, close both ports
+```
+
+`status` prints `NAME: off|running|failed  A <-> B @ BAUD  (A->B n B, B->A n B)` and the last error, or the same list as JSON with `--json`. `on` is idempotent while running and reopens a failed tunnel. `on` and `off` require `--instance`, `EMBED_LOG_INSTANCE`, or `--url`; `status` may infer the sole daemon. Stop any other program that has the ports open before `on`.
+
 ### Export the active session
 
 Generate the daemon's canonical `session.html`:

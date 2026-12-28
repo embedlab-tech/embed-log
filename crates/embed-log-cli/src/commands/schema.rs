@@ -387,7 +387,7 @@ fn semantics(path: &str) -> Semantics {
     });
 
     match path {
-        "watch" | "sessions" | "trace" | "instrument" => Semantics {
+        "watch" | "sessions" | "trace" | "instrument" | "tunnel" => Semantics {
             mutates: false,
             execution: "command_group",
             targeting: Value::Null,
@@ -511,6 +511,25 @@ fn semantics(path: &str) -> Semantics {
             output: json_or_text,
             errors: &["POLICY_DENIED", "INVALID_VALUE", "UNKNOWN_INSTRUMENT", "NOT_AVAILABLE"],
             notes: &["saves the last period of full detail kept in memory"],
+        },
+        "tunnel.status" => Semantics {
+            mutates: false,
+            execution: "daemon",
+            targeting: read_target,
+            output: json_or_text,
+            errors: &[],
+            notes: &["lists state off|running|failed, ports, baud and bytes forwarded per direction"],
+        },
+        "tunnel.on" | "tunnel.off" => Semantics {
+            mutates: true,
+            execution: "daemon",
+            targeting: mutation_target,
+            output: json_or_text,
+            errors: &[],
+            notes: &[
+                "on opens both ports and forwards A RX -> B TX and B RX -> A TX; off closes both ports",
+                "a tunnel's ports are held only while it is on, so stop other programs using them first",
+            ],
         },
         "watch.add" => Semantics {
             mutates: true,
@@ -660,7 +679,7 @@ fn config_capabilities() -> Value {
         "canonical_version": 2,
         "format": "yaml",
         "strict_unknown_fields": true,
-        "top_level": ["version", "server", "logs", "sources", "ui"],
+        "top_level": ["version", "server", "logs", "sources", "ui", "tunnels"],
         "source_types": ["uart", "file", "udp", "instrument"],
         "parser_types": ["text", "hex-coap", "slip-coap", "zephyr-dict", "zephyr-dict-hex"],
         "instrument_source_fields": ["driver", "path", "mode", "voltage_mv", "on_exit", "policy", "record"],

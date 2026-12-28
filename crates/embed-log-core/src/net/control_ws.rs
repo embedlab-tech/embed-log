@@ -368,6 +368,8 @@ async fn handle_control_command(
         "watch.create" => Some(handle_watch_create(&cmd, state, msg_id)),
         "watch.get" => Some(handle_watch_get(&cmd, state, msg_id)),
         "watch.delete" => Some(handle_watch_delete(&cmd, state, msg_id)),
+        "tunnel.status" => Some(handle_tunnel_status(&cmd, state, msg_id)),
+        "tunnel.set" => Some(handle_tunnel_set(&cmd, state, msg_id).await),
         _ => {
             let mut resp = serde_json::json!({
                 "type": "error",
@@ -380,6 +382,72 @@ async fn handle_control_command(
         }
     }
 }
+
+/// Handle `tunnel.status` — one tunnel (`tunnel`) or all of them.
+fn handle_tunnel_status(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    match cmd.get("tunnel").and_then(|v| v.as_str()) {
+        Some(name) => match state.tunnels.status(name) {
+            Ok(status) => make_response(
+                "tunnel.result",
+                msg_id,
+                serde_json::json!({"ok": true, "tunnels": [status]}),
+            ),
+            Err(e) => make_tunnel_error(msg_id, &e),
+        },
+        None => make_response(
+            "tunnel.result",
+            msg_id,
+            serde_json::json!({"ok": true, "tunnels": state.tunnels.status_all()}),
+        ),
+    }
+}
+
+/// Handle `tunnel.set` — switch a tunnel on (`enabled: true`) or off.
+async fn handle_tunnel_set(
+    cmd: &serde_json::Value,
+    state: &super::ServerState,
+    msg_id: Option<&str>,
+) -> String {
+    let Some(name) = cmd.get("tunnel").and_then(|v| v.as_str()) else {
+        return make_tunnel_error(msg_id, "missing 'tunnel'");
+    };
+    let Some(enabled) = cmd.get("enabled").and_then(|v| v.as_bool()) else {
+        return make_tunnel_error(msg_id, "missing boolean 'enabled'");
+    };
+    let manager = state.tunnels.clone();
+    let name = name.to_string();
+    // Opening ports and joining the forwarding threads block.
+    let result = tokio::task::spawn_blocking(move || {
+        if enabled {
+            manager.enable(&name)
+        } else {
+            manager.disable(&name)
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("tunnel task failed: {e}")));
+    match result {
+        Ok(status) => make_response(
+            "tunnel.result",
+            msg_id,
+            serde_json::json!({"ok": true, "tunnels": [status]}),
+        ),
+        Err(e) => make_tunnel_error(msg_id, &e),
+    }
+}
+
+fn make_tunnel_error(msg_id: Option<&str>, error: &str) -> String {
+    make_response(
+        "tunnel.result",
+        msg_id,
+        serde_json::json!({"ok": false, "error": error}),
+    )
+}
+
 async fn handle_dictionary(
     cmd: &serde_json::Value,
     state: &super::ServerState,
@@ -1486,6 +1554,7 @@ mod tests {
             watches: Arc::new(std::sync::RwLock::new(HashMap::new())),
             watch_counter: Arc::new(AtomicU64::new(1)),
             control_api: true,
+            tunnels: Default::default(),
         }
     }
 
@@ -2233,6 +2302,7 @@ mod tests {
             watches: Arc::new(std::sync::RwLock::new(HashMap::new())),
             watch_counter: Arc::new(AtomicU64::new(1)),
             control_api: true,
+            tunnels: Default::default(),
         };
         (state, dir)
     }
@@ -2525,6 +2595,7 @@ mod tests {
             watches: Arc::new(std::sync::RwLock::new(HashMap::new())),
             watch_counter: Arc::new(AtomicU64::new(1)),
             control_api: true,
+            tunnels: Default::default(),
         };
 
         let mut sub = ControlSubscription::new();

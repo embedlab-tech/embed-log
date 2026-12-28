@@ -35,6 +35,8 @@ struct V2Config {
     merges: Vec<MergeConfig>,
     #[serde(default)]
     level_profiles: std::collections::BTreeMap<String, LevelProfile>,
+    #[serde(default)]
+    tunnels: std::collections::BTreeMap<String, TunnelConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -427,6 +429,7 @@ fn parse_v2_config(raw: serde_yaml::Value) -> Result<AppConfig, ConfigError> {
         baudrate: 115_200,
         frontend_plugins: Default::default(),
         level_profiles: v2.level_profiles,
+        tunnels: v2.tunnels,
     })
 }
 
@@ -1451,6 +1454,9 @@ pub fn config_to_v2_yaml(config: &AppConfig) -> anyhow::Result<String> {
     if !config.level_profiles.is_empty() {
         root["level_profiles"] = serde_json::to_value(&config.level_profiles)?;
     }
+    if !config.tunnels.is_empty() {
+        root["tunnels"] = serde_json::to_value(&config.tunnels)?;
+    }
     Ok(serde_yaml::to_string(&root)?)
 }
 
@@ -1930,6 +1936,44 @@ fn validate_config(config: &mut AppConfig, config_path: &Path) -> Result<(), Con
         }
     }
 
+    validate_tunnels(config)?;
+
+    Ok(())
+}
+
+/// A tunnel needs two different, non-empty ports that no UART source or other tunnel uses.
+fn validate_tunnels(config: &AppConfig) -> Result<(), ConfigError> {
+    let mut owners: std::collections::HashMap<String, String> = config
+        .sources
+        .iter()
+        .filter(|src| src.source_type.eq_ignore_ascii_case("uart"))
+        .filter_map(|src| {
+            yaml_string(&src.port).map(|p| (p.to_string(), format!("source {:?}", src.name)))
+        })
+        .collect();
+    for (name, tunnel) in &config.tunnels {
+        if name.is_empty() {
+            return Err(ConfigError::validation("tunnel names must be non-empty"));
+        }
+        for (side, path) in [("a", &tunnel.a), ("b", &tunnel.b)] {
+            if path.is_empty() {
+                return Err(ConfigError::validation(format!(
+                    "tunnels.{name}.{side} must be a non-empty serial port path"
+                )));
+            }
+            let owner = format!("tunnel {name:?}");
+            if let Some(previous) = owners.insert(path.clone(), owner) {
+                return Err(ConfigError::validation(format!(
+                    "tunnels.{name}.{side} {path:?} is already used by {previous}"
+                )));
+            }
+        }
+        if tunnel.baud == Some(0) {
+            return Err(ConfigError::validation(format!(
+                "tunnels.{name}.baud must be greater than zero"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -2080,6 +2124,81 @@ sources: {}
         let result = load_config(&path);
         std::fs::remove_file(&path).ok();
         result
+    }
+
+    #[test]
+    fn tunnels_parse_and_round_trip() {
+        let yaml = r#"
+version: 2
+sources:
+  READER:
+    type: uart
+    path: /dev/cu.usbserial-12200
+tunnels:
+  DUT_LINK:
+    a: /dev/cu.usbserial-12202
+    b: /dev/cu.usbserial-12203
+    baud: 460800
+  IDLE:
+    a: /dev/ttyA
+    b: /dev/ttyB
+    enabled: true
+"#;
+        let cfg = load_yaml("embed-log-tunnels", yaml).unwrap();
+        let link = &cfg.tunnels["DUT_LINK"];
+        assert_eq!(link.a, "/dev/cu.usbserial-12202");
+        assert_eq!(link.b, "/dev/cu.usbserial-12203");
+        assert_eq!(link.baud, Some(460_800));
+        assert!(!link.enabled);
+        assert!(cfg.tunnels["IDLE"].enabled);
+
+        let yaml = config_to_v2_yaml(&cfg).unwrap();
+        let again = load_yaml("embed-log-tunnels-round-trip", &yaml).unwrap();
+        assert_eq!(again.tunnels, cfg.tunnels);
+    }
+
+    #[test]
+    fn tunnels_reject_shared_ports_and_unknown_fields() {
+        let used_by_source = r#"
+version: 2
+sources:
+  READER:
+    type: uart
+    path: /dev/ttyA
+tunnels:
+  LINK:
+    a: /dev/ttyA
+    b: /dev/ttyB
+"#;
+        let error = load_yaml("embed-log-tunnel-source", used_by_source)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("already used by source \"READER\""),
+            "{error}"
+        );
+
+        let same_port = r#"
+version: 2
+tunnels:
+  LINK:
+    a: /dev/ttyA
+    b: /dev/ttyA
+"#;
+        let error = load_yaml("embed-log-tunnel-same", same_port)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("tunnels.LINK.b"), "{error}");
+
+        let typo = r#"
+version: 2
+tunnels:
+  LINK:
+    a: /dev/ttyA
+    b: /dev/ttyB
+    baudrate: 9600
+"#;
+        assert!(load_yaml("embed-log-tunnel-typo", typo).is_err());
     }
 
     #[test]

@@ -25,6 +25,7 @@ use commands::schema::cmd_schema;
 use commands::sessions::{cmd_sessions, LogDirArgs, SessionsCommand};
 use commands::skill::cmd_skill;
 use commands::trace::{cmd_trace, TraceCommand};
+use commands::tunnel::{cmd_tunnel, TunnelCommand};
 use commands::tx::{cmd_tx, parse_duration, TxInput, TxOptions};
 use commands::update::{cmd_update, spawn_update_hint};
 use commands::watch::{cmd_watch, WatchCommand};
@@ -262,6 +263,12 @@ enum Command {
     /// List, describe and set controls of configured instruments.
     Instrument(InstrumentArgs),
 
+    /// Switch serial tunnels (two ports joined byte for byte) of a running daemon.
+    Tunnel {
+        #[command(subcommand)]
+        command: TunnelCommand,
+    },
+
     /// Manage temporary server-side log watches.
     Watch {
         #[command(subcommand)]
@@ -434,6 +441,7 @@ impl Cli {
             Some(Command::Watch { command }) => command.machine_output(),
             Some(Command::Sessions { command, .. }) => command.machine_output(),
             Some(Command::Trace { command, .. }) => command.machine_output(),
+            Some(Command::Tunnel { command }) => command.machine_output(),
             Some(Command::Hello) | Some(Command::Update { .. }) | None => false,
         }
     }
@@ -593,6 +601,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Dictionary(args)) => cmd_dictionary(args).await,
         Some(Command::Instrument(args)) => cmd_instrument(args).await,
         Some(Command::Watch { command }) => cmd_watch(command).await,
+        Some(Command::Tunnel { command }) => cmd_tunnel(command).await,
         Some(Command::Stop {
             instance,
             url,

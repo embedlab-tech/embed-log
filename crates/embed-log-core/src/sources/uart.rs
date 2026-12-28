@@ -543,7 +543,7 @@ async fn open_path_port(
 /// the standard open fails (e.g., macOS with PTY slaves where TIOCEXCL returns
 /// ENOTTY).
 #[cfg(unix)]
-fn open_serial_with_fallback(
+pub(crate) fn open_serial_with_fallback(
     path: &str,
     baud: u32,
     name: &str,
@@ -600,7 +600,7 @@ fn open_serial_with_fallback(
 }
 
 #[cfg(not(unix))]
-fn open_serial_with_fallback(
+pub(crate) fn open_serial_with_fallback(
     path: &str,
     baud: u32,
     name: &str,

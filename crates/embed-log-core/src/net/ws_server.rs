@@ -173,6 +173,8 @@ pub struct ServerState {
     pub trace_hub: Arc<TraceHub>,
     /// Live trace capture state, locked when taking a file snapshot for a live question.
     pub trace_manager: Option<Arc<Mutex<crate::trace_live::TraceManager>>>,
+    /// Configured serial tunnels, switched through the control API.
+    pub tunnels: Arc<crate::tunnel::TunnelManager>,
 }
 
 /// Start the axum HTTP + WebSocket server.
@@ -1259,6 +1261,7 @@ mod tests {
             watches: Arc::new(std::sync::RwLock::new(HashMap::new())),
             watch_counter: Arc::new(AtomicU64::new(1)),
             control_api: true,
+            tunnels: Default::default(),
         };
         (state, rx)
     }

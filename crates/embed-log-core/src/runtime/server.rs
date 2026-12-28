@@ -485,6 +485,23 @@ impl LogServer {
         let shutdown_export = on_export.clone();
         let shutdown_txs = source_txs.clone();
 
+        // ── 11b. Serial tunnels (ports open only while a tunnel is on) ──
+        let tunnels = Arc::new(crate::tunnel::TunnelManager::new(
+            &self.config.tunnels,
+            self.config.baudrate,
+        ));
+        for name in tunnels.enabled_at_start() {
+            let manager = tunnels.clone();
+            let result =
+                tokio::task::spawn_blocking(move || manager.enable(&name).map(|s| (name, s)))
+                    .await?;
+            match result {
+                Ok((name, status)) => info!("tunnel {name} on: {} <-> {}", status.a, status.b),
+                // Keep serving: `embed-log tunnel status` shows the error, `tunnel on` retries.
+                Err(e) => warn!("tunnel could not be switched on at start: {e}"),
+            }
+        }
+
         // ── 12. Start HTTP + WS server ──
         let state = ServerState {
             config_msg: shared_config_msg,
@@ -514,6 +531,7 @@ impl LogServer {
                     .collect(),
             ),
             control_api: self.config.server.control_api,
+            tunnels: tunnels.clone(),
         };
 
         let host = self.config.server.host.clone();
@@ -556,6 +574,10 @@ impl LogServer {
         }
         server_handle.abort();
         info!("shutting down…");
+        {
+            let manager = tunnels.clone();
+            let _ = tokio::task::spawn_blocking(move || manager.disable_all()).await;
+        }
 
         if self.export_on_shutdown {
             info!("exporting session HTML before exit…");

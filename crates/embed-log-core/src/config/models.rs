@@ -339,6 +339,26 @@ pub struct MergeConfig {
     pub of: Vec<String>,
 }
 
+/// A serial tunnel: joins two serial ports byte for byte (A RX -> B TX, B RX -> A TX).
+///
+/// Tunnels are not log sources: their ports are opened only while the tunnel
+/// is on, so another program (e.g. a provisioning station) can own them while
+/// it is off. Switch at runtime with `embed-log tunnel on|off <name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelConfig {
+    /// First serial port path.
+    pub a: String,
+    /// Second serial port path.
+    pub b: String,
+    /// Baud rate used on both ports; defaults to the global baud rate (115200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baud: Option<u32>,
+    /// Open both ports and start forwarding when embed-log starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+}
+
 /// Server settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -440,6 +460,9 @@ pub struct AppConfig {
     /// Named level profiles referenced by `sources.<name>.levels`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub level_profiles: BTreeMap<String, LevelProfile>,
+    /// Named serial tunnels between two ports.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tunnels: BTreeMap<String, TunnelConfig>,
 }
 
 impl AppConfig {
@@ -461,6 +484,7 @@ impl Default for AppConfig {
             baudrate: Self::default_baudrate(),
             frontend_plugins: HashMap::new(),
             level_profiles: BTreeMap::new(),
+            tunnels: BTreeMap::new(),
         }
     }
 }
