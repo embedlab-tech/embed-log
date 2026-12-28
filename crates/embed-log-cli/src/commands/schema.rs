@@ -520,7 +520,7 @@ fn semantics(path: &str) -> Semantics {
             errors: &[],
             notes: &["lists state off|running|failed, ports, baud and bytes forwarded per direction"],
         },
-        "tunnel.on" | "tunnel.off" => Semantics {
+        "tunnel.on" | "tunnel.off" | "tunnel.direction" => Semantics {
             mutates: true,
             execution: "daemon",
             targeting: mutation_target,
@@ -529,6 +529,7 @@ fn semantics(path: &str) -> Semantics {
             notes: &[
                 "on opens both ports and forwards A RX -> B TX and B RX -> A TX; off closes both ports",
                 "a tunnel's ports are held only while it is on, so stop other programs using them first",
+                "direction both|a-to-b|b-to-a applies at once without reopening; bytes from a blocked side are dropped and counted",
             ],
         },
         "watch.add" => Semantics {

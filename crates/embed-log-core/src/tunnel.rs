@@ -6,6 +6,10 @@
 //! off (e.g. a provisioning station talking to each board on its own, before
 //! the boards are joined).
 //!
+//! A tunnel can be limited to one direction (`a-to-b` / `b-to-a`) at any time,
+//! without reopening the ports; bytes from the blocked side are read and
+//! dropped (and counted), so they do not pile up in the port buffers.
+//!
 //! Each direction runs on its own OS thread with a blocking read (100 ms
 //! timeout) so forwarding adds no scheduling latency. When either direction
 //! fails (I/O error, USB unplug) both stop, the ports are closed and the tunnel
@@ -13,14 +17,14 @@
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use serde::Serialize;
 use tracing::{info, warn};
 
-use crate::config::models::TunnelConfig;
+use crate::config::models::{TunnelConfig, TunnelDirection};
 
 type OpenPort =
     dyn Fn(&str, u32, &str) -> anyhow::Result<Box<dyn serialport::SerialPort>> + Send + Sync;
@@ -42,10 +46,15 @@ pub struct TunnelStatus {
     pub b: String,
     pub baud: u32,
     pub state: TunnelState,
+    pub direction: TunnelDirection,
     /// Bytes forwarded from A to B since the tunnel was last switched on.
     pub bytes_a_to_b: u64,
     /// Bytes forwarded from B to A since the tunnel was last switched on.
     pub bytes_b_to_a: u64,
+    /// Bytes read from A and dropped because the direction blocks them.
+    pub dropped_from_a: u64,
+    /// Bytes read from B and dropped because the direction blocks them.
+    pub dropped_from_b: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -56,7 +65,38 @@ struct Shared {
     failed: AtomicBool,
     a_to_b: AtomicU64,
     b_to_a: AtomicU64,
+    dropped_from_a: AtomicU64,
+    dropped_from_b: AtomicU64,
     error: Mutex<Option<String>>,
+}
+
+/// The current direction, shared with the forwarding threads.
+#[derive(Default)]
+struct SharedDirection(AtomicU8);
+
+impl SharedDirection {
+    fn new(direction: TunnelDirection) -> Self {
+        let this = Self::default();
+        this.set(direction);
+        this
+    }
+
+    fn get(&self) -> TunnelDirection {
+        match self.0.load(Ordering::SeqCst) {
+            1 => TunnelDirection::AToB,
+            2 => TunnelDirection::BToA,
+            _ => TunnelDirection::Both,
+        }
+    }
+
+    fn set(&self, direction: TunnelDirection) {
+        let value = match direction {
+            TunnelDirection::Both => 0,
+            TunnelDirection::AToB => 1,
+            TunnelDirection::BToA => 2,
+        };
+        self.0.store(value, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -78,6 +118,7 @@ struct Running {
 struct Tunnel {
     config: TunnelConfig,
     baud: u32,
+    direction: Arc<SharedDirection>,
     running: Mutex<Option<Running>>,
     /// Error of the last failed `on` (open failure), cleared by the next switch.
     open_error: Mutex<Option<String>>,
@@ -118,6 +159,7 @@ impl TunnelManager {
                     Tunnel {
                         config: config.clone(),
                         baud: config.baud.unwrap_or(default_baud),
+                        direction: Arc::new(SharedDirection::new(config.direction)),
                         running: Mutex::new(None),
                         open_error: Mutex::new(None),
                     },
@@ -152,7 +194,15 @@ impl TunnelManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let (state, a_to_b, b_to_a, error) = match running.as_ref() {
+        let counters = |shared: &Shared| {
+            [
+                shared.a_to_b.load(Ordering::Relaxed),
+                shared.b_to_a.load(Ordering::Relaxed),
+                shared.dropped_from_a.load(Ordering::Relaxed),
+                shared.dropped_from_b.load(Ordering::Relaxed),
+            ]
+        };
+        let (state, [a_to_b, b_to_a, dropped_a, dropped_b], error) = match running.as_ref() {
             Some(run) => {
                 let failed = run.shared.failed.load(Ordering::SeqCst);
                 (
@@ -161,8 +211,7 @@ impl TunnelManager {
                     } else {
                         TunnelState::Running
                     },
-                    run.shared.a_to_b.load(Ordering::Relaxed),
-                    run.shared.b_to_a.load(Ordering::Relaxed),
+                    counters(&run.shared),
                     run.shared
                         .error
                         .lock()
@@ -170,8 +219,8 @@ impl TunnelManager {
                         .clone(),
                 )
             }
-            None if open_error.is_some() => (TunnelState::Failed, 0, 0, open_error),
-            None => (TunnelState::Off, 0, 0, None),
+            None if open_error.is_some() => (TunnelState::Failed, [0; 4], open_error),
+            None => (TunnelState::Off, [0; 4], None),
         };
         Ok(TunnelStatus {
             name: name.to_string(),
@@ -179,8 +228,11 @@ impl TunnelManager {
             b: tunnel.config.b.clone(),
             baud: tunnel.baud,
             state,
+            direction: tunnel.direction.get(),
             bytes_a_to_b: a_to_b,
             bytes_b_to_a: b_to_a,
+            dropped_from_a: dropped_a,
+            dropped_from_b: dropped_b,
             error,
         })
     }
@@ -219,6 +271,19 @@ impl TunnelManager {
                 }
             }
         }
+        self.status(name)
+    }
+
+    /// Change which way a tunnel forwards. Takes effect at once on a running
+    /// tunnel (no reopen) and is kept for the next `enable`.
+    pub fn set_direction(
+        &self,
+        name: &str,
+        direction: TunnelDirection,
+    ) -> Result<TunnelStatus, String> {
+        let tunnel = self.get(name)?;
+        tunnel.direction.set(direction);
+        info!("[tunnel {name}] direction {}", direction.as_str());
         self.status(name)
     }
 
@@ -276,19 +341,23 @@ impl TunnelManager {
             (port_b, writer_a, &tunnel.config.b, &tunnel.config.a, false),
         ] {
             let shared = shared.clone();
+            let allowed = tunnel.direction.clone();
             let direction = format!("{from} -> {to}");
             let thread = std::thread::Builder::new()
                 .name(format!(
                     "tunnel-{name}-{}",
                     if a_to_b { "ab" } else { "ba" }
                 ))
-                .spawn(move || pump(reader, writer, &shared, a_to_b, &direction))
+                .spawn(move || pump(reader, writer, &shared, &allowed, a_to_b, &direction))
                 .map_err(|e| format!("cannot start forwarding thread: {e}"))?;
             threads.push(thread);
         }
         info!(
-            "[tunnel {name}] on: {} <-> {} @ {}",
-            tunnel.config.a, tunnel.config.b, tunnel.baud
+            "[tunnel {name}] on: {} <-> {} @ {}, direction {}",
+            tunnel.config.a,
+            tunnel.config.b,
+            tunnel.baud,
+            tunnel.direction.get().as_str()
         );
         Ok(Running { shared, threads })
     }
@@ -306,13 +375,14 @@ fn pump(
     mut reader: Box<dyn serialport::SerialPort>,
     mut writer: Box<dyn serialport::SerialPort>,
     shared: &Shared,
+    allowed: &SharedDirection,
     a_to_b: bool,
     direction: &str,
 ) {
-    let counter = if a_to_b {
-        &shared.a_to_b
+    let (counter, dropped) = if a_to_b {
+        (&shared.a_to_b, &shared.dropped_from_a)
     } else {
-        &shared.b_to_a
+        (&shared.b_to_a, &shared.dropped_from_b)
     };
     let mut buf = [0u8; 4096];
     while !shared.stop.load(Ordering::SeqCst) {
@@ -321,6 +391,9 @@ fn pump(
             Ok(0) => {
                 shared.fail(format!("{direction}: serial port reached EOF"));
                 break;
+            }
+            Ok(n) if !allowed.get().forwards(a_to_b) => {
+                dropped.fetch_add(n as u64, Ordering::Relaxed);
             }
             Ok(n) => {
                 if let Err(e) = writer.write_all(&buf[..n]).and_then(|()| writer.flush()) {
@@ -398,6 +471,7 @@ mod tests {
                 b: "/fake/b".into(),
                 baud: Some(460_800),
                 enabled,
+                direction: TunnelDirection::Both,
             },
         )])
     }
@@ -448,6 +522,52 @@ mod tests {
         // Off closed both slave ends: the write may fail (EPIPE/EIO), nothing may arrive.
         let _ = master_a.write_all(b"dropped");
         assert!(read_exact_within(&mut master_b, 1).is_empty());
+    }
+
+    #[test]
+    fn direction_blocks_one_side_at_runtime_and_counts_drops() {
+        let (mut master_a, slave_a) = TTYPort::pair().unwrap();
+        let (mut master_b, slave_b) = TTYPort::pair().unwrap();
+        let mut configs = config(false);
+        configs.get_mut("LINK").unwrap().direction = TunnelDirection::AToB;
+        let manager = TunnelManager::with_opener(
+            &configs,
+            115_200,
+            pty_opener(HashMap::from([
+                ("/fake/a".to_string(), slave_a),
+                ("/fake/b".to_string(), slave_b),
+            ])),
+        );
+        let status = manager.enable("LINK").unwrap();
+        assert_eq!(status.direction, TunnelDirection::AToB);
+
+        master_a.write_all(b"from A").unwrap();
+        assert_eq!(read_exact_within(&mut master_b, 6), b"from A");
+        master_b.write_all(b"blocked").unwrap();
+        assert!(read_exact_within(&mut master_a, 1).is_empty());
+
+        // Switch to the other way without reopening.
+        let status = manager
+            .set_direction("LINK", TunnelDirection::BToA)
+            .unwrap();
+        assert_eq!(status.state, TunnelState::Running);
+        assert_eq!(status.direction, TunnelDirection::BToA);
+        master_b.write_all(b"from B").unwrap();
+        assert_eq!(read_exact_within(&mut master_a, 6), b"from B");
+        master_a.write_all(b"dropped!").unwrap();
+        assert!(read_exact_within(&mut master_b, 1).is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut status = manager.status("LINK").unwrap();
+        while status.dropped_from_a < 8 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            status = manager.status("LINK").unwrap();
+        }
+        assert_eq!(status.bytes_a_to_b, 6);
+        assert_eq!(status.bytes_b_to_a, 6);
+        assert_eq!(status.dropped_from_b, 7);
+        assert_eq!(status.dropped_from_a, 8);
+        manager.disable("LINK").unwrap();
     }
 
     #[test]

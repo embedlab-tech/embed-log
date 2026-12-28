@@ -354,6 +354,7 @@ tunnels:
     b: /dev/cu.usbserial-12203   # board 2 link UART
     baud: 115200                 # optional, both ports; default 115200
     enabled: false               # optional; true switches the tunnel on at start
+    direction: both              # optional; both | a-to-b | b-to-a
 ```
 
 | Key | Type | Default | Notes |
@@ -361,8 +362,9 @@ tunnels:
 | `a`, `b` | string | required | Serial port paths. They must differ and must not be used by a UART source or another tunnel. |
 | `baud` | integer | `115200` | Baud rate of both ports. |
 | `enabled` | boolean | `false` | Switch the tunnel on when Embed-log starts. A port that cannot be opened leaves the tunnel `failed`; the server keeps running. |
+| `direction` | string | `both` | `a-to-b` forwards only what A sends, `b-to-a` only what B sends. Bytes from the blocked side are still read (so they do not pile up in the port buffer), dropped and counted. Changeable at runtime without reopening the ports. |
 
-A tunnel holds its ports only while it is on: while it is off, another program can use them. Embed-log cannot tell whether another program has a port open without exclusive access, so stop that program before `embed-log tunnel on`, otherwise both read from the port and bytes are lost. Switch tunnels at runtime with [`embed-log tunnel`](cli.md#serial-tunnels) or the control API commands `tunnel.status` (`{"type":"tunnel.status","tunnel":"<name>"}`, `tunnel` optional) and `tunnel.set` (`{"type":"tunnel.set","tunnel":"<name>","enabled":true}`); both answer `tunnel.result` with `ok` and a `tunnels` list (`name`, `a`, `b`, `baud`, `state` = `off` | `running` | `failed`, `bytes_a_to_b`, `bytes_b_to_a`, `error`). An I/O error on either port (for example a USB unplug) stops both directions and closes both ports; the tunnel reports `failed` with the error until it is switched on or off again. Tunnel traffic is not recorded in the session.
+A tunnel holds its ports only while it is on: while it is off, another program can use them. Embed-log cannot tell whether another program has a port open without exclusive access, so stop that program before `embed-log tunnel on`, otherwise both read from the port and bytes are lost. Switch tunnels at runtime with [`embed-log tunnel`](cli.md#serial-tunnels) or the control API commands `tunnel.status` (`{"type":"tunnel.status","tunnel":"<name>"}`, `tunnel` optional) and `tunnel.set` (`{"type":"tunnel.set","tunnel":"<name>","enabled":true,"direction":"a-to-b"}`, `enabled` and/or `direction`; a direction is applied before switching on); both answer `tunnel.result` with `ok` and a `tunnels` list (`name`, `a`, `b`, `baud`, `state` = `off` | `running` | `failed`, `direction`, `bytes_a_to_b`, `bytes_b_to_a`, `dropped_from_a`, `dropped_from_b`, `error`). An I/O error on either port (for example a USB unplug) stops both directions and closes both ports; the tunnel reports `failed` with the error until it is switched on or off again. Tunnel traffic is not recorded in the session.
 
 ## Log levels
 

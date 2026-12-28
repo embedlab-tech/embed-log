@@ -339,6 +339,53 @@ pub struct MergeConfig {
     pub of: Vec<String>,
 }
 
+/// Which way a tunnel forwards. Bytes arriving from a blocked side are read and dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelDirection {
+    /// A RX -> B TX and B RX -> A TX.
+    #[default]
+    Both,
+    /// Only A RX -> B TX; what B sends is dropped.
+    AToB,
+    /// Only B RX -> A TX; what A sends is dropped.
+    BToA,
+}
+
+impl TunnelDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::AToB => "a-to-b",
+            Self::BToA => "b-to-a",
+        }
+    }
+
+    /// Whether bytes read from A (`from_a`) or from B are forwarded.
+    pub fn forwards(self, from_a: bool) -> bool {
+        match self {
+            Self::Both => true,
+            Self::AToB => from_a,
+            Self::BToA => !from_a,
+        }
+    }
+}
+
+impl std::str::FromStr for TunnelDirection {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "both" => Ok(Self::Both),
+            "a-to-b" => Ok(Self::AToB),
+            "b-to-a" => Ok(Self::BToA),
+            other => Err(format!(
+                "unknown tunnel direction {other:?}; use both, a-to-b or b-to-a"
+            )),
+        }
+    }
+}
+
 /// A serial tunnel: joins two serial ports byte for byte (A RX -> B TX, B RX -> A TX).
 ///
 /// Tunnels are not log sources: their ports are opened only while the tunnel
@@ -357,6 +404,13 @@ pub struct TunnelConfig {
     /// Open both ports and start forwarding when embed-log starts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enabled: bool,
+    /// Which way bytes are forwarded; changeable at runtime.
+    #[serde(default, skip_serializing_if = "is_both")]
+    pub direction: TunnelDirection,
+}
+
+fn is_both(direction: &TunnelDirection) -> bool {
+    *direction == TunnelDirection::Both
 }
 
 /// Server settings.

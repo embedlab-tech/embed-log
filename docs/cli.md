@@ -192,9 +192,11 @@ Tunnels configured under [`tunnels:`](configuration.md#serial-tunnels) start off
 embed-log tunnel status --url http://127.0.0.1:18083            # all tunnels
 embed-log tunnel on DUT_LINK --url http://127.0.0.1:18083       # open both ports, forward both ways
 embed-log tunnel off DUT_LINK --url http://127.0.0.1:18083      # stop, close both ports
+embed-log tunnel on DUT_LINK --direction a-to-b --url ...        # forward only A -> B
+embed-log tunnel direction DUT_LINK both --url ...               # change at once, ports stay open
 ```
 
-`status` prints `NAME: off|running|failed  A <-> B @ BAUD  (A->B n B, B->A n B)` and the last error, or the same list as JSON with `--json`. `on` is idempotent while running and reopens a failed tunnel. `on` and `off` require `--instance`, `EMBED_LOG_INSTANCE`, or `--url`; `status` may infer the sole daemon. Stop any other program that has the ports open before `on`.
+`status` prints `NAME: off|running|failed DIRECTION  A <-> B @ BAUD  (A->B n B, B->A n B)`, the bytes dropped by a one-way direction, and the last error, or the same list as JSON with `--json`. `on` is idempotent while running and reopens a failed tunnel. `on` and `off` require `--instance`, `EMBED_LOG_INSTANCE`, or `--url`; `status` may infer the sole daemon. Stop any other program that has the ports open before `on`.
 
 ### Export the active session
 

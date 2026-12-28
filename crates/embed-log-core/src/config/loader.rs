@@ -2139,6 +2139,7 @@ tunnels:
     a: /dev/cu.usbserial-12202
     b: /dev/cu.usbserial-12203
     baud: 460800
+    direction: b-to-a
   IDLE:
     a: /dev/ttyA
     b: /dev/ttyB
@@ -2150,7 +2151,9 @@ tunnels:
         assert_eq!(link.b, "/dev/cu.usbserial-12203");
         assert_eq!(link.baud, Some(460_800));
         assert!(!link.enabled);
+        assert_eq!(link.direction, TunnelDirection::BToA);
         assert!(cfg.tunnels["IDLE"].enabled);
+        assert_eq!(cfg.tunnels["IDLE"].direction, TunnelDirection::Both);
 
         let yaml = config_to_v2_yaml(&cfg).unwrap();
         let again = load_yaml("embed-log-tunnels-round-trip", &yaml).unwrap();

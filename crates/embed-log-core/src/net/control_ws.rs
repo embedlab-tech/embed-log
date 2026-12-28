@@ -406,7 +406,9 @@ fn handle_tunnel_status(
     }
 }
 
-/// Handle `tunnel.set` — switch a tunnel on (`enabled: true`) or off.
+/// Handle `tunnel.set` — switch a tunnel on (`enabled: true`) or off and/or
+/// change its `direction` (`both`, `a-to-b`, `b-to-a`). The direction is applied
+/// before switching on, so the first forwarded byte already follows it.
 async fn handle_tunnel_set(
     cmd: &serde_json::Value,
     state: &super::ServerState,
@@ -415,18 +417,43 @@ async fn handle_tunnel_set(
     let Some(name) = cmd.get("tunnel").and_then(|v| v.as_str()) else {
         return make_tunnel_error(msg_id, "missing 'tunnel'");
     };
-    let Some(enabled) = cmd.get("enabled").and_then(|v| v.as_bool()) else {
-        return make_tunnel_error(msg_id, "missing boolean 'enabled'");
+    let enabled = match cmd.get("enabled") {
+        None => None,
+        Some(value) => match value.as_bool() {
+            Some(enabled) => Some(enabled),
+            None => return make_tunnel_error(msg_id, "'enabled' must be a boolean"),
+        },
     };
+    let direction = match cmd.get("direction") {
+        None => None,
+        Some(value) => match value
+            .as_str()
+            .ok_or_else(|| "'direction' must be a string".to_string())
+            .and_then(str::parse::<crate::config::models::TunnelDirection>)
+        {
+            Ok(direction) => Some(direction),
+            Err(e) => return make_tunnel_error(msg_id, &e),
+        },
+    };
+    if enabled.is_none() && direction.is_none() {
+        return make_tunnel_error(msg_id, "give 'enabled' and/or 'direction'");
+    }
     let manager = state.tunnels.clone();
     let name = name.to_string();
     // Opening ports and joining the forwarding threads block.
     let result = tokio::task::spawn_blocking(move || {
-        if enabled {
-            manager.enable(&name)
-        } else {
-            manager.disable(&name)
+        let mut status = match direction {
+            Some(direction) => manager.set_direction(&name, direction),
+            None => manager.status(&name),
+        };
+        if status.is_ok() {
+            status = match enabled {
+                Some(true) => manager.enable(&name),
+                Some(false) => manager.disable(&name),
+                None => status,
+            };
         }
+        status
     })
     .await
     .unwrap_or_else(|e| Err(format!("tunnel task failed: {e}")));
