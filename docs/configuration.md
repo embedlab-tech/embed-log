@@ -55,7 +55,8 @@ The server port hosts browser HTTP, browser WebSocket, the status API, and the c
 | `ui` | object | generated | Optional tabs; one tab per source when omitted. |
 | `merges` | array | `[]` | Optional presentation-only virtual merged streams; never persisted as duplicate records. |
 | `level_profiles` | mapping | `{}` | Named log level detection profiles referenced by `sources.<ID>.levels`. See [Log levels](#log-levels). |
-| `tunnels` | mapping | `{}` | Named serial tunnels joining two ports byte for byte. See [Serial tunnels](#serial-tunnels). |
+| `serial` | mapping | `{}` | Serial switch: physical ports Embed-log owns, virtual ports for other programs, switchable routes between them. See [Serial switch](#serial-switch). |
+| `tunnels` | mapping | `{}` | Named serial tunnels joining two ports byte for byte. Shorthand for a route between two physical ports. See [Serial tunnels](#serial-tunnels). |
 
 Unknown version 2 fields are rejected rather than silently ignored. Runtime choices such as browser, TUI, and daemon mode belong to CLI flags.
 
@@ -343,7 +344,75 @@ ui:
 
 A merge must reference at least two distinct existing sources and must not collide with a source ID. Merges are presentation-only virtual sources: Embed-log persists and sequences each member record exactly once, stores the merge definition in `manifest.json`, and constructs the merged pane dynamically in the browser, TUI, and HTML export. No merge `.log` file or duplicate `combined.jsonl` record is created.
 
+## Serial switch
+
+The serial switch decides which endpoint each serial port of the bench talks to, and it can do so while Embed-log runs. Embed-log opens every port of `serial.ports` when it starts and keeps it for the whole run; other programs (a provisioning station, a lock bench, a script) never open a physical port, they open a **virtual port** — a pseudo-terminal Embed-log publishes at a stable `link:` path. **Routes**, switchable at runtime, join two endpoints: a board's port with a station's virtual port, or the two boards' ports (a link). Everything that crosses a physical port is recorded in the session and decoded as SLIP/UDP/CoAP. The authority is [`docs/design/serial-switch.md`](design/serial-switch.md); the commands are in [`embed-log serial` / `embed-log route`](cli.md#serial-switch).
+
+```yaml
+serial:
+  ports:
+    RDR_COM:
+      path: /dev/cu.usbserial-12202
+      baud: 115200            # optional; default 115200
+      sniff:                  # optional; default {parser: slip-coap}
+        parser: slip-coap     # slip-coap | hex | off
+        raw_capture: false
+    CTRL_COM:
+      path: /dev/cu.usbserial-12203
+  virtual:
+    RDR_STATION:
+      link: /tmp/bench/rdr-com
+    CTRL_STATION:
+      link: /tmp/bench/ctrl-com
+  routes:
+    RDR:  { a: RDR_COM,  b: RDR_STATION,  enabled: true }
+    CTRL: { a: CTRL_COM, b: CTRL_STATION, enabled: true }
+    LINK: { a: RDR_COM,  b: CTRL_COM,     direction: both }   # enabled: false by default
+
+tunnels:                    # unchanged shorthand; desugars as below
+  OLD_LINK: { a: /dev/ttyA, b: /dev/ttyB }
+```
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `serial.ports.<NAME>.path` | string | required | Device path, e.g. `/dev/cu.usbserial-12202`. A path is used by at most one thing in the config: a serial port, a UART source, or a tunnel. |
+| `serial.ports.<NAME>.baud` | integer | `115200` | Baud rate of this port. Must be greater than zero. |
+| `serial.ports.<NAME>.sniff.parser` | string | `slip-coap` | `slip-coap` decodes SLIP frames carrying UDP/CoAP, `hex` writes one line per chunk, `off` records nothing. |
+| `serial.ports.<NAME>.sniff.raw_capture` | boolean | `false` | Also keep the bytes of every chunk as a Base64 `[dict-capture:v1]` line, like `parser.raw_capture` of a UART source. |
+| `serial.virtual.<NAME>.link` | string | required | Absolute path of the symlink other programs open. Unique across the config. |
+| `serial.routes.<NAME>.a`, `.b` | string | required | Names of two **different** endpoints, from `serial.ports` or `serial.virtual`. |
+| `serial.routes.<NAME>.direction` | string | `both` | `a-to-b` forwards only what A sends, `b-to-a` only what B sends. Bytes of the blocked side are still read (so they do not pile up in the port buffer), dropped and counted. Changeable at runtime without closing a port. |
+| `serial.routes.<NAME>.enabled` | boolean | `false` | Switch the route on when Embed-log starts. At most one route that is on may hold an endpoint. |
+
+Unknown fields are rejected. Port, virtual port and route names share one namespace, which must not collide with a source or merge name; a port whose sniffing is not `off` reserves `<PORT>`, `<PORT>.rx` and `<PORT>.tx`. Every validation error names the key path of the offending value, for example `serial.routes.LINK.b: unknown endpoint "NOPE"` or `serial.routes.RDR.b: endpoint "RDR_STATION" is already enabled by route "CTRL"`. The feature is Unix-only: a non-empty `serial:` section is refused on Windows with a clear error.
+
+### Physical ports (`serial.ports`)
+
+Opened at start with the configured `baud`. A port that cannot be opened at start does **not** fail the run: the endpoint reports `state: reconnecting` with the error in `serial.status`, and the port is reopened every second (the same policy as UART log sources). Routes stay on across a disappearance and resume as soon as the device is back. A failure of the running port (I/O error, USB unplug, hang-up) is reported the same way; a chunk that cannot be written is dropped and counted in `write_errors` and the route stays on.
+
+### Virtual ports (`serial.virtual`)
+
+Each entry is a pseudo-terminal pair created at start. Embed-log keeps the master and one slave descriptor; the slave is published at `link:` as a symlink to the pty (`/tmp/bench/ctrl-com -> /dev/ttys012`), and a program opens that path like any serial port. The pty is put in raw mode at creation (no echo, no line editing, no signal characters), and because Embed-log keeps a slave open, a client that closes the port does not turn the master into EOF/EIO — clients come and go freely. Line settings a client makes (baud, parity) are ignored; bytes pass unchanged. Parent directories of the link are created; an existing **symlink** at the path is replaced; a regular file or a directory there is a startup error naming the path, and is never deleted. The symlink is removed at shutdown when it still points at this run's pty. `serial.status` shows the pty name and whether a client currently has the port open, where the OS can tell.
+
+### Routes (`serial.routes`)
+
+A route that is on forwards byte for byte between its two endpoints in the configured direction. An endpoint is in at most one route that is on: switching on a route that shares an endpoint with a route that is on is refused with `ENDPOINT_BUSY`, whose message names the route holding it, and nothing changes. `embed-log route switch LINK` is the one-step version — the conflicting routes go off and this one goes on, with no byte delivered to the old peer after the command returns. An endpoint in no route that is on still reads (so its buffer does not fill); those bytes are dropped and counted in `dropped_unrouted`.
+
+Every route change is written to the session timeline as a marker (`route LINK on`, `route LINK off`, `route LINK switch`, `route LINK direction a-to-b`), so a log reader sees when the wiring changed. The counters of an endpoint are `rx_bytes`, `tx_bytes`, `dropped_unrouted`, `dropped_direction`, `sniff_dropped` and `write_errors`; a route counts `bytes_a_to_b` and `bytes_b_to_a` since it was switched on. `embed-log serial status` prints them, `--json` gives the whole switch.
+
+### Sniffing (`sniff:`)
+
+A physical port whose `sniff.parser` is not `off` is recorded as two sources, `<PORT>.rx` (what the device sent, i.e. what Embed-log read) and `<PORT>.tx` (what Embed-log wrote to the device), plus the virtual merge `<PORT>` of the two. They are registered exactly like sources of `sources:`, so the writer, the session, `hello`, the UI tabs and the HTML export treat them as any other source; one tab per recorded port is generated unless the config's `ui` lists tabs of its own. Records are stamped with the moment the bytes moved, on the same clock as the UART log sources, so link frames line up with each board's log.
+
+`slip-coap` (the default) decodes SLIP-framed UDP/CoAP: plain CoAP — station provisioning calls, EDHOC messages — decodes fully; after EDHOC the traffic is OSCORE-protected, so type, code, message id, token, the `Oscore` option and sizes are visible and the inner request is not. `hex` writes one line per chunk with the bytes in hex (a chunk is one read on `<PORT>.rx`, one write on `<PORT>.tx`), and `off` creates no sources at all. `raw_capture: true` keeps the raw bytes of every chunk next to the decoded lines, as `parser.raw_capture` of a UART source does. Virtual ports are never sniffed (their bytes belong to a route, not to a device), and neither are the ports a `tunnels:` entry desugars into. Sniffing never slows the bench down: a full sniff queue drops the chunk from the sniff and counts `sniff_dropped`; forwarding carries on.
+
+### `tunnels:` as shorthand
+
+`tunnels.<NAME> { a, b, baud, direction, enabled }` is the old two-port form of the same model. It desugars into the physical ports `<NAME>.a` and `<NAME>.b` (`baud` from the tunnel, `sniff: off`, so an existing tunnel config does not suddenly grow session sources) and one route `<NAME>`. `embed-log tunnel ...` and the `tunnel.*` control commands keep working on those routes, and the routes also show up in `embed-log serial status`. `config_to_v2_yaml` writes the two apart: what you wrote as `serial:` comes back as `serial:`, desugared tunnel ports are never written and come back as `tunnels:`. A shorthand tunnel still holds its ports only while it is on; a port of `serial.ports:` is owned by Embed-log for the whole run.
+
 ## Serial tunnels
+
+The serial switch is the general form of this section: it owns the ports for the whole run, adds virtual ports and more than two endpoints, and records the traffic. A tunnel written here is kept as the shorthand of one route between two physical ports (see [`serial:`](#serial-switch)).
 
 A tunnel joins two serial ports: every byte received on `a` is written to `b`, and every byte received on `b` is written to `a` (A RX -> B TX, B RX -> A TX). Bytes are forwarded unchanged, so binary protocols (SLIP/CoAP, CBOR) pass through. A typical use is a bench where two boards normally talk over a UART link, but each board's link UART is wired to its own USB-serial adapter so a host can talk to each board alone first (for example during provisioning). Afterwards, switch the tunnel on to connect the boards through the host.
 

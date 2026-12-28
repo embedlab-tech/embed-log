@@ -198,6 +198,38 @@ embed-log tunnel direction DUT_LINK both --url ...               # change at onc
 
 `status` prints `NAME: off|running|failed DIRECTION  A <-> B @ BAUD  (A->B n B, B->A n B)`, the bytes dropped by a one-way direction, and the last error, or the same list as JSON with `--json`. `on` is idempotent while running and reopens a failed tunnel. `on` and `off` require `--instance`, `EMBED_LOG_INSTANCE`, or `--url`; `status` may infer the sole daemon. Stop any other program that has the ports open before `on`.
 
+### Serial switch
+
+The [serial switch](configuration.md#serial-switch) of a running daemon owns the physical ports of `serial.ports:`, publishes `serial.virtual:` as ptys at their `link:` paths, and switches `serial.routes:` at runtime. Show the whole switch — one line per endpoint, then one per route:
+
+```bash
+embed-log serial status --instance bench-a
+embed-log serial status --url http://127.0.0.1:18080 --json
+```
+
+```text
+RDR_COM       port    /dev/cu.usbserial-12202  open         rx 1.2 kB tx 3.4 kB  drop 0 B
+CTRL_STATION  virtual /tmp/bench/ctrl-com -> /dev/ttys012  open         client unknown rx 12 B tx 5 B  drop 0 B
+CTRL          route   CTRL_COM <-> CTRL_STATION  on both    a->b 6.2 kB  b->a 8.3 kB
+LINK          route   RDR_COM <-> CTRL_COM  off both    a->b 0 B  b->a 0 B
+```
+
+`drop` is what an endpoint read while in no route that is on (`dropped_unrouted`) or against a blocked `direction` (`dropped_direction`); `lost` appears when `write_errors` or `sniff_dropped` are non-zero, and a `reconnecting` port adds an `error:` line under its own. `client` on a virtual port is best effort: a line says `client open` or `client closed` where the OS can tell who holds the pty slave, and `client unknown` where it cannot — today embed-log always prints `client unknown` on macOS and Linux, because keeping a slave descriptor open (so a station closing the port never costs a client) also hides the other opens from the master. `--json` prints `{"ok":true,"serial":{"endpoints":[…],"routes":[…]}}` with the raw counters (`rx_bytes`, `tx_bytes`, `dropped_unrouted`, `dropped_direction`, `sniff_dropped`, `write_errors`; `bytes_a_to_b`, `bytes_b_to_a` per route).
+
+Switch the routes named in `serial.routes:`:
+
+```bash
+embed-log route on LINK --instance bench-a              # ENDPOINT_BUSY while a route sharing an endpoint is on
+embed-log route on LINK --direction a-to-b --instance bench-a
+embed-log route off LINK --instance bench-a             # endpoints talk to nobody; reads are dropped and counted
+embed-log route switch LINK --instance bench-a          # one step: conflicting routes off, LINK on
+embed-log route direction LINK both --instance bench-a  # change direction at once, no port is closed
+```
+
+`route switch` is what to use when the endpoints are already busy — for example right after a provisioning trigger, where `RDR` and `CTRL` must go off and `LINK` must come on without any program being stopped. `on`, `off`, `switch` and `direction` answer with the full status, so the effect of the change is printed by the same command. All four require `--instance`, `EMBED_LOG_INSTANCE`, or `--url`; only `serial status` may infer the sole daemon.
+
+A refused command keeps the switch's code: `ENDPOINT_BUSY` (the message names the route holding an endpoint), `UNKNOWN_ROUTE` (no `serial.routes:` entry of that name), or `BAD_REQUEST` (this run owns no serial switch, or a control `route.set` asked for nothing the switch can change — no `enabled`, no `direction`, or a direction word it does not know; the CLI rejects a bad direction word before contacting the daemon). Text mode prints it as `ENDPOINT_BUSY: route LINK cannot switch on: RDR_COM is in route RDR`, so `grep ENDPOINT_BUSY` works on a script's output; `--json` writes the one failure document `{"ok":false,"error":{"code":"ENDPOINT_BUSY",…}}` and exits non-zero. Every accepted route change is written to the session timeline as a marker (`route LINK on`, `route LINK off`, `route LINK switch`, `route LINK direction a-to-b`). The control WebSocket commands behind these are `serial.status`, `route.set` (`route`, `enabled?`, `direction?`) and `route.switch` (`route`); each answers `serial.result` with `ok` and the full status.
+
 ### Export the active session
 
 Generate the daemon's canonical `session.html`:
