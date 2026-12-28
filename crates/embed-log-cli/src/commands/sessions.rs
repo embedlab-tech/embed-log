@@ -1418,7 +1418,7 @@ fn clock_time(entry: &serde_json::Value) -> String {
 
 /// [`CompactionLevel::Ultra`] source-name shortcodes for `--format
 /// compact`/`mini-jsonl`: derived from the source's own name — initials of
-/// its `_`/`-`-separated words (`COUNTER` -> `C`, `MCU_LINK_RX` -> `MLR`,
+/// its `_`/`-`-separated words (`COUNTER` -> `C`, `DUT_LINK_RX` -> `DLR`,
 /// `NODE-RED-COAP` -> `NRC`) — rather than an arbitrary scan-order letter, so
 /// codes are mnemonic and mostly stable across runs (the same source tends
 /// to get the same code regardless of when it's first seen). On a collision
@@ -2882,13 +2882,13 @@ mod tests {
             id: "s1".to_string(),
             dir: PathBuf::from("/tmp/s1"),
             manifest: serde_json::json!({
-                "merges": [{"name":"MCU_LINK","of":["MCU_TX","MCU_RX"]}]
+                "merges": [{"name":"DUT_LINK","of":["MCU_TX","MCU_RX"]}]
             }),
         };
         let filters = SearchFilters::compile(
             vec![],
             None,
-            vec!["MCU_LINK".to_string()],
+            vec!["DUT_LINK".to_string()],
             None,
             None,
             None,
@@ -2905,10 +2905,10 @@ mod tests {
         ));
         assert!(!filters.matches_entry(
             &session,
-            &serde_json::json!({"source_id":"MCU_LINK","source_kind":"merge"})
+            &serde_json::json!({"source_id":"DUT_LINK","source_kind":"merge"})
         ));
         assert_eq!(
-            manifest_merge_members(&session, "MCU_LINK").unwrap(),
+            manifest_merge_members(&session, "DUT_LINK").unwrap(),
             ["MCU_TX", "MCU_RX"]
         );
     }
@@ -3134,14 +3134,14 @@ mod tests {
     fn format_compact_entry_denoises_ansi_and_duplicate_timestamp() {
         let entry = serde_json::json!({
             "source_id": "PYTEST",
-            "message": "15:41:23.644 [   ERROR] \u{1b}[91mTimeout waiting for event='dcf_edhoc'\u{1b}[0m",
+            "message": "15:41:23.644 [   ERROR] \u{1b}[91mTimeout waiting for event='dut_ready'\u{1b}[0m",
             "timestamp_iso": "2026-07-06T15:41:23.644+02:00",
             "line_idx": 3603,
         });
         let mut codes = ShortcodeTable::default();
         assert_eq!(
             format_compact_entry(&entry, &mut codes),
-            "15:41:23.644 P#3603 [ERROR] Timeout waiting for event='dcf_edhoc'"
+            "15:41:23.644 P#3603 [ERROR] Timeout waiting for event='dut_ready'"
         );
     }
 
@@ -3196,9 +3196,9 @@ mod tests {
         let mut codes = ShortcodeTable::default();
         assert_eq!(codes.code_for("COUNTER"), "C");
         assert_eq!(codes.code_for("RELAY"), "R");
-        assert_eq!(codes.code_for("MCU_LINK"), "ML");
-        assert_eq!(codes.code_for("MCU_LINK_RX"), "MLR");
-        assert_eq!(codes.code_for("MCU_LINK_TX"), "MLT");
+        assert_eq!(codes.code_for("DUT_LINK"), "DL");
+        assert_eq!(codes.code_for("DUT_LINK_RX"), "DLR");
+        assert_eq!(codes.code_for("DUT_LINK_TX"), "DLT");
         assert_eq!(codes.code_for("NODE-RED"), "NR");
         assert_eq!(codes.code_for("NODE-RED-COAP"), "NRC");
     }
@@ -3251,7 +3251,7 @@ mod tests {
             dir.join("combined.jsonl"),
             concat!(
                 "{\"source_id\":\"COUNTER\",\"message\":\"boot\",\"timestamp_iso\":\"2026-07-06T14:31:18+02:00\"}\n",
-                "{\"source_id\":\"PYTEST\",\"message\":\"Timeout waiting for event='dcf_edhoc'\",\"timestamp_iso\":\"2026-07-06T14:41:23+02:00\"}\n",
+                "{\"source_id\":\"PYTEST\",\"message\":\"Timeout waiting for event='dut_ready'\",\"timestamp_iso\":\"2026-07-06T14:41:23+02:00\"}\n",
             ),
         )
         .unwrap();

@@ -15,10 +15,10 @@ import {
 // module is a hand-kept JS mirror of that one.
 
 test('stripDuplicateLeadingTimestamp removes a matching prefix', () => {
-  const msg = "15:41:23.644 [   ERROR] Timeout waiting for event='dcf_edhoc'";
+  const msg = "15:41:23.644 [   ERROR] Timeout waiting for event='dut_ready'";
   assert.equal(
     stripDuplicateLeadingTimestamp(msg, '15:41:23.644'),
-    "[   ERROR] Timeout waiting for event='dcf_edhoc'",
+    "[   ERROR] Timeout waiting for event='dut_ready'",
   );
 });
 
@@ -43,10 +43,10 @@ test('stripUptimeCounter ignores a non-tag bracket', () => {
 });
 
 test('denoiseMessage applies both steps in order', () => {
-  const msg = "15:41:23.644 [   ERROR] Timeout waiting for event='dcf_edhoc'";
+  const msg = "15:41:23.644 [   ERROR] Timeout waiting for event='dut_ready'";
   assert.equal(
     denoiseMessage(msg, '15:41:23.644'),
-    "[ERROR] Timeout waiting for event='dcf_edhoc'",
+    "[ERROR] Timeout waiting for event='dut_ready'",
   );
 });
 
@@ -71,9 +71,9 @@ test('ShortcodeTable uses initials of each underscore/hyphen-separated word', ()
   const codes = new ShortcodeTable();
   assert.equal(codes.codeFor('COUNTER'), 'C');
   assert.equal(codes.codeFor('RELAY'), 'R');
-  assert.equal(codes.codeFor('MCU_LINK'), 'ML');
-  assert.equal(codes.codeFor('MCU_LINK_RX'), 'MLR');
-  assert.equal(codes.codeFor('MCU_LINK_TX'), 'MLT');
+  assert.equal(codes.codeFor('DUT_LINK'), 'DL');
+  assert.equal(codes.codeFor('DUT_LINK_RX'), 'DLR');
+  assert.equal(codes.codeFor('DUT_LINK_TX'), 'DLT');
   assert.equal(codes.codeFor('NODE-RED'), 'NR');
   assert.equal(codes.codeFor('NODE-RED-COAP'), 'NRC');
 });

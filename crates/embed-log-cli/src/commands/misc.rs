@@ -460,7 +460,7 @@ mod tests {
         ));
         std::fs::write(
             &path,
-            "version: 2\nserver:\n  listen: 127.0.0.1:19100\nlogs:\n  dir: captures\nsources:\n  READER:\n    type: uart\n    path: /dev/ttyREADER\n    parser: { type: text }\n  MCU_LINK_TX:\n    type: udp\n    port: 6010\n    parser: { type: text }\nmerges:\n  - name: MCU_LINK\n    of: [MCU_LINK_TX, READER]\n",
+            "version: 2\nserver:\n  listen: 127.0.0.1:19100\nlogs:\n  dir: captures\nsources:\n  READER:\n    type: uart\n    path: /dev/ttyREADER\n    parser: { type: text }\n  DUT_LINK_TX:\n    type: udp\n    port: 6010\n    parser: { type: text }\nmerges:\n  - name: DUT_LINK\n    of: [DUT_LINK_TX, READER]\n",
         )
         .unwrap();
         let report = build_doctor_report_with_env(Some(&path), None);
@@ -479,7 +479,7 @@ mod tests {
         assert!(sources
             .iter()
             .any(|source| source["name"] == "READER" && source["writable"] == true));
-        assert!(sources.iter().all(|source| source["name"] != "MCU_LINK"));
+        assert!(sources.iter().all(|source| source["name"] != "DUT_LINK"));
     }
 
     #[test]

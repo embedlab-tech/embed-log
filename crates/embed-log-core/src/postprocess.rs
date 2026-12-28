@@ -62,7 +62,7 @@ pub fn strip_ansi(text: &str) -> String {
 /// If `message` starts with an `HH:MM:SS.mmm` timestamp equal to `clock_time`
 /// (the record's own rendered time), strip it. Some sources stamp their own
 /// lines with a timestamp — e.g. pytest output like
-/// `15:41:23.644 [   ERROR] Timeout waiting for event='dcf_edhoc'` — which
+/// `15:41:23.644 [   ERROR] Timeout waiting for event='dut_ready'` — which
 /// duplicates the record's own `timestamp`/`timestamp_iso` field.
 pub fn strip_duplicate_leading_timestamp(message: &str, clock_time: &str) -> String {
     if let Some(m) = leading_timestamp_re().find(message) {
@@ -174,16 +174,16 @@ mod tests {
 
     #[test]
     fn strip_ansi_removes_sgr_wrapped_error() {
-        let msg = "\u{1b}[91mTimeout waiting for event='dcf_edhoc'\u{1b}[0m";
-        assert_eq!(strip_ansi(msg), "Timeout waiting for event='dcf_edhoc'");
+        let msg = "\u{1b}[91mTimeout waiting for event='dut_ready'\u{1b}[0m";
+        assert_eq!(strip_ansi(msg), "Timeout waiting for event='dut_ready'");
     }
 
     #[test]
     fn strip_duplicate_leading_timestamp_removes_matching_prefix() {
-        let msg = "15:41:23.644 [   ERROR] Timeout waiting for event='dcf_edhoc'";
+        let msg = "15:41:23.644 [   ERROR] Timeout waiting for event='dut_ready'";
         assert_eq!(
             strip_duplicate_leading_timestamp(msg, "15:41:23.644"),
-            "[   ERROR] Timeout waiting for event='dcf_edhoc'"
+            "[   ERROR] Timeout waiting for event='dut_ready'"
         );
     }
 
@@ -217,10 +217,10 @@ mod tests {
     #[test]
     fn denoise_message_applies_all_steps() {
         let msg =
-            "15:41:23.644 [   ERROR] \u{1b}[91mTimeout waiting for event='dcf_edhoc'\u{1b}[0m";
+            "15:41:23.644 [   ERROR] \u{1b}[91mTimeout waiting for event='dut_ready'\u{1b}[0m";
         assert_eq!(
             denoise_message(msg, "15:41:23.644"),
-            "[ERROR] Timeout waiting for event='dcf_edhoc'"
+            "[ERROR] Timeout waiting for event='dut_ready'"
         );
     }
 

@@ -44,7 +44,7 @@ fn merge_is_virtual_and_cli_expands_it_to_original_records() {
     fs::write(
         &config,
         format!(
-            "version: 2\nserver:\n  listen: 127.0.0.1:{port}\nlogs:\n  dir: {}\nsources:\n  MCU_TX:\n    type: file\n    path: {}\n  MCU_RX:\n    type: file\n    path: {}\nmerges:\n  - name: MCU_LINK\n    label: MCU Link\n    of: [MCU_TX, MCU_RX]\nui:\n  tabs:\n    - title: Link\n      sources: [MCU_LINK]\n",
+            "version: 2\nserver:\n  listen: 127.0.0.1:{port}\nlogs:\n  dir: {}\nsources:\n  MCU_TX:\n    type: file\n    path: {}\n  MCU_RX:\n    type: file\n    path: {}\nmerges:\n  - name: DUT_LINK\n    label: DUT Link\n    of: [MCU_TX, MCU_RX]\nui:\n  tabs:\n    - title: Link\n      sources: [DUT_LINK]\n",
             logs.display(),
             tx_log.display(),
             rx_log.display(),
@@ -96,7 +96,7 @@ fn merge_is_virtual_and_cli_expands_it_to_original_records() {
                 "--dir",
                 logs.to_str().unwrap(),
                 "--source",
-                "MCU_LINK",
+                "DUT_LINK",
                 "--limit",
                 "10",
                 "--json",
@@ -124,22 +124,22 @@ fn merge_is_virtual_and_cli_expands_it_to_original_records() {
         source_ids,
         std::collections::HashSet::from(["MCU_TX", "MCU_RX"])
     );
-    assert!(rows.iter().all(|record| record[2] != "MCU_LINK"));
+    assert!(rows.iter().all(|record| record[2] != "DUT_LINK"));
 
     let session_dir = logs.join(session_id);
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(session_dir.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["merges"][0]["name"], "MCU_LINK");
+    assert_eq!(manifest["merges"][0]["name"], "DUT_LINK");
     assert_eq!(
         manifest["merges"][0]["of"],
         serde_json::json!(["MCU_TX", "MCU_RX"])
     );
-    assert!(manifest["source_files"].get("MCU_LINK").is_none());
+    assert!(manifest["source_files"].get("DUT_LINK").is_none());
     assert!(fs::read_dir(&session_dir).unwrap().all(|entry| !entry
         .unwrap()
         .file_name()
         .to_string_lossy()
-        .contains("mcu-link")));
+        .contains("dut-link")));
 
     let combined = fs::read_to_string(session_dir.join("combined.jsonl")).unwrap();
     assert_eq!(combined.lines().count(), 2, "{combined}");
@@ -186,7 +186,7 @@ fn merge_is_virtual_and_cli_expands_it_to_original_records() {
     assert_eq!(recorded_html, canonical_html);
 
     let html = String::from_utf8(canonical_html).unwrap();
-    assert!(html.contains("data-pane=\"MCU_LINK\""));
+    assert!(html.contains("data-pane=\"DUT_LINK\""));
     assert!(html.contains("MCU_TX: sent") || html.contains("MCU TX: sent"));
     assert!(html.contains("sourceId"));
     assert!(html.contains("sequence"));
@@ -219,7 +219,7 @@ fn legacy_materialized_merge_records_are_hidden_unless_requested() {
         &combined_path,
         concat!(
             "{\"sequence\":1,\"source_id\":\"MCU_TX\",\"source_kind\":\"file\",\"message\":\"sent\"}\n",
-            "{\"sequence\":2,\"source_id\":\"MCU_LINK\",\"source_kind\":\"merge\",\"message\":\"MCU TX: sent\"}\n",
+            "{\"sequence\":2,\"source_id\":\"DUT_LINK\",\"source_kind\":\"merge\",\"message\":\"MCU TX: sent\"}\n",
             "{\"sequence\":3,\"source_id\":\"MCU_RX\",\"source_kind\":\"file\",\"message\":\"received\"}\n",
         ),
     )
@@ -231,8 +231,8 @@ fn legacy_materialized_merge_records_are_hidden_unless_requested() {
             "session_dir": session_dir.display().to_string(),
             "combined_file": combined_path.display().to_string(),
             "source_files": {},
-            "pane_kinds": {"MCU_TX":"file","MCU_RX":"file","MCU_LINK":"merge"},
-            "merges": [{"name":"MCU_LINK","label":"MCU Link","of":["MCU_TX","MCU_RX"]}],
+            "pane_kinds": {"MCU_TX":"file","MCU_RX":"file","DUT_LINK":"merge"},
+            "merges": [{"name":"DUT_LINK","label":"DUT Link","of":["MCU_TX","MCU_RX"]}],
         }))
         .unwrap(),
     )
@@ -287,7 +287,7 @@ fn legacy_materialized_merge_records_are_hidden_unless_requested() {
             "--dir",
             logs.to_str().unwrap(),
             "--source",
-            "MCU_LINK",
+            "DUT_LINK",
             "--limit",
             "10",
             "--json",
@@ -300,7 +300,7 @@ fn legacy_materialized_merge_records_are_hidden_unless_requested() {
         .as_array()
         .unwrap()
         .iter()
-        .all(|record| record[2] != "MCU_LINK"));
+        .all(|record| record[2] != "DUT_LINK"));
 
     let combined = invoke(
         &runtime,

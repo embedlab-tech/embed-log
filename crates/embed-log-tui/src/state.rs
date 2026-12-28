@@ -1006,12 +1006,12 @@ mod tests {
 
     #[test]
     fn physical_payload_is_projected_into_virtual_merge_without_changing_identity() {
-        let mut cfg = cfg_with(vec![("Link", vec!["MCU_LINK"])]);
+        let mut cfg = cfg_with(vec![("Link", vec!["DUT_LINK"])]);
         cfg.pane_labels
             .insert("MCU_RX".to_string(), "MCU RX".to_string());
         cfg.merges.push(MergeDef {
-            name: "MCU_LINK".to_string(),
-            label: Some("MCU Link".to_string()),
+            name: "DUT_LINK".to_string(),
+            label: Some("DUT Link".to_string()),
             of: vec!["MCU_TX".to_string(), "MCU_RX".to_string()],
         });
         let mut state = State::default();
@@ -1028,7 +1028,7 @@ mod tests {
             false,
         );
 
-        let line = &state.raw_lines["MCU_LINK"][0];
+        let line = &state.raw_lines["DUT_LINK"][0];
         assert_eq!(line.source_id, "MCU_RX");
         assert_eq!(line.sequence, 42);
         assert_eq!(line.line_idx, 7);

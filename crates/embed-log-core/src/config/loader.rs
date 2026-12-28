@@ -2310,25 +2310,25 @@ tabs:
         let yaml = r#"
 version: 1
 sources:
-  - name: MCU_LINK_TX
+  - name: DUT_LINK_TX
     type: uart
     port: /dev/ttyUSB0
-  - name: MCU_LINK_RX
+  - name: DUT_LINK_RX
     type: uart
     port: /dev/ttyUSB1
 merges:
-  - name: MCU_LINK
-    label: MCU Link
-    of: [MCU_LINK_TX, MCU_LINK_RX]
+  - name: DUT_LINK
+    label: DUT Link
+    of: [DUT_LINK_TX, DUT_LINK_RX]
 tabs:
   - label: T
-    panes: [MCU_LINK]
+    panes: [DUT_LINK]
 "#;
         let path = std::env::temp_dir().join("merge-valid-test.yml");
         std::fs::write(&path, yaml).unwrap();
         let cfg = load_config(&path).unwrap();
         assert_eq!(cfg.merges.len(), 1);
-        assert_eq!(cfg.merges[0].of, vec!["MCU_LINK_TX", "MCU_LINK_RX"]);
+        assert_eq!(cfg.merges[0].of, vec!["DUT_LINK_TX", "DUT_LINK_RX"]);
         std::fs::remove_file(&path).ok();
     }
 
