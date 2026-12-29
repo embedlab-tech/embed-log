@@ -316,6 +316,19 @@ embed-log sessions export <SESSION_ID> --dir logs --format raw --output merged.t
 embed-log sessions export <SESSION_ID> --dir logs --format jsonl-deduped --output session.jsonl
 ```
 
+Export a snippet, a small HTML report with only some time ranges. `--window` is repeatable and includes both ends:
+
+```bash
+embed-log sessions export <SESSION_ID> --dir logs --output snippet.html \
+  --window 2026-12-24T00:36:13..2026-12-24T00:36:20 \
+  --window 2026-12-24T00:44:15..2026-12-24T00:44:40
+```
+
+- A time without a zone is read in the zone the session was recorded in, so times can be copied from the log.
+- Records keep their `sequence`, so `sessions around --sequence N` finds the same record in the full session.
+- The page says how many records it holds. Traces and bundled fonts are left out; markers outside the ranges are too.
+- The default file is `snippet.html`. A snippet never replaces `session.html`, and an export without any record fails.
+
 Given the same input snapshot and Embed-log build, the HTML path produces the same bytes as `embed-log export` and the browser full-session export. Prefer `embed-log export --instance NAME` while capture is active so the daemon owns the snapshot.
 
 Formats:
