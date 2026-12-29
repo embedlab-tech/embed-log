@@ -43,6 +43,8 @@ pub struct SessionExporter {
     trace_dir: Option<PathBuf>,
     /// Limit for all embedded trace parts, in report characters (MB = 1,000,000).
     max_trace_mb: f64,
+    /// Inclusive epoch-millisecond ranges to keep; empty keeps every record.
+    windows: Vec<(i64, i64)>,
 }
 
 impl SessionExporter {
@@ -73,7 +75,17 @@ impl SessionExporter {
             source_levels: None,
             trace_dir: None,
             max_trace_mb: 50.0,
+            windows: vec![],
         }
+    }
+
+    /// Export a snippet: only records inside one of these inclusive ranges
+    /// (epoch milliseconds). A snippet leaves out traces and bundled fonts,
+    /// and says in the page how many records it holds. An export that would
+    /// hold no record fails.
+    pub fn with_windows(mut self, windows: Vec<(i64, i64)>) -> Self {
+        self.windows = windows;
+        self
     }
 
     /// Embed the traces listed in the session manifest at `trace_dir`.
@@ -155,7 +167,13 @@ impl SessionExporter {
 
     fn export_locked(&self) -> Result<()> {
         let css = self.read_frontend_asset("viewer.css").unwrap_or_default();
-        let css = self.inline_font_urls(&css);
+        let is_snippet = !self.windows.is_empty();
+        let css = if is_snippet {
+            // The stylesheet names system monospace fonts as fallback.
+            font_face_re().replace_all(&css, "").into_owned()
+        } else {
+            self.inline_font_urls(&css)
+        };
 
         let mut log_data: HashMap<String, Vec<LogEntry>> = HashMap::new();
 
@@ -252,6 +270,7 @@ impl SessionExporter {
                             .and_then(|value| value.as_str())
                             .map(str::to_string),
                         rel_num: number("relNum"),
+                        line_idx: record.get("line_idx").and_then(|value| value.as_u64()),
                         time_domain: record
                             .get("timestamp_domain")
                             .and_then(|value| value.as_str())
@@ -329,8 +348,17 @@ impl SessionExporter {
         let effective_first_log_at =
             enrich_timestamps(&mut log_data, &self.timestamp_mode, &self.first_log_at);
 
+        let mut markers = self.markers.clone();
+        let snippet_note = if is_snippet {
+            let note = self.keep_windows(&mut log_data, &mut markers)?;
+            Some(note)
+        } else {
+            None
+        };
+
         // Timeline views from the session manifest, embedded in the report config.
         let timelines_json = match &self.trace_dir {
+            Some(_) if is_snippet => json!([]),
             Some(dir) => std::fs::read_to_string(dir.join("manifest.json"))
                 .ok()
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -346,11 +374,23 @@ impl SessionExporter {
             .map(str::to_string)
             .collect();
 
+        // A snippet has no timelines, so its tabs must not name them either.
+        let snippet_tabs = if is_snippet {
+            self.tabs_without_timelines()
+        } else {
+            Vec::new()
+        };
+        let tabs = if is_snippet {
+            &snippet_tabs
+        } else {
+            &self.tabs
+        };
+
         // Build pane list and labels.
         let mut all_pane_ids: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut pane_labels_map: HashMap<String, String> = HashMap::new();
-        for tab in &self.tabs {
+        for tab in tabs {
             if let Some(panes) = tab.get("panes").and_then(|p| p.as_array()) {
                 for pane_id_val in panes {
                     if let Some(pane_id) = pane_id_val.as_str() {
@@ -375,13 +415,13 @@ impl SessionExporter {
         }
 
         // Build JSON serializations.
-        let tabs_json = serde_json::to_string(&self.tabs)?;
+        let tabs_json = serde_json::to_string(tabs)?;
         let panes_json = serde_json::to_string(&all_pane_ids)?;
         let pane_labels_json = serde_json::to_string(&pane_labels_map)?;
         let frontend_plugins_json = serde_json::to_string(&self.frontend_plugins)?;
         let pane_plugins_json = serde_json::to_string(&self.pane_plugins)?;
         let plugin_scripts_json = serde_json::to_string(&self.plugin_scripts)?;
-        let markers_json = serde_json::to_string(&self.markers)?;
+        let markers_json = serde_json::to_string(&markers)?;
         let merges_json = serde_json::to_string(&self.merges)?;
         let source_levels_js = match &self.source_levels {
             Some(levels) => format!(
@@ -474,6 +514,10 @@ impl SessionExporter {
                 }
                 if let Some(bytes) = e.original_bytes {
                     meta["originalBytes"] = json!(bytes);
+                }
+                // Markers name line indexes. In a full export they equal the row position.
+                if let (true, Some(line_idx)) = (is_snippet, e.line_idx) {
+                    meta["lineIdx"] = json!(line_idx);
                 }
                 if let Some(level) = &e.level {
                     meta["level"] = json!(level);
@@ -576,7 +620,7 @@ impl SessionExporter {
 
         // Build pane HTML.
         let mut tab_contents = String::new();
-        for (tab_idx, tab) in self.tabs.iter().enumerate() {
+        for (tab_idx, tab) in tabs.iter().enumerate() {
             let panes = tab.get("panes").and_then(|p| p.as_array());
             tab_contents.push_str(&format!(
                 "    <div class=\"tab-content\" id=\"tab-content-{tab_idx}\">\n"
@@ -599,8 +643,7 @@ impl SessionExporter {
             tab_contents.push_str("    </div>\n");
         }
 
-        let title = self
-            .tabs
+        let title = tabs
             .iter()
             .filter_map(|t| t.get("label").and_then(|l| l.as_str()))
             .collect::<Vec<_>>()
@@ -618,8 +661,8 @@ impl SessionExporter {
             .to_path_buf();
         std::fs::create_dir_all(&temp_dir)?;
         let trace_export = match &self.trace_dir {
-            Some(dir) => TraceExport::prepare(dir, &temp_dir, self.max_trace_mb)?,
-            None => TraceExport::empty(),
+            Some(dir) if !is_snippet => TraceExport::prepare(dir, &temp_dir, self.max_trace_mb)?,
+            _ => TraceExport::empty(),
         };
 
         // Assemble HTML directly into the temporary report so trace data streams without
@@ -638,6 +681,13 @@ impl SessionExporter {
 
             out.write_all(render_toolbar().as_bytes())?;
             out.write_all(b"\n\n")?;
+            if let Some(note) = &snippet_note {
+                writeln!(
+                    out,
+                    "<div id=\"snippet-note\" style=\"padding:4px 10px;font-size:12px\">{}</div>\n",
+                    html_escape(note)
+                )?;
+            }
 
             out.write_all(b"<div id=\"download-raw-menu\">\n")?;
             out.write_all(b"    <div class=\"download-raw-head\">Download raw logs</div>\n")?;
@@ -669,6 +719,87 @@ impl SessionExporter {
         .with_context(|| format!("write session HTML {}", self.html_path.display()))?;
         info!("session HTML exported: {}", self.html_path.display());
         Ok(())
+    }
+
+    /// Drop records and markers outside the windows. Returns the note shown in the page.
+    fn keep_windows(
+        &self,
+        log_data: &mut HashMap<String, Vec<LogEntry>>,
+        markers: &mut Vec<serde_json::Value>,
+    ) -> Result<String> {
+        // Merge panes repeat records of their members, so they do not count.
+        let is_merge = |name: &str| self.merges.iter().any(|merge| merge.name == name);
+        let count = |data: &HashMap<String, Vec<LogEntry>>| -> usize {
+            data.iter()
+                .filter(|(name, _)| !is_merge(name))
+                .map(|(_, entries)| entries.len())
+                .sum()
+        };
+        let inside = |ms: i64| {
+            self.windows
+                .iter()
+                .any(|(from, to)| (*from..=*to).contains(&ms))
+        };
+        let total = count(log_data);
+        for entries in log_data.values_mut() {
+            entries.retain(|entry| entry.abs_num.is_some_and(inside));
+        }
+        let kept = count(log_data);
+        if kept == 0 {
+            anyhow::bail!(
+                "no records inside the requested windows ({total} records in the session)"
+            );
+        }
+        markers.retain(|marker| {
+            let pane = marker.get("paneId").and_then(|value| value.as_str());
+            let line = marker.get("lineIdx").and_then(|value| value.as_u64());
+            match pane.and_then(|pane| log_data.get(pane).filter(|_| !is_merge(pane))) {
+                Some(entries) => {
+                    line.is_some() && entries.iter().any(|entry| entry.line_idx == line)
+                }
+                // Rows of a merge pane have no line index of their own.
+                None => marker
+                    .get("numTs")
+                    .and_then(|value| value.as_f64())
+                    .is_some_and(|ms| inside(ms as i64)),
+            }
+        });
+        Ok(format!(
+            "Snippet: {kept} of {total} records, {} time window{}. Other records are left out.",
+            self.windows.len(),
+            if self.windows.len() == 1 { "" } else { "s" }
+        ))
+    }
+
+    /// The tabs without timeline panes; a tab that held only timelines is dropped.
+    fn tabs_without_timelines(&self) -> Vec<serde_json::Value> {
+        let timelines: Vec<String> = self
+            .trace_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join("manifest.json")).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|manifest| manifest.get("timelines")?.as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|timeline| timeline.get("id")?.as_str().map(str::to_string))
+            .collect();
+        self.tabs
+            .iter()
+            .filter_map(|tab| {
+                let mut tab = tab.clone();
+                if let Some(panes) = tab.get_mut("panes").and_then(|panes| panes.as_array_mut()) {
+                    panes.retain(|pane| {
+                        !timelines
+                            .iter()
+                            .any(|id| Some(id.as_str()) == pane.as_str())
+                    });
+                    if panes.is_empty() {
+                        return None;
+                    }
+                }
+                Some(tab)
+            })
+            .collect()
     }
 
     /// Read a frontend asset from embedded assets or filesystem.
@@ -718,6 +849,10 @@ fn font_url_re() -> &'static Regex {
     R.get_or_init(|| Regex::new(r#"url\('(fonts/[^']+)'\)"#).unwrap())
 }
 
+fn font_face_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"@font-face\s*\{[^}]*\}").unwrap())
+}
 fn import_single_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r#"(?m)^import\s+.*?['"].*?['"]\s*;?\r?\n?"#).unwrap())

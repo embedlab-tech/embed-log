@@ -25,6 +25,8 @@ pub(super) struct LogEntry {
     pub(super) abs_num: Option<i64>,
     pub(super) rel_ts: Option<String>,
     pub(super) rel_num: Option<i64>,
+    /// Per-source line index of the canonical record; none for legacy logs.
+    pub(super) line_idx: Option<u64>,
     pub(super) time_domain: Option<String>,
     /// Level id from the canonical record (`level` field); none for legacy logs.
     pub(super) level: Option<String>,
@@ -71,6 +73,7 @@ pub(super) fn parse_log_file(
                 abs_num,
                 rel_ts,
                 rel_num,
+                line_idx: None,
                 time_domain: None,
                 level: None,
                 trace_source: None,

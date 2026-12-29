@@ -168,6 +168,10 @@ pub(crate) enum SessionsCommand {
         /// Limit for all embedded trace parts, in MB (1,000,000 report characters).
         #[arg(long, default_value_t = 50.0)]
         max_trace_mb: f64,
+        /// Keep only records in this time range (START..END, both included). Repeatable; HTML only.
+        /// Times without a zone are read in the zone the session was recorded in.
+        #[arg(long = "window", value_name = "START..END")]
+        windows: Vec<String>,
     },
     /// Print or follow the session-wide combined JSONL stream.
     #[command(visible_alias = "tail-combined")]
@@ -581,13 +585,24 @@ pub(crate) fn cmd_sessions(log_dir: LogDirArgs, command: SessionsCommand) -> Res
             output,
             format,
             max_trace_mb,
+            windows,
         } => {
             let dir = resolve_sessions_dir(&log_dir)?;
             let session = resolve_session(&dir, session_id.get())?;
+            if !windows.is_empty() && !matches!(format, ExportFormat::Html) {
+                anyhow::bail!("--window works only with --format html");
+            }
+            let windows = parse_windows(&session, &windows)?;
             match format {
                 ExportFormat::Html => {
-                    let output = output.unwrap_or_else(|| session.dir.join("session.html"));
-                    export_session_html_with_limit(&session, output, max_trace_mb)?;
+                    // A snippet must not take the place of the full report.
+                    let name = if windows.is_empty() {
+                        "session.html"
+                    } else {
+                        "snippet.html"
+                    };
+                    let output = output.unwrap_or_else(|| session.dir.join(name));
+                    export_session_html_with_limit(&session, output, max_trace_mb, windows)?;
                 }
                 ExportFormat::Raw => {
                     let output = output.unwrap_or_else(|| session.dir.join("session.raw.log"));
@@ -1712,6 +1727,50 @@ fn parse_search_time(raw: &str) -> Result<DateTime<FixedOffset>> {
     anyhow::bail!("invalid time {raw:?} (use RFC3339 or local wall-clock like 2026-07-03T09:00:00)")
 }
 
+/// Parse `START..END` ranges into inclusive epoch milliseconds. Logs from another
+/// machine show that machine's clock, so a time without a zone is read in the
+/// session's own zone, not in the zone of this computer.
+fn parse_windows(session: &SessionRecord, windows: &[String]) -> Result<Vec<(i64, i64)>> {
+    let offset = ["first_log_at", "started_at"]
+        .iter()
+        .filter_map(|key| session.manifest.get(key)?.as_str())
+        .find_map(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| *value.offset());
+    let parse = |raw: &str| -> Result<i64> {
+        let raw = raw.trim();
+        if let Ok(value) = DateTime::parse_from_rfc3339(raw) {
+            return Ok(value.timestamp_millis());
+        }
+        let naive = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+            .iter()
+            .find_map(|format| NaiveDateTime::parse_from_str(raw, format).ok())
+            .with_context(|| {
+                format!("invalid time {raw:?} (use 2026-07-03T09:00:00 or RFC3339)")
+            })?;
+        let zoned = match offset {
+            Some(offset) => offset.from_local_datetime(&naive).single(),
+            None => Local
+                .from_local_datetime(&naive)
+                .single()
+                .map(|value| value.fixed_offset()),
+        };
+        Ok(zoned
+            .with_context(|| format!("ambiguous time {raw:?}; add a zone"))?
+            .timestamp_millis())
+    };
+    windows
+        .iter()
+        .map(|window| {
+            let (from, to) = window
+                .split_once("..")
+                .with_context(|| format!("invalid window {window:?} (use START..END)"))?;
+            let (from, to) = (parse(from)?, parse(to)?);
+            anyhow::ensure!(from <= to, "window {window:?} ends before it starts");
+            Ok((from, to))
+        })
+        .collect()
+}
+
 /// Parse a relative duration shorthand like `10m`, `1h`, `30s`, `2d` (used by `--since`).
 fn parse_duration_shorthand(raw: &str) -> Result<chrono::Duration> {
     if raw.len() < 2 {
@@ -2158,14 +2217,23 @@ fn manifest_source_files(session: &SessionRecord) -> Result<HashMap<String, Stri
 }
 
 pub(crate) fn export_session_html(session: &SessionRecord, output: PathBuf) -> Result<()> {
-    export_session_html_with_limit(session, output, 50.0)
+    export_session_html_with_limit(session, output, 50.0, Vec::new())
 }
 
 fn export_session_html_with_limit(
     session: &SessionRecord,
     output: PathBuf,
     max_trace_mb: f64,
+    windows: Vec<(i64, i64)>,
 ) -> Result<()> {
+    let is_snippet = !windows.is_empty();
+    if is_snippet
+        && output
+            .file_name()
+            .is_some_and(|name| name == "session.html")
+    {
+        anyhow::bail!("session.html is the full report; give the snippet another name");
+    }
     // New manifests can reconstruct virtual panes from members. Older manifests
     // lack merge definitions, so retain their materialized source file in HTML.
     let merge_names = manifest_virtual_merge_names(session);
@@ -2246,7 +2314,8 @@ fn export_session_html_with_limit(
     .with_plugins(frontend_plugins, pane_plugins, plugin_scripts)
     .with_markers(markers)
     .with_trace_dir(session.dir.clone())
-    .with_max_trace_mb(max_trace_mb);
+    .with_max_trace_mb(max_trace_mb)
+    .with_windows(windows);
     if let Some(source_levels) = source_levels {
         exporter = exporter.with_source_levels(source_levels);
     }
